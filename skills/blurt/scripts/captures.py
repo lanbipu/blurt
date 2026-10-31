@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Captures → items without an agent (v0.7: no tokens). A capture is a line of a shots batch
 (<store>/sessions/<ts>-shots/shots.jsonl, K7): a still with its typed or spoken note, or a voice input.

@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # dependencies = ["truststore==0.10.5"]
 # ///
 """Copy Text from Screen's second pass (docs/design/screen-text.md). The app copies Vision's reading at once (BlurtCore

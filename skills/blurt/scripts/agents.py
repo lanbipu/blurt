@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Which coding-agent CLI processes a recording, in what order, and why one couldn't. The one place agent CLIs are
 described (contract C5): the apps and live.py run what this returns instead of building commands themselves.

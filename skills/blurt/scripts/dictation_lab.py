@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Dictation Lab (测试台; docs/design/dictation.md §Lab): saved dictation takes ("cases") — the audio, what every
 stage made of it, the user's ground truth and marks — and the tools to score them, re-run them through other

@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Everything that is happening — a recording, a screenshot batch, voice input, processing, an agent
 session — is a job (contract K4). One JSON file per job, written only by its owner; everyone else appends events.

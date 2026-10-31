@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Environment check + ASR recommendation. Prints JSON; the agent explains it to the user.
 

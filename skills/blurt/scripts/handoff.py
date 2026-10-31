@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Hand items to an agent: one Markdown note with everything it needs (contract K6), in $BLURT_HOME/handoff/.
 Sessions in Blurt (sessions.py dispatch) and "copy to your own agent" use the same note.

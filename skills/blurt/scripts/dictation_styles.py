@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Dictation styles for tools outside the app (docs/design/dictation-styles.md §3): which text a style types, the
 category variants of light and the app → category table — the same rules as BlurtCore's DictationStyle.swift. Whether

@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Local review page for a session's items (or a whole project's). Blocks until the user clicks "Confirm" on the page
 (or in the Blurt app's window), or Ctrl+C, or nobody has used the page for 30 minutes ($BLURT_REVIEW_IDLE seconds);

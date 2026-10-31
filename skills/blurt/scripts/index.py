@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """The search index over every blurt item: $BLURT_HOME/index.db (SQLite, WAL). This script is its only writer;
 the apps, mcp_server.py and agents.py open it read-only. The files stay the source of truth — deleting index.db loses

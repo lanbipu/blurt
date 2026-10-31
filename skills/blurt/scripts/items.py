@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """The one writer of blurt items (contract K1 in docs/design/next-round.md): one Markdown file per item in a store
 (<project>/.blurt/items/, or the inbox ~/Blurt/inbox/items/). The review page, the apps and other agents may have the

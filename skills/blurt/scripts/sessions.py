@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Agent sessions (contract K5): Claude Code, Codex… running interactively on some items, in tmux on Blurt's own
 socket (one tmux session per project, one window per dispatch), or in the app's own pty when there is no tmux —

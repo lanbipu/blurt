@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Dictation history ($BLURT_HOME/dictation/history.jsonl, written by the macOS app; docs/design/dictation.md).
 

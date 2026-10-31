@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Projects = folders the user opened in Blurt (contract K2). The registry is $BLURT_HOME/projects.json; this script
 is its only writer (lock $BLURT_HOME/.projects.lock, atomic replace). The apps read the file and watch it.

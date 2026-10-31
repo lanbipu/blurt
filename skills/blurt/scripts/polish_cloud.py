@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Cloud polish (docs/design/dictation.md §Cloud polish): the same jobs as the local model — Light's windows while the
 user talks, Structured's pass at key-up — sent to a model the user set up (DeepSeek, or any OpenAI- or

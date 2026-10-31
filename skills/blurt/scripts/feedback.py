@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Feedback reports (docs/design/feedback.md): chosen dictations, what Blurt made of them and on what machine, packed
 into one zip and sent to the Blurt developers. Nothing is sent without `send`, and only the takes named.

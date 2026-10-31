@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """Export items to files, no services needed. Works for any mix of kinds (issue / idea / note / task / custom lenses).
 

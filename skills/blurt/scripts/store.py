@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.10,<3.15"
 # ///
 """The Markdown item store (contract K1 in docs/design/next-round.md). Library only — items.py is the one writer
 that uses it; everyone else reads the files.

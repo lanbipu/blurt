@@ -173,5 +173,19 @@ class PenMarks(unittest.TestCase):
         self.assertEqual(frames.strokes(video)[0]["box"], [0.1, 0.4, 0.8, 0.04])
 
 
+class ScriptHeaders(unittest.TestCase):
+    """Every script's uv header caps the Python version. Without a cap uv takes the newest Python it has (or
+    downloads the newest), and a pinned package with no wheel for it is built from source: Python 3.15 and
+    sherpa-onnx 1.13.8 failed for want of cmake, and the setup assistant said "check your proxy"."""
+
+    def test_requires_python_has_an_upper_bound(self):
+        for path in sorted(SCRIPTS.glob("*.py")):
+            line = next((l for l in path.read_text().splitlines() if l.startswith("# requires-python")), None)
+            if line is None:
+                continue  # a module the scripts import, never run by uv itself
+            with self.subTest(script=path.name):
+                self.assertRegex(line, r"<\s*3\.\d+")
+
+
 if __name__ == "__main__":
     unittest.main()
