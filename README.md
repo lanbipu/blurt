@@ -2,7 +2,7 @@
 <h1 align="center">Blurt</h1>
 <p align="center"><b>The keyboard for the agent era.</b><br>
 The fastest way to work with your agents, by text, voice, screenshot or screen recording. Runs locally. Free and open source.<br>
-<a href="https://blurt.work/en/">Website</a> · <a href="README.zh-CN.md">中文</a> · <a href="docs/guide.md">User guide</a></p>
+<a href="https://blurt.work/en/">Website</a> · <a href="README.zh-CN.md">中文</a> · <a href="docs/guide.md">User guide</a> · <a href="#community">Feishu group</a></p>
 
 <p align="center"><a href="https://blurt.work/en/#film"><img src="assets/film-poster.jpg" width="720" alt="Watch the 2-minute film"></a></p>
 <p align="center"><sub>Watch the 2-minute film, sound on · <a href="https://github.com/AGIHunt/blurt/releases/latest/download/Blurt.dmg">Download for Mac</a></sub></p>
@@ -61,12 +61,15 @@ curl -fsSL https://blurt.work/install.sh | sh
 It downloads the latest release, checks that it is signed and notarized, puts Blurt in Applications and opens it.
 
 **Use it from your agent.** In Blurt, *Settings → Agents → Connect…* adds the Blurt skill and MCP server to Claude
-Code, Codex and the other agents it finds. Then tell your agent **"start blurt"**, or ask it about your items.
+Code, Codex and the other agents it finds (Gemini CLI, Kimi Code, OpenCode, Grok, CodeBuddy Code, WorkBuddy,
+Cursor). Start a new session of the agent, then tell it **"start blurt"** (`/blurt` in Claude Code, `$blurt` in
+Codex), or ask it about your items. Your agent can also do the connecting: [llms.txt](https://blurt.work/llms.txt) has
+the steps.
 
-<sub>Without the app, from source: <code>npx skills add AGIHunt/blurt</code> (or <code>/plugin marketplace add
-AGIHunt/blurt</code> in Claude Code), then "start blurt". The first run builds Blurt into <code>~/Applications</code>; it
-needs the Xcode Command Line Tools and <a href="https://docs.astral.sh/uv/">uv</a>, and the agent offers to install
-what's missing.</sub>
+<sub>Without the app, from source: <code>npx skills add AGIHunt/blurt -g</code>, or in Claude Code <code>/plugin
+marketplace add AGIHunt/blurt</code> and then <code>/plugin install blurt@blurt</code>. Then "start blurt". The first run
+builds Blurt into <code>~/Applications</code>; it needs the Xcode Command Line Tools and
+<a href="https://docs.astral.sh/uv/">uv</a>, and the agent offers to install what's missing.</sub>
 
 **First minute.** The setup assistant asks for Microphone and Accessibility (and Input Monitoring if you use another
 key than `Fn`). Then press `Fn` in any text field: dictation already works with macOS's own recognizer. Two optional
@@ -232,5 +235,14 @@ action, another app or macOS. The same setting works in `~/.blurt/config.json`, 
 
 **Where is the full manual?** The [user guide](docs/guide.md) covers every feature, and
 [SKILL.md](skills/blurt/SKILL.md) is what your agent reads.
+
+## Community
+
+Questions, feedback and new releases go to the Blurt users' group on Feishu. Anyone can join, including with a free
+personal Feishu account: scan the code with the Feishu app, or [open the invite link](https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=55ame8f2-6482-400c-84b2-06de3ea29cb2&qr_code=true).
+
+<p align="center"><img src="assets/community/feishu-group-qr.png" width="200" alt="QR code to join the Blurt users' Feishu group"></p>
+
+Bugs and feature requests are also welcome as [GitHub issues](https://github.com/AGIHunt/blurt/issues).
 
 <p align="center"><sub>MIT · made by <a href="https://github.com/AGIHunt">AGI Hunt</a></sub></p>

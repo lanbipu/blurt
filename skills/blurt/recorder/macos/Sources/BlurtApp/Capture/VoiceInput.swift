@@ -10,7 +10,8 @@
 //    nothing heard within 20 s (8 s with end_on_pause) = nothing filed.
 //  • hold longer than 0.35 s: push-to-talk — it ends when you let go.
 //  • record.voice.mode: auto (both, default) | toggle | hold.
-//  • the snap's spoken note (⌥A, NoteBubble) keeps its silence end: it is a sentence about one picture.
+//  • the snap's spoken note (⌥A, NoteBubble) has no silence end either (2026-10-31): ⏎, Done or Tab ends it
+//    (BlurtCore NoteKeys).
 //  • the words while you talk (record.live_text, on — "Show text while I talk"): VoiceNoteStream cuts the audio at
 //    pauses as it comes in (BlurtCore's DictationSegmenter, as dictation does) and each piece goes to the warm speech
 //    server as soon as it is complete (`note`, the voice-note model, the text so far as context); about once a second
@@ -379,6 +380,16 @@ final class VoiceInput {
         return true
     }
 
+    /// Cloud keys changed (CloudSpeech.invalidate): the server Blurt started has the old ones in its environment, so it
+    /// goes and a fresh one is warmed. Main thread.
+    static func restartForNewKeys() {
+        guard let s = server, s.isRunning else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard endUnresponsiveServer(why: "keys_changed") else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { warmSpeechModel(dictation: true) }
+        }
+    }
+
     /// `body` on the main thread (`server` is the main thread's), from any thread.
     static func onMain<T>(_ body: () -> T) -> T { Thread.isMainThread ? body() : DispatchQueue.main.sync(execute: body) }
 
@@ -399,6 +410,14 @@ final class VoiceInput {
     private static let notesLock = NSLock()
     private static var notesInFlight = 0
     static var notesWaiting: Int { notesLock.lock(); defer { notesLock.unlock() }; return notesInFlight }
+    /// Why the last piece came back without words (transcribe.py's code: model_missing, auth, quota, network …; nil:
+    /// not known) — a voice note's island line says it rather than a bare "Couldn't transcribe" (Snapper.wordsArrived).
+    private static var pieceFailure: String?
+    static var lastPieceFailure: String? { notesLock.lock(); defer { notesLock.unlock() }; return pieceFailure }
+    private static func failed(_ code: String?) -> [String: Any]? {
+        notesLock.lock(); pieceFailure = code; notesLock.unlock()
+        return nil
+    }
 
     /// Our server process runs but hasn't written its address yet (dictation's pieces wait for it, not for a CLI).
     static var serverStarting: Bool { replacing || (server?.isRunning == true && !WarmServer.running("asr-serve")) }
@@ -417,19 +436,30 @@ final class VoiceInput {
         if !prior.isEmpty { req["prior"] = String(prior.suffix(200)) }
         let until = Date().addingTimeInterval(15)
         while !WarmServer.running("asr-serve") && Date() < until && serverStarting { usleep(50_000) }
-        if let r = WarmServer.call("asr-serve", req, timeout: 60), r["ok"] as? Bool == true { return r }
+        var code: String?
+        if let r = WarmServer.call("asr-serve", req, timeout: 60) {
+            if r["ok"] as? Bool == true { return r }
+            code = r["code"] as? String
+        }
         let sem = DispatchSemaphore(value: 0)
         var out: [String: Any]?
         Task.detached {
-            out = try? await ScriptRunner.shared.json("transcribe.py", ["note", wav.path, "--language", "auto"], timeout: 120)
+            do {
+                out = try await ScriptRunner.shared.json("transcribe.py", ["note", wav.path, "--language", "auto"], timeout: 120)
+            } catch ScriptError.failed(_, let stdout, _) {
+                out = Scripts.json(stdout)      // a non-zero exit still printed its {"ok": false, "code": …} line
+            } catch ScriptError.timeout {
+                out = ["ok": false, "code": "timeout"]
+            } catch {}
             sem.signal()
         }
         sem.wait()
         if let o = out, o["ok"] as? Bool ?? true { return o }
+        code = out?["code"] as? String ?? code
         // the speech tools couldn't run (no uv yet) or had no model: macOS's recogniser when it is ready
-        guard AppleSpeech.ready() else { return nil }
+        guard AppleSpeech.ready() else { return failed(code) }
         let r = AppleSpeech.transcribe(wav, language: "auto", purpose: "note_fallback")
-        return r["ok"] as? Bool == true ? r : nil
+        return r["ok"] as? Bool == true ? r : failed(code)
     }
 
     /// Tests (test commands only): the microphone stops delivering mid-note.
@@ -541,8 +571,10 @@ final class VoiceInput {
 
     /// A cancelled voice note: "Voice note discarded · Undo" for `undoSeconds` — Undo files it as if it had been
     /// finished (Snapper.voiceFinished); else its audio goes. `unsure`: a take the user ended in which nothing was
-    /// heard — "Didn't hear anything · Keep", the same wait; Keep files it and the speech model decides (no words: a
-    /// card that says "No words recognized" with Retry).
+    /// heard — "Didn't hear anything · Keep", for `unsureSeconds`; Keep files it and the speech model decides (no
+    /// words: a card that says "No words recognized" with Retry). Unkept, its audio goes to the Trash, never deleted:
+    /// Blurt judged it, not the user. Either way it goes when the toast goes (its clock stops while pointed at), not
+    /// on a timer of its own — the dogfood's pointer on Keep lost the take at 5.5 s.
     private func discarded(batch b: ShotBatch, n: Int, duration: Double, project: String?, stream st: VoiceNoteStream?, wav: URL,
                            unsure: Bool = false, structured: Bool = false) {
         var settled = false
@@ -558,15 +590,34 @@ final class VoiceInput {
             emit(["event": "voice_undo", "n": n])
             snapper.voiceFinished(batch: b, n: n, duration: duration, project: project, stream: st, structured: structured)
         }
-        t.seconds = VoiceInput.undoSeconds
-        island.toast(t)
-        DispatchQueue.main.asyncAfter(deadline: .now() + VoiceInput.undoSeconds + 0.5) {
+        t.seconds = unsure ? VoiceInput.unsureSeconds : VoiceInput.undoSeconds
+        let settle = {
             guard !settled else { return }
             settled = true
             st?.cancel()
-            try? FileManager.default.removeItem(at: moved ? parked : wav)
-            emit(["event": "voice_discard_done", "n": n])
+            let audio = moved ? parked : wav
+            if unsure { VoiceInput.trash(audio) } else { try? FileManager.default.removeItem(at: audio) }
+            emit(["event": "voice_discard_done", "n": n, "trashed": unsure])
         }
+        t.gone = settle
+        island.toast(t)
+        // (a toast taken off without going — the hello's test hook — never leaves the audio parked for good)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90) { settle() }
+    }
+
+    /// "Didn't hear anything · Keep" stays at least this long (and while pointed at).
+    static let unsureSeconds: Double = 8
+
+    /// Into the Trash (recoverable) — a test run's into $BLURT_HOME/trash, never the user's.
+    static func trash(_ url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        if ProcessInfo.processInfo.environment["BLURT_TEST_COMMANDS"] == "1" {
+            let t = BlurtPaths.home.appendingPathComponent("trash")
+            try? FileManager.default.createDirectory(at: t, withIntermediateDirectories: true)
+            try? FileManager.default.moveItem(at: url, to: t.appendingPathComponent(UUID().uuidString.prefix(6) + "-" + url.lastPathComponent))
+            return
+        }
+        NSWorkspace.shared.recycle([url], completionHandler: nil)
     }
 }
 
