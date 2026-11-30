@@ -308,7 +308,11 @@ final class ScreenTextCopy {
     static var translateCloud: [String: Any]? { CloudStore.payload(.translate) }
 
     static func warmTranslator() {
-        guard translateCloud == nil, !WarmServer.running("polish-serve") else { return }
+        if let cloud = translateCloud {
+            FastCloudTranslator.shared.prewarm(cloudPayload: cloud)
+            return
+        }
+        guard translateConfig.engine == .model, !WarmServer.running("polish-serve") else { return }
         if WarmSpawn.start("polish.py", ["serve", "--preload"], server: "polish-serve") != nil { warmSpawned = CACurrentMediaTime() }
     }
 
@@ -334,12 +338,15 @@ final class ScreenTextCopy {
     /// one the quit cut short is kept in the history as the text read, marked interrupted (it went without a trace).
     /// In-place translations never enter history even if interrupted at quit.
     private(set) var inFlight: [Int: (text: String, into: String, inPlace: Bool)] = [:]
+    private var inFlightTasks: [Int: Task<Void, Never>] = [:]
     private var nextFlight = 0
 
     /// A translation the quit didn't wait for: what was read goes into the history, marked interrupted (its row says
     /// so and offers Translate Again). In-place translations are closed cleanly and never written to history.
     func keepInterrupted() {
         ScreenTextOverlay.shared.close(why: "quit")
+        inFlightTasks.values.forEach { $0.cancel() }
+        inFlightTasks.removeAll()
         var keptCount = 0
         for (_, f) in inFlight.sorted(by: { $0.key < $1.key }) where !f.inPlace {
             remember(ScreenTextEntry(translated: false, text: f.text, target: f.into, outcome: ScreenTextEntry.interrupted))
@@ -386,6 +393,7 @@ final class ScreenTextCopy {
         inFlight[flight] = (text, into, inPlace != nil)
         let cancelOverlay = { [weak self] in
             guard let self = self else { return }
+            self.inFlightTasks.removeValue(forKey: flight)?.cancel()
             if self.inFlight.removeValue(forKey: flight) != nil {
                 island.dropToasts(key: Self.toastKey)
                 emit(["event": "screen_translate_cancelled", "display": "in_place"])
@@ -397,6 +405,8 @@ final class ScreenTextCopy {
             }
             return ScreenTextOverlay.shared.showLoading(frame: ctx.rect, image: ctx.image, onCancel: cancelOverlay)
         }
+        let engine = Self.translateConfig.engine
+        let hasLocalPolish = Dictation.shared.polishModel != nil
         let t0 = CACurrentMediaTime()
         // a cold model: the line says it is still at it (in-place mode updates the centered pill; copy mode updates the island)
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.stillAfter) { [weak self] in
@@ -410,35 +420,95 @@ final class ScreenTextCopy {
         // the server this press started: wait for it (from the key-down), not the CLI — the dogfood's first ⌥T after
         // every launch checked once, found nothing yet, and fell to the CLI
         let until = Self.warmSpawned.map { $0 + Self.serverWait } ?? 0
-        DispatchQueue.global(qos: .userInitiated).async {
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self = self else { return }
             var r: [String: Any]?
             var serverTimedOut = false
-            while !WarmServer.running("polish-serve") && CACurrentMediaTime() < until { usleep(50_000) }
-            if WarmServer.running("polish-serve") {
-                var req: [String: Any] = ["cmd": "translate", "text": text, "target": into]
-                if let c = cloud { req["cloud"] = c }
-                let c0 = CACurrentMediaTime()
-                // a server that goes away mid-request ends the wait at once (then the CLI below)
-                r = WarmServer.call("polish-serve", req, timeout: Self.serverAllowance) { _ in !WarmServer.running("polish-serve") }.answer
-                // a live server that didn't answer in time is still at it: a second copy of the model through the CLI
-                // would double the memory and the wait — the translation failed (Try Again)
-                serverTimedOut = r == nil && WarmServer.running("polish-serve") && CACurrentMediaTime() - c0 >= Self.serverAllowance - 1
+            var usedEngine = "polish"
+            var appleNeedsDownload = false
+
+            // 1. Apple on-device neural translation (macOS 15+, ~50–250 ms offline, 1:1 batch aligned).
+            if engine == .apple, !Task.isCancelled,
+               let pair = ScreenTextFastCore.resolveLanguagePair(request: into, detected: detected) {
+                let plan = inPlace.map { ScreenTextFastCore.appleBatchPlan(for: $0.document) }
+                    ?? ScreenTextFastCore.appleBatchPlan(forPlainText: text)
+                let appleOutcome = await AppleSystemTranslator.shared.translate(
+                    plan: plan, sourceCode: pair.source, targetCode: pair.target, sampleText: text
+                )
+                switch appleOutcome {
+                case .success(let outText, _, let eng, let model):
+                    usedEngine = eng
+                    r = ["ok": true, "text": outText, "cloud": false, "model": model ?? "apple-translation"]
+                case .unavailable(let needsDownload):
+                    appleNeedsDownload = needsDownload
+                case .failed:
+                    break
+                }
             }
-            if r == nil && !serverTimedOut {       // no server (or it went away): the CLI, the key on stdin
-                var o: [String: Any] = ["text": text, "target": into]
-                if let c = cloud { o["cloud"] = c }
-                let body = try? JSONSerialization.data(withJSONObject: o)
-                let sem = DispatchSemaphore(value: 0)
-                Task {
+
+            // 2. Native Swift HTTP/2 Cloud translator (pre-warmed TLS, parallel blocks, SSE progressive streaming).
+            if r == nil, !Task.isCancelled, let cloud = cloud {
+                let cloudOutcome: FastTranslateOutcome
+                if let ctx = inPlace, let tok = overlayToken {
+                    let doc = ctx.document
+                    let img = ctx.image
+                    cloudOutcome = await FastCloudTranslator.shared.translateDocument(doc, target: into, cloudPayload: cloud) { partialBlocks, streamPartial in
+                        guard !Task.isCancelled else { return }
+                        let partialPatches = Self.buildProgressivePatches(
+                            document: doc, image: img, partialBlocks: partialBlocks, streamPartialText: streamPartial
+                        )
+                        guard !partialPatches.isEmpty else { return }
+                        DispatchQueue.main.async {
+                            ScreenTextOverlay.shared.showPartialResult(token: tok, patches: partialPatches, imageSize: doc.imageSize)
+                        }
+                    }
+                } else {
+                    cloudOutcome = await FastCloudTranslator.shared.translatePlainText(text, target: into, cloudPayload: cloud)
+                }
+
+                switch cloudOutcome {
+                case .success(let outText, _, let eng, let model):
+                    usedEngine = eng
+                    r = ["ok": true, "text": outText, "cloud": true, "model": model ?? ""]
+                case .failed(let code, let err):
+                    if code == "cancelled" { return }
+                    // If no local polish model is installed to fall back on, report the cloud error directly without spawning Python.
+                    if !hasLocalPolish {
+                        usedEngine = "cloud_fast"
+                        r = ["ok": false, "code": code, "cloud_error": err]
+                    }
+                case .unavailable:
+                    break
+                }
+            }
+
+            // 3. Fallback: local MLX model via warm polish-serve or polish.py CLI (unchanged upstream behavior).
+            if r == nil, !Task.isCancelled {
+                while !WarmServer.running("polish-serve") && CACurrentMediaTime() < until && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+                if WarmServer.running("polish-serve") && !Task.isCancelled {
+                    var req: [String: Any] = ["cmd": "translate", "text": text, "target": into]
+                    if let c = cloud { req["cloud"] = c }
+                    let c0 = CACurrentMediaTime()
+                    r = WarmServer.call("polish-serve", req, timeout: Self.serverAllowance) { _ in
+                        !WarmServer.running("polish-serve") || Task.isCancelled
+                    }.answer
+                    serverTimedOut = r == nil && WarmServer.running("polish-serve") && CACurrentMediaTime() - c0 >= Self.serverAllowance - 1
+                }
+                if r == nil && !serverTimedOut && !Task.isCancelled {
+                    var o: [String: Any] = ["text": text, "target": into]
+                    if let c = cloud { o["cloud"] = c }
+                    let body = try? JSONSerialization.data(withJSONObject: o)
                     do {
                         r = try await ScriptRunner.shared.json("polish.py", ["translate", "--stdin"], stdin: body, timeout: Self.cliAllowance)
                     } catch ScriptError.failed(_, let stdout, _) {
-                        r = Scripts.json(stdout)        // {"ok": false, "code": …}: why, for the line below
+                        r = Scripts.json(stdout)
                     } catch {}
-                    sem.signal()
                 }
-                sem.wait()
             }
+
+            guard !Task.isCancelled else { return }
             let rawOut = (r?["ok"] as? Bool == true ? r?["text"] as? String : nil) ?? ""
             let out = rawOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : rawOut
             let kept = out.isEmpty ? nil : DictationTranslateRoute.keptAsIs(request: into, source: text, output: out)
@@ -451,24 +521,33 @@ final class ScreenTextCopy {
             let bilingualPairs: [ScreenTextBilingualPair] = alignedItems.isEmpty
                 ? []
                 : ScreenTextInPlace.bilingualPairs(from: alignedItems)
+            let finalR = r
+            let finalTimedOut = serverTimedOut
+            let finalEngine = usedEngine
+            let finalAppleNeedsDownload = appleNeedsDownload
             DispatchQueue.main.async {
+                self.inFlightTasks.removeValue(forKey: flight)
                 // quitting kept it as interrupted already, or user cancelled the loading overlay: nothing more to say
                 guard self.inFlight.removeValue(forKey: flight) != nil else { return }
                 let usable = !out.isEmpty && (inPlace == nil || kept != nil || !patches.isEmpty)
                 var ev: [String: Any] = ["event": "screen_translate", "ok": usable, "ms": Int((CACurrentMediaTime() - t0) * 1000),
-                                         "cloud": r?["cloud"] ?? NSNull(), "model": r?["model"] ?? NSNull(), "target": into,
+                                         "cloud": finalR?["cloud"] ?? NSNull(), "model": finalR?["model"] ?? NSNull(), "target": into,
                                          "detected": detected ?? NSNull(), "already": kept?.rawValue ?? NSNull(),
-                                         "server_timed_out": serverTimedOut]
+                                         "engine": finalEngine, "server_timed_out": finalTimedOut]
                 if inPlace != nil { ev["display"] = "in_place" }
-                if let e = r?["cloud_error"] { ev["cloud_error"] = e }
+                if finalAppleNeedsDownload { ev["apple_pack_missing"] = true }
+                if let e = finalR?["cloud_error"] { ev["cloud_error"] = e }
                 if ProcessInfo.processInfo.environment["BLURT_TEST_COMMANDS"] == "1" { ev["text"] = out }
                 emit(ev)
                 guard usable else {
-                    if serverTimedOut { return self.failed(text, image: image, target: target, inPlace: inPlace, overlayToken: overlayToken) }
-                    let why = TranslateFailure(r?["code"] as? String)
+                    if finalTimedOut { return self.failed(text, image: image, target: target, inPlace: inPlace, overlayToken: overlayToken) }
+                    let why = TranslateFailure(finalR?["code"] as? String)
                     // nothing here can translate (no cloud model, no local one downloaded yet): say what it takes, with
                     // the way there — "failed" with Try Again would only fail again
-                    if why == .noModel { return self.needsModel(inPlace: inPlace != nil, overlayToken: overlayToken) }
+                    if why == .noModel {
+                        return self.needsModel(inPlace: inPlace != nil, overlayToken: overlayToken,
+                                               appleNeedsDownload: finalAppleNeedsDownload)
+                    }
                     guard cloud == nil, why == .other else {
                         return self.failed(text, image: image, target: target, why: why, inPlace: inPlace, overlayToken: overlayToken)
                     }
@@ -480,8 +559,12 @@ final class ScreenTextCopy {
                            self.captureSeq != seqAtRefresh || self.drag != nil || ScreenTextOverlay.shared.shown || !self.inFlight.isEmpty {
                             return
                         }
-                        if Dictation.shared.polishModel == nil { self.needsModel(inPlace: inPlace != nil, overlayToken: overlayToken) }
-                        else { self.failed(text, image: image, target: target, inPlace: inPlace, overlayToken: overlayToken) }
+                        if Dictation.shared.polishModel == nil {
+                            self.needsModel(inPlace: inPlace != nil, overlayToken: overlayToken,
+                                            appleNeedsDownload: finalAppleNeedsDownload)
+                        } else {
+                            self.failed(text, image: image, target: target, inPlace: inPlace, overlayToken: overlayToken)
+                        }
                     }
                 }
                 if let x = kept { return self.alreadyIn(x, text, inPlace: inPlace != nil, overlayToken: overlayToken) }
@@ -502,6 +585,39 @@ final class ScreenTextCopy {
                 }
             }
         }
+        inFlightTasks[flight] = task
+    }
+
+    /// Builds progressive patches for completed parallel blocks or partial SSE streaming text.
+    private static func buildProgressivePatches(document: ScreenTextDocument, image: CGImage,
+                                                partialBlocks: [Int: String], streamPartialText: String?) -> [ScreenTextPatch] {
+        if !partialBlocks.isEmpty {
+            let sortedIndices = partialBlocks.keys.sorted().filter { $0 >= 0 && $0 < document.blocks.count }
+            guard !sortedIndices.isEmpty else { return [] }
+            let subsetBlocks = sortedIndices.map { document.blocks[$0] }
+            let subsetText = sortedIndices.compactMap { partialBlocks[$0] }.joined(separator: "\n\n")
+            let subsetDoc = ScreenTextDocument(imageSize: document.imageSize,
+                                               text: subsetBlocks.map(\.text).joined(separator: "\n\n"),
+                                               blocks: subsetBlocks)
+            let aligned = ScreenTextInPlace.align(document: subsetDoc, translated: subsetText)
+            return aligned.isEmpty ? [] : ScreenTextInPlace.buildPatches(from: aligned, image: image)
+        }
+        guard let streamText = streamPartialText, !streamText.isEmpty else { return [] }
+        if document.blocks.count == 1, let only = document.blocks.first, only.segments.count > 1 {
+            let lines = streamText.split(separator: "\n", omittingEmptySubsequences: false)
+                .map { String($0).trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let count = min(lines.count, only.segments.count)
+            guard count > 0 else { return [] }
+            let subSegs = Array(only.segments.prefix(count))
+            let subBox = subSegs.dropFirst().reduce(subSegs[0].box) { $0.union($1.box) }
+            let subBlock = ScreenTextBlock(kind: only.kind, box: subBox, segments: subSegs)
+            let subDoc = ScreenTextDocument(imageSize: document.imageSize, text: subBlock.text, blocks: [subBlock])
+            let aligned = ScreenTextInPlace.align(document: subDoc, translated: lines.prefix(count).joined(separator: "\n"))
+            return aligned.isEmpty ? [] : ScreenTextInPlace.buildPatches(from: aligned, image: image)
+        }
+        let aligned = ScreenTextInPlace.align(document: document, translated: streamText)
+        return aligned.isEmpty ? [] : ScreenTextInPlace.buildPatches(from: aligned, image: image)
     }
 
     /// The translation failed: in copy mode the original is copied; in in-place mode the clipboard and history stay untouched.
@@ -539,13 +655,15 @@ final class ScreenTextCopy {
         deliver(text, target: nil) { _ in showToast(key) }
     }
 
-    /// No model to translate with: where to get one (Settings → Models, its cloud services and the download).
-    private func needsModel(inPlace: Bool = false, overlayToken: Int? = nil) {
+    /// No model to translate with: where to get one (Settings → Models, or Settings → Text & Translation for Apple pack).
+    private func needsModel(inPlace: Bool = false, overlayToken: Int? = nil, appleNeedsDownload: Bool = false) {
         if inPlace { ScreenTextOverlay.shared.close(why: "no_model", token: overlayToken) }
-        emit(["event": "screen_translate_unavailable"])
-        island.toast(Loc.t("capture.text.translate_needs_model", table: "Capture"), key: Self.toastKey, icon: .warning, seconds: 8,
+        emit(["event": "screen_translate_unavailable", "apple_needs_download": appleNeedsDownload])
+        let msgKey = appleNeedsDownload ? "capture.text.translate_apple_pack" : "capture.text.translate_needs_model"
+        let pane = appleNeedsDownload ? "screentext/screentext.translate_engine" : "speech/speech.services"
+        island.toast(Loc.t(msgKey, table: "Capture"), key: Self.toastKey, icon: .warning, seconds: 8,
                      actionTitle: Loc.t("dictation.translate.toast.setup", table: "Dictation"), action: {
-            AppEnvironment.settings?.show(pane: "speech/speech.services")
+            AppEnvironment.settings?.show(pane: pane)
         })
     }
 

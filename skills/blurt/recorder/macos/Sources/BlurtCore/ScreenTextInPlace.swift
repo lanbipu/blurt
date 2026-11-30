@@ -14,6 +14,14 @@ public enum ScreenTranslateDisplayMode: String, CaseIterable, Hashable {
     case inPlace = "in_place"
 }
 
+/// Which engine ⌥T uses to translate screen text:
+/// - `.model` (default): the model configured in Settings → Models (cloud via native HTTP/2 concurrent/streaming fast path, or local model).
+/// - `.apple`: macOS 15+ Apple on-device neural machine translation (~100–250 ms offline; falls back cleanly to `.model` if pack unavailable).
+public enum ScreenTranslateEngine: String, CaseIterable, Hashable {
+    case model
+    case apple
+}
+
 /// Interactive display state of an open in-place translation overlay.
 public enum ScreenTextOverlayMode: String, CaseIterable, Hashable {
     /// Translated text rendered directly in place over the original selection.

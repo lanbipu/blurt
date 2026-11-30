@@ -408,6 +408,7 @@
 "capture.text.still_translating" = "仍在翻译…";
 "capture.text.translate_failed" = "翻译失败，已复制原文";
 "capture.text.translate_needs_model" = "翻译需要云端模型或本机润色模型";
+"capture.text.translate_apple_pack" = "请先在设置中下载系统离线翻译语言包";
 "capture.text.translate_key" = "翻译服务的 Key 无效，已复制原文";
 "capture.text.translate_quota" = "翻译服务额度已用完或请求过于频繁，已复制原文";
 "capture.text.translate_offline" = "无法连接翻译服务，已复制原文";

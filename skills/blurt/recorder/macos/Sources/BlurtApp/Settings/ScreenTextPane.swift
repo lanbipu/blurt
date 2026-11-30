@@ -14,6 +14,9 @@
 import AppKit
 import SwiftUI
 import BlurtCore
+#if canImport(Translation)
+import Translation
+#endif
 
 @MainActor
 final class ScreenTextModel: ObservableObject {
@@ -21,6 +24,8 @@ final class ScreenTextModel: ObservableObject {
     @Published var mode = ScreenTextRefine.Mode.off
     @Published var installed: Bool? = ScreenTextRefine.installed
     @Published var translate = ScreenTranslateConfig()
+    @Published var applePackStatus: ApplePackStatus = AppleSystemTranslator.isSupportedOS ? .needsDownload : .unsupportedOS
+    @Published var appleDownloadTick = 0
     @Published var historyDays = ScreenTextCopy.historyDays
     @Published var historyCount = 0
 
@@ -33,6 +38,39 @@ final class ScreenTextModel: ObservableObject {
         historyDays = ScreenTextCopy.historyDays
         historyCount = ScreenTextHistory.shared.load().count
         ScreenTextRefine.refreshInstalled { [weak self] in self?.installed = ScreenTextRefine.installed }
+        refreshApplePackStatus()
+    }
+
+    /// Active `(sourceCode, targetCode)` pair used for checking and downloading Apple's offline translation pack.
+    var appleLanguagePair: (source: String, target: String) {
+        let pair = TranslateTargets.pair
+        switch translate.target {
+        case .auto:
+            let dst = pair.home.rawValue
+            let src = pair.other?.rawValue ?? (dst == "en" ? "zh" : "en")
+            return (src, dst)
+        default:
+            let dst = translate.target.rawValue
+            let src = (translate.target.family == "en") ? "zh" : "en"
+            return (src, dst)
+        }
+    }
+
+    func refreshApplePackStatus() {
+        guard AppleSystemTranslator.isSupportedOS else {
+            applePackStatus = .unsupportedOS
+            return
+        }
+        let pair = appleLanguagePair
+        Task { [weak self] in
+            let st = await AppleSystemTranslator.shared.packStatus(sourceCode: pair.source, targetCode: pair.target)
+            self?.applePackStatus = st
+        }
+    }
+
+    func requestApplePackDownload() {
+        appleDownloadTick += 1
+        emit(["event": "screen_text_setting", "key": "apple_pack_download", "source": appleLanguagePair.source, "target": appleLanguagePair.target])
     }
 
     func setOn(_ v: Bool) {
@@ -47,7 +85,9 @@ final class ScreenTextModel: ObservableObject {
         change(&c)
         ScreenTextCopy.setTranslateConfig(c)
         translate = c
-        emit(["event": "screen_text_setting", "key": "translate", "target": c.target.rawValue, "display": c.displayMode.rawValue])
+        refreshApplePackStatus()
+        emit(["event": "screen_text_setting", "key": "translate", "target": c.target.rawValue,
+              "display": c.displayMode.rawValue, "engine": c.engine.rawValue])
     }
 
     /// A shorter period, or Don't keep, that would delete entries asks first; Cancel keeps the period as it was.
@@ -128,6 +168,10 @@ struct ScreenTextPane: View {
         }
         .onAppear { m.reload() }
         .onChange(of: ui.tick) { _ in m.mode = ScreenTextRefine.mode }
+        .modifier(ApplePackDownloadHost(tick: m.appleDownloadTick,
+                                        sourceCode: m.appleLanguagePair.source,
+                                        targetCode: m.appleLanguagePair.target,
+                                        onFinished: { m.refreshApplePackStatus() }))
     }
 
     /// ⌥C's second reading (ScreenTextRefine): a switch; the line says which model reads (Change… → Settings → Models)
@@ -165,7 +209,8 @@ struct ScreenTextPane: View {
         }
     }
 
-    /// ⌥T: into what (Auto: your own language ↔ the other one, named), display mode (copy vs in place), and which model translates.
+    /// ⌥T: into what (Auto: your own language ↔ the other one, named), display mode (copy vs in place),
+    /// translation engine (fast Apple on-device vs model), and which model translates.
     @ViewBuilder var translateRows: some View {
         SettingRow("screentext.translate", detail: TranslateTargets.autoNote(m.translate.target) ?? TranslateTargets.autoOthers(m.translate.target)) {
             ChoicePopup(label: T("settings.screen_text.translate"), choices: TranslateTargets.choices(),
@@ -179,8 +224,35 @@ struct ScreenTextPane: View {
                         selection: Binding(get: { m.translate.displayMode }, set: { v in m.setTranslate { $0.displayMode = v } }),
                         width: TranslateTargets.popupWidth)
         }
+        engineRow
         CloudObserving {
             SettingRow("screentext.translate_model", detail: CloudText.uses(.translate)) { JobChangeButton(job: .translate) }
+        }
+    }
+
+    var engineRow: some View {
+        let detail: String = {
+            guard m.translate.engine == .apple else { return T("settings.screen_text.engine.detail.model") }
+            switch m.applePackStatus {
+            case .installed: return T("settings.screen_text.engine.detail.apple_ready")
+            case .needsDownload: return T("settings.screen_text.engine.detail.apple_download")
+            case .unsupportedPair: return T("settings.screen_text.engine.detail.apple_unsupported")
+            case .unsupportedOS: return T("settings.screen_text.engine.detail.apple_os")
+            }
+        }()
+        let needsDownload = m.translate.engine == .apple && m.applePackStatus == .needsDownload
+        return SettingRow("screentext.translate_engine", detail: detail) {
+            HStack(spacing: 8) {
+                if needsDownload {
+                    Button(T("settings.screen_text.engine.download")) { m.requestApplePackDownload() }
+                        .buttonStyle(SettingsOutlinedButtonStyle()).fixedSize()
+                }
+                ChoicePopup(label: T("settings.screen_text.engine"),
+                            choices: [(.apple, T("settings.screen_text.engine.apple")),
+                                      (.model, T("settings.screen_text.engine.model"))],
+                            selection: Binding(get: { m.translate.engine }, set: { v in m.setTranslate { $0.engine = v } }),
+                            width: TranslateTargets.popupWidth)
+            }
         }
     }
 
@@ -209,3 +281,56 @@ struct ScreenTextPane: View {
         }
     }
 }
+
+/// Hosts macOS 15's `.translationTask` on the visible Settings window so clicking "Download Pack" presents Apple's
+/// native offline translation language download sheet cleanly anchored to Settings.
+private struct ApplePackDownloadHost: ViewModifier {
+    let tick: Int
+    let sourceCode: String
+    let targetCode: String
+    let onFinished: @MainActor () -> Void
+
+    func body(content: Content) -> some View {
+        #if canImport(Translation)
+        if #available(macOS 15.0, *) {
+            content.modifier(ApplePackDownloadHost15(tick: tick, sourceCode: sourceCode, targetCode: targetCode, onFinished: onFinished))
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+#if canImport(Translation)
+@available(macOS 15.0, *)
+private struct ApplePackDownloadHost15: ViewModifier {
+    let tick: Int
+    let sourceCode: String
+    let targetCode: String
+    let onFinished: @MainActor () -> Void
+    @State private var config: TranslationSession.Configuration?
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: tick) { newTick in
+                guard newTick > 0 else { return }
+                let src = Locale.Language(identifier: ScreenTextFastCore.appleLanguageIdentifier(for: sourceCode))
+                let dst = Locale.Language(identifier: ScreenTextFastCore.appleLanguageIdentifier(for: targetCode))
+                if var existing = config, existing.source == src, existing.target == dst {
+                    existing.invalidate()
+                    config = existing
+                } else {
+                    config = TranslationSession.Configuration(source: src, target: dst)
+                }
+            }
+            .translationTask(config) { session in
+                do {
+                    try await session.prepareTranslation()
+                } catch {}
+                await MainActor.run { onFinished() }
+            }
+    }
+}
+#endif

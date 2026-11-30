@@ -747,4 +747,107 @@ final class ScreenTextInPlaceTests: XCTestCase {
         XCTAssertEqual(kvItems[1].translatedText, "已启用")
         XCTAssertEqual(kvItems[1].box, kvRow.cells[1].box)
     }
+
+    // MARK: - 10. Fast translation core: Apple batching, SSE parsing, parallel chunking, engine config
+
+    func testFastTranslateCoreBatchSSEChunkingAndEngineConfig() {
+        // 1. Language mapping & resolution
+        XCTAssertEqual(ScreenTextFastCore.appleLanguageIdentifier(for: "zh"), "zh-Hans")
+        XCTAssertEqual(ScreenTextFastCore.appleLanguageIdentifier(for: "zh-Hant"), "zh-Hant")
+        XCTAssertEqual(ScreenTextFastCore.appleLanguageIdentifier(for: "en|keep"), "en")
+
+        let autoEn = ScreenTextFastCore.resolveLanguagePair(request: "auto:zh|en", detected: "en")
+        XCTAssertEqual(autoEn?.source, "en")
+        XCTAssertEqual(autoEn?.target, "zh")
+        let autoZh = ScreenTextFastCore.resolveLanguagePair(request: "auto:zh|en", detected: "zh")
+        XCTAssertEqual(autoZh?.source, "zh")
+        XCTAssertEqual(autoZh?.target, "en")
+        let fixedJa = ScreenTextFastCore.resolveLanguagePair(request: "ja|keep", detected: "en")
+        XCTAssertEqual(fixedJa?.source, "en")
+        XCTAssertEqual(fixedJa?.target, "ja")
+
+        // 2. Apple batch plan skips pure numbers/URLs/code syntax, preserves list markers & table tabs, translates comments
+        let doc = ScreenTextDocument(
+            imageSize: CGSize(width: 500, height: 300),
+            text: "Hello world\n\n- Check status\n  - Nested note\n\nPlan\t$19\tActive\n\nlet x = foo(bar)\n// Save changes",
+            blocks: [
+                ScreenTextBlock(kind: .paragraph, box: CGRect(x: 0, y: 0, width: 200, height: 24),
+                                segments: [ScreenTextSegment(text: "Hello world", box: CGRect(x: 0, y: 0, width: 200, height: 24), lineHeight: 24)]),
+                ScreenTextBlock(kind: .list, box: CGRect(x: 0, y: 40, width: 250, height: 60),
+                                segments: [
+                                    ScreenTextSegment(text: "- Check status", box: CGRect(x: 0, y: 40, width: 200, height: 24), lineHeight: 24),
+                                    ScreenTextSegment(text: "  - Nested note", box: CGRect(x: 20, y: 70, width: 200, height: 24), lineHeight: 24, syntheticIndentSpaces: 2),
+                                ]),
+                ScreenTextBlock(kind: .table, box: CGRect(x: 0, y: 120, width: 400, height: 24),
+                                segments: [ScreenTextSegment(text: "Plan\t$19\tActive", box: CGRect(x: 0, y: 120, width: 400, height: 24), lineHeight: 24, cells: [
+                                    ScreenTextCell(text: "Plan", box: CGRect(x: 0, y: 120, width: 80, height: 24)),
+                                    ScreenTextCell(text: "$19", box: CGRect(x: 160, y: 120, width: 60, height: 24)),
+                                    ScreenTextCell(text: "Active", box: CGRect(x: 280, y: 120, width: 80, height: 24)),
+                                ])]),
+                ScreenTextBlock(kind: .preformatted, box: CGRect(x: 0, y: 170, width: 300, height: 55),
+                                segments: [
+                                    ScreenTextSegment(text: "let x = foo(bar)", box: CGRect(x: 0, y: 170, width: 200, height: 22), lineHeight: 22, monospaced: true),
+                                    ScreenTextSegment(text: "// Save changes", box: CGRect(x: 0, y: 200, width: 200, height: 22), lineHeight: 22, monospaced: true),
+                                ]),
+            ]
+        )
+        let plan = ScreenTextFastCore.appleBatchPlan(for: doc)
+        // Units: "Hello world", "Check status", "Nested note", "Plan", "Active", "Save changes" (skips "$19" and "let x = foo(bar)")
+        XCTAssertEqual(plan.units.map(\.text), ["Hello world", "Check status", "Nested note", "Plan", "Active", "Save changes"])
+        let mockTrans: [String: String] = [
+            plan.units[0].id: "你好世界",
+            plan.units[1].id: "检查状态",
+            plan.units[2].id: "嵌套备注",
+            plan.units[3].id: "方案",
+            plan.units[4].id: "已启用",
+            plan.units[5].id: "保存更改",
+        ]
+        XCTAssertEqual(plan.reassemble(with: mockTrans),
+                       "你好世界\n\n- 检查状态\n  - 嵌套备注\n\n方案\t$19\t已启用\n\nlet x = foo(bar)\n// 保存更改")
+
+        // 3. Parallel block chunking
+        let bigBlocks = (0..<6).map { i in
+            let s = String(repeating: "Word\(i) ", count: 15)
+            return ScreenTextBlock(kind: .paragraph, box: CGRect(x: 0, y: CGFloat(i * 40), width: 400, height: 30),
+                                   segments: [ScreenTextSegment(text: s, box: CGRect(x: 0, y: CGFloat(i * 40), width: 400, height: 30), lineHeight: 24)])
+        }
+        let bigDoc = ScreenTextDocument(imageSize: CGSize(width: 400, height: 300), text: bigBlocks.map(\.text).joined(separator: "\n\n"), blocks: bigBlocks)
+        let chunks = ScreenTextFastCore.parallelBlockChunks(for: bigDoc, maxChunks: 4)
+        XCTAssertGreaterThanOrEqual(chunks.count, 2)
+        XCTAssertLessThanOrEqual(chunks.count, 4)
+        XCTAssertEqual(chunks.flatMap { Array($0) }, Array(0..<6))
+
+        // 4. Cloud request builder & SSE parsers
+        let dsEndpoint = ScreenTextFastCore.CloudEndpoint(payload: [
+            "base_url": "https://api.deepseek.com", "model": "deepseek-flash", "key": "test-key", "protocol": "openai",
+        ])!
+        let dsBody = ScreenTextFastCore.cloudRequestBody(endpoint: dsEndpoint, text: "Hello", target: "zh", stream: true)
+        XCTAssertEqual(dsBody["stream"] as? Bool, true)
+        XCTAssertEqual((dsBody["thinking"] as? [String: String])?["type"], "disabled")
+
+        let dashEndpoint = ScreenTextFastCore.CloudEndpoint(payload: [
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "deepseek-v4.1-flash", "key": "test-key", "protocol": "openai",
+        ])!
+        let dashBody = ScreenTextFastCore.cloudRequestBody(endpoint: dashEndpoint, text: "Hello", target: "zh", stream: true)
+        XCTAssertEqual(dashBody["enable_thinking"] as? Bool, false)
+
+        XCTAssertEqual(ScreenTextFastCore.parseOpenAISSELine(#"data: {"choices":[{"delta":{"content":"你好"}}]}"#), "你好")
+        XCTAssertNil(ScreenTextFastCore.parseOpenAISSELine("data: [DONE]"))
+        XCTAssertEqual(ScreenTextFastCore.parseAnthropicSSELine(#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"世界"}}"#), "世界")
+        XCTAssertEqual(ScreenTextFastCore.cleanModelOutput("<think>internal</think>\n你好世界"), "你好世界")
+
+        // 5. ScreenTranslateConfig.engine serialization + SettingsCatalog search
+        var cfg = ScreenTranslateConfig()
+        XCTAssertEqual(cfg.engine, .model)
+        XCTAssertNil(cfg.json["engine"])
+        cfg.engine = .apple
+        XCTAssertEqual(cfg.json["engine"] as? String, "apple")
+        XCTAssertEqual(ScreenTranslateConfig(json: cfg.json).engine, .apple)
+
+        defer { Loc.setting = nil }
+        Loc.setting = "en"
+        XCTAssertTrue(SettingsCatalog.search("Apple Translation", off: []).contains { $0.entry.id == "screentext.translate_engine" })
+        Loc.setting = "zh-Hans"
+        XCTAssertTrue(SettingsCatalog.search("系统翻译", off: []).contains { $0.entry.id == "screentext.translate_engine" })
+    }
 }

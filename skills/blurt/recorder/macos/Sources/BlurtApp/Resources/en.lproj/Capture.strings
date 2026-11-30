@@ -408,6 +408,7 @@
 "capture.text.still_translating" = "Still translating…";
 "capture.text.translate_failed" = "Couldn’t translate · original copied";
 "capture.text.translate_needs_model" = "Translating needs a cloud model or a local polish model";
+"capture.text.translate_apple_pack" = "Download the macOS translation language pack in Settings";
 "capture.text.translate_key" = "The translation key isn’t valid · original copied";
 "capture.text.translate_quota" = "Translation service out of quota or busy · original copied";
 "capture.text.translate_offline" = "Can’t reach the translation service · original copied";

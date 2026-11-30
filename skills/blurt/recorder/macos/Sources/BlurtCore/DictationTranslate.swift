@@ -190,6 +190,8 @@ public struct ScreenTranslateConfig: Equatable {
     public var cloud = true
     /// how ⌥T shows the translation: `.copy` (default, copies/pastes) or `.inPlace` (overlay over the selected area)
     public var displayMode: ScreenTranslateDisplayMode = .copy
+    /// which translation engine ⌥T uses: `.model` (default, cloud/local model) or `.apple` (macOS 15+ on-device fast NMT)
+    public var engine: ScreenTranslateEngine = .model
 
     public init() {}
 
@@ -198,13 +200,16 @@ public struct ScreenTranslateConfig: Equatable {
         target = (o["target"] as? String).flatMap(DictationTranslateTarget.init) ?? .auto
         cloud = o["cloud"] as? Bool ?? true
         displayMode = (o["display"] as? String).flatMap(ScreenTranslateDisplayMode.init) ?? .copy
+        engine = (o["engine"] as? String).flatMap(ScreenTranslateEngine.init) ?? .model
     }
 
-    /// Always written (the key's presence says the migration happened): {"cloud": …}, target when not Auto, display when not Copy.
+    /// Always written (the key's presence says the migration happened): {"cloud": …}, target when not Auto,
+    /// display when not Copy, engine when not Model.
     public var json: [String: Any] {
         var o: [String: Any] = ["cloud": cloud]
         if target != .auto { o["target"] = target.rawValue }
         if displayMode != .copy { o["display"] = displayMode.rawValue }
+        if engine != .model { o["engine"] = engine.rawValue }
         return o
     }
 

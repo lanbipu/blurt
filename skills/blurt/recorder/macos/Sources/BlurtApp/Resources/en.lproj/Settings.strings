@@ -545,9 +545,19 @@
 "settings.screen_text.display.detail" = "In place shows the translation over the selected area without changing the clipboard or saving history.";
 "settings.screen_text.display.copy" = "Copy translation";
 "settings.screen_text.display.in_place" = "In place";
+"settings.screen_text.engine" = "Translation engine";
+"settings.screen_text.engine.model" = "Model";
+"settings.screen_text.engine.apple" = "Apple Translation";
+"settings.screen_text.engine.detail.model" = "Uses the model below with direct streaming.";
+"settings.screen_text.engine.detail.apple_ready" = "Translates offline on this Mac.";
+"settings.screen_text.engine.detail.apple_download" = "Download the macOS language pack to translate offline; until then, the model below is used.";
+"settings.screen_text.engine.detail.apple_unsupported" = "This language pair isn’t available in Apple Translation; the model below is used instead.";
+"settings.screen_text.engine.detail.apple_os" = "Requires macOS 15 or later; the model below is used instead.";
+"settings.screen_text.engine.download" = "Download Pack";
 "settings.kw.screentext.refine" = "OCR, accuracy, recognition, PaddleOCR, misread, symbols";
 "settings.kw.screentext.translate" = "translate, translation, language, target, auto, screen, option T";
 "settings.kw.screentext.translate_display" = "in place, overlay, replace, clipboard, copy translation, esc, translate, option T";
+"settings.kw.screentext.translate_engine" = "engine, speed, fast, apple, system, offline, streaming, model, translate";
 
 /* Start now: macOS's own speech recognition, the one cloud key, local models as an upgrade (docs/design/first-minute-speech.md) */
 "onboarding.start.detail" = "You can start dictating now. The two options below can improve accuracy.";

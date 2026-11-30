@@ -152,6 +152,14 @@ final class ScreenTextOverlay {
         view.setLoadingText(text)
     }
 
+    /// Progressive streaming / parallel-block update while translation is still running:
+    /// immediately renders finished blocks/lines in place so the user starts reading within ~350–600 ms.
+    func showPartialResult(token t: Int, patches: [ScreenTextPatch], imageSize: CGSize) {
+        guard shown, loading, token == t, !patches.isEmpty, let p = panel else { return }
+        view.showPartialResult(patches: patches, imageSize: imageSize)
+        p.orderFrontRegardless()
+    }
+
     /// Phase 2: fade away the loading wash & centered indicator to reveal the translated text directly inside the
     /// exact same selection frame, and show the compact docked toolbar outside it.
     func showResult(token t: Int, patches: [ScreenTextPatch], bilingualPairs: [ScreenTextBilingualPair] = [],
@@ -1174,6 +1182,23 @@ private final class ScreenTextOverlayView: NSView {
 
     func setLoadingText(_ text: String) {
         loadingView.update(text: text)
+    }
+
+    /// Progressive update during streaming / parallel block translation: clears the center spinner & wash
+    /// as soon as the first translated text arrives and renders completed patches live in place.
+    func showPartialResult(patches: [ScreenTextPatch], imageSize: CGSize) {
+        inCompareMode = false
+        let content = contentRect
+        compareView.isHidden = true
+        loadingView.stop()
+        loadingView.isHidden = true
+        loadingView.alphaValue = 0
+
+        patchesView.frame = content
+        patchesView.set(patches: patches, imageSize: imageSize)
+        patchesView.isHidden = false
+        patchesView.alphaValue = 1
+        needsDisplay = true
     }
 
     func showResult(patches: [ScreenTextPatch], imageSize: CGSize) {

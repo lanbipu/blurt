@@ -542,9 +542,19 @@
 "settings.screen_text.display.detail" = "原位显示会在选区原位置覆盖译文，不改动剪贴板，也不保存历史。";
 "settings.screen_text.display.copy" = "复制译文";
 "settings.screen_text.display.in_place" = "原位显示";
+"settings.screen_text.engine" = "翻译引擎";
+"settings.screen_text.engine.model" = "翻译模型";
+"settings.screen_text.engine.apple" = "系统翻译（极速）";
+"settings.screen_text.engine.detail.model" = "使用下方翻译模型，云端支持并发与流式加速。";
+"settings.screen_text.engine.detail.apple_ready" = "本机离线翻译，响应极快，无需联网。";
+"settings.screen_text.engine.detail.apple_download" = "需先下载系统离线翻译语言包，未下载时自动使用下方模型。";
+"settings.screen_text.engine.detail.apple_unsupported" = "系统翻译暂不支持该语言组合，将自动使用下方模型。";
+"settings.screen_text.engine.detail.apple_os" = "需要 macOS 15 或更高版本，当前使用下方模型。";
+"settings.screen_text.engine.download" = "下载语言包";
 "settings.kw.screentext.refine" = "OCR, 精确识别, 识别, 认错, 符号, PaddleOCR";
 "settings.kw.screentext.translate" = "翻译, 译文, 语言, 目标语言, 自动, 截图翻译";
 "settings.kw.screentext.translate_display" = "原位显示, 覆盖, 浮层, 译文, 剪贴板, 复制译文, Esc, 截图翻译";
+"settings.kw.screentext.translate_engine" = "翻译引擎, 速度, 极速, 系统翻译, 苹果翻译, 离线, 流式, 模型";
 
 /* Start now: macOS's own speech recognition, the one cloud key, local models as an upgrade (docs/design/first-minute-speech.md) */
 "onboarding.start.detail" = "已可开始听写。以下两项为可选，可提高准确度。";
