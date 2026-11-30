@@ -387,9 +387,10 @@ public enum SettingsCatalog {
             row("dictation.models", "dictation.data", D("dictation.models.section"), detail: D("dictation.models.detail")),
             row("dictation.lab", "dictation.advanced", "settings.general.dictation_lab", detail: S("settings.general.dictation_lab.hint")),
 
-            // Copy Text from Screen: ⌥C's second reading; ⌥T's target (its own, not dictation's) and the model that translates
+            // Copy Text from Screen: ⌥C's second reading; ⌥T's target (its own, not dictation's), display mode, and the model that translates
             row("screentext.refine", "screentext.copy", "settings.general.screen_text", more: S("settings.general.screen_text.hint")),
             row("screentext.translate", "screentext.translation", "settings.screen_text.translate"),
+            row("screentext.translate_display", "screentext.translation", "settings.screen_text.display", detail: S("settings.screen_text.display.detail")),
             row("screentext.translate_model", "screentext.translation", SettingsText("models.uses.translate", "Models")),
             row("screentext.history_keep", "screentext.history_section", "settings.screen_text.history.keep"),
             row("screentext.history", "screentext.history_section", "settings.screen_text.history",

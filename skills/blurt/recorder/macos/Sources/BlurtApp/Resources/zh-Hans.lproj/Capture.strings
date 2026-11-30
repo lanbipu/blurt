@@ -419,6 +419,12 @@
 "capture.text.translation_pasted" = "已粘贴译文";
 "capture.text.translation_copied" = "已复制译文";
 "capture.text.already" = "已是%@ · 原文已复制";
+"capture.text.already_in_place" = "已是%@";
+"capture.text.translate_failed_in_place" = "翻译失败";
+"capture.text.translate_key_in_place" = "翻译服务的 Key 无效";
+"capture.text.translate_quota_in_place" = "翻译服务额度已用完或请求过于频繁";
+"capture.text.translate_offline_in_place" = "无法连接翻译服务";
+"capture.text.overlay.ax" = "原位译文";
 "capture.text.card.copy" = "复制";
 "capture.text.card.copied" = "已复制";
 "capture.text.card.ax" = "取到的文字";

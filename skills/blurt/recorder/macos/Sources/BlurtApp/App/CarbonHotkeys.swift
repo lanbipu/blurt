@@ -43,7 +43,13 @@ func installHotkeyHandler() {
 }
 
 @discardableResult
-func registerHotkey(_ k: HK, key: Int, mods: Int) -> OSStatus { HotkeyCenter.shared.registerRaw(k.rawValue, code: key, mods: mods) }
+func registerHotkey(_ k: HK, key: Int, mods: Int) -> OSStatus {
+    // Yield any open in-place translation overlay before another Blurt flow claims plain Esc (Carbon refuses duplicate key+mods in one process).
+    if k != .translateEsc, key == kVK_Escape, mods == 0, ScreenTextOverlay.shared.shown {
+        ScreenTextOverlay.shared.close(why: "interrupted", notifyCancel: true)
+    }
+    return HotkeyCenter.shared.registerRaw(k.rawValue, code: key, mods: mods)
+}
 
 func unregisterHotkey(_ k: HK) { HotkeyCenter.shared.unregisterRaw(k.rawValue) }
 

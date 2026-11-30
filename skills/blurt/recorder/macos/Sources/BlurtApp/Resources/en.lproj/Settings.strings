@@ -541,8 +541,13 @@
 "settings.screen_text.section.copy" = "Copy (⌥C)";
 "settings.screen_text.section.translate" = "Translate (⌥T)";
 "settings.screen_text.translate" = "⌥T translates into";
+"settings.screen_text.display" = "Show translation";
+"settings.screen_text.display.detail" = "In place shows the translation over the selected area without changing the clipboard or saving history.";
+"settings.screen_text.display.copy" = "Copy translation";
+"settings.screen_text.display.in_place" = "In place";
 "settings.kw.screentext.refine" = "OCR, accuracy, recognition, PaddleOCR, misread, symbols";
 "settings.kw.screentext.translate" = "translate, translation, language, target, auto, screen, option T";
+"settings.kw.screentext.translate_display" = "in place, overlay, replace, clipboard, copy translation, esc, translate, option T";
 
 /* Start now: macOS's own speech recognition, the one cloud key, local models as an upgrade (docs/design/first-minute-speech.md) */
 "onboarding.start.detail" = "You can start dictating now. The two options below can improve accuracy.";

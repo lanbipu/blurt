@@ -419,6 +419,12 @@
 "capture.text.translation_pasted" = "Translation pasted";
 "capture.text.translation_copied" = "Translation copied";
 "capture.text.already" = "Already in %@ · original copied";
+"capture.text.already_in_place" = "Already in %@";
+"capture.text.translate_failed_in_place" = "Couldn’t translate";
+"capture.text.translate_key_in_place" = "The translation key isn’t valid";
+"capture.text.translate_quota_in_place" = "Translation service out of quota or busy";
+"capture.text.translate_offline_in_place" = "Can’t reach the translation service";
+"capture.text.overlay.ax" = "In-place translation";
 "capture.text.card.copy" = "Copy";
 "capture.text.card.copied" = "Copied";
 "capture.text.card.ax" = "Text from Screen";

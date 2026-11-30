@@ -181,12 +181,15 @@ public struct DictationTranslateConfig: Equatable {
     public func startsOn(bundle: String?) -> Bool { bundle.map(apps.contains) ?? false }
 }
 
-/// ⌥T's own settings (record.screen_text.translate, 2026-10-30): "⌥T translates into" and its cloud switch — reading
-/// usually goes the other way from writing, so they aren't dictation's.
+/// ⌥T's own settings (record.screen_text.translate, 2026-10-30): "⌥T translates into", its cloud switch, and how the
+/// translation is shown (copy by default, or in place over the selected area). Reading usually goes the other way from
+/// writing, so they aren't dictation's.
 public struct ScreenTranslateConfig: Equatable {
     public var target: DictationTranslateTarget = .auto
     /// the cloud model translates when one is set up
     public var cloud = true
+    /// how ⌥T shows the translation: `.copy` (default, copies/pastes) or `.inPlace` (overlay over the selected area)
+    public var displayMode: ScreenTranslateDisplayMode = .copy
 
     public init() {}
 
@@ -194,12 +197,14 @@ public struct ScreenTranslateConfig: Equatable {
         guard let o = json else { return }
         target = (o["target"] as? String).flatMap(DictationTranslateTarget.init) ?? .auto
         cloud = o["cloud"] as? Bool ?? true
+        displayMode = (o["display"] as? String).flatMap(ScreenTranslateDisplayMode.init) ?? .copy
     }
 
-    /// Always written (the key's presence says the migration happened): {"cloud": …} and the target when not Auto.
+    /// Always written (the key's presence says the migration happened): {"cloud": …}, target when not Auto, display when not Copy.
     public var json: [String: Any] {
         var o: [String: Any] = ["cloud": cloud]
         if target != .auto { o["target"] = target.rawValue }
+        if displayMode != .copy { o["display"] = displayMode.rawValue }
         return o
     }
 

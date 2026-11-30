@@ -538,8 +538,13 @@
 "settings.screen_text.section.copy" = "取字（⌥C）";
 "settings.screen_text.section.translate" = "翻译（⌥T）";
 "settings.screen_text.translate" = "⌥T 翻译成";
+"settings.screen_text.display" = "翻译显示方式";
+"settings.screen_text.display.detail" = "原位显示会在选区原位置覆盖译文，不改动剪贴板，也不保存历史。";
+"settings.screen_text.display.copy" = "复制译文";
+"settings.screen_text.display.in_place" = "原位显示";
 "settings.kw.screentext.refine" = "OCR, 精确识别, 识别, 认错, 符号, PaddleOCR";
 "settings.kw.screentext.translate" = "翻译, 译文, 语言, 目标语言, 自动, 截图翻译";
+"settings.kw.screentext.translate_display" = "原位显示, 覆盖, 浮层, 译文, 剪贴板, 复制译文, Esc, 截图翻译";
 
 /* Start now: macOS's own speech recognition, the one cloud key, local models as an upgrade (docs/design/first-minute-speech.md) */
 "onboarding.start.detail" = "已可开始听写。以下两项为可选，可提高准确度。";

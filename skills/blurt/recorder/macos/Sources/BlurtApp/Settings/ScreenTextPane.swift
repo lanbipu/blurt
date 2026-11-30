@@ -47,7 +47,7 @@ final class ScreenTextModel: ObservableObject {
         change(&c)
         ScreenTextCopy.setTranslateConfig(c)
         translate = c
-        emit(["event": "screen_text_setting", "key": "translate", "target": c.target.rawValue])
+        emit(["event": "screen_text_setting", "key": "translate", "target": c.target.rawValue, "display": c.displayMode.rawValue])
     }
 
     /// A shorter period, or Don't keep, that would delete entries asks first; Cancel keeps the period as it was.
@@ -165,12 +165,19 @@ struct ScreenTextPane: View {
         }
     }
 
-    /// ⌥T: into what (Auto: your own language ↔ the other one, named), and which model translates.
+    /// ⌥T: into what (Auto: your own language ↔ the other one, named), display mode (copy vs in place), and which model translates.
     @ViewBuilder var translateRows: some View {
         SettingRow("screentext.translate", detail: TranslateTargets.autoNote(m.translate.target) ?? TranslateTargets.autoOthers(m.translate.target)) {
             ChoicePopup(label: T("settings.screen_text.translate"), choices: TranslateTargets.choices(),
                         selection: Binding(get: { m.translate.target }, set: { v in m.setTranslate { $0.target = v } }),
                         width: TranslateTargets.popupWidth, dividers: [1])
+        }
+        SettingRow("screentext.translate_display") {
+            ChoicePopup(label: T("settings.screen_text.display"),
+                        choices: [(.copy, T("settings.screen_text.display.copy")),
+                                  (.inPlace, T("settings.screen_text.display.in_place"))],
+                        selection: Binding(get: { m.translate.displayMode }, set: { v in m.setTranslate { $0.displayMode = v } }),
+                        width: TranslateTargets.popupWidth)
         }
         CloudObserving {
             SettingRow("screentext.translate_model", detail: CloudText.uses(.translate)) { JobChangeButton(job: .translate) }
