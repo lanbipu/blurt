@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Sync local Blurt feature branch with upstream (AGIHunt/blurt), run tests, build a self-contained
 # Blurt.app (without Sparkle auto-update so official pushes never overwrite local features), sign with
-# the fixed bundle-id designated requirement (preserving macOS permissions across rebuilds), and
-# install to /Applications/Blurt.app.
+# a persistent local Code Signing certificate ("Blurt Local" by default, falling back to fixed
+# bundle-id ad-hoc signing) so macOS TCC permissions survive every rebuild, and install to
+# /Applications/Blurt.app.
+#
+# Environment:
+#   BLURT_LOCAL_SIGN_IDENTITY  Code signing identity name or SHA-1 (default: "Blurt Local")
 #
 # Usage:
 #   scripts/sync-and-build-local.sh                  # fetch upstream, rebase current branch, test, build & install
@@ -32,7 +36,7 @@ while [ $# -gt 0 ]; do
     --build-only) MODE="build" ;;
     --no-install) INSTALL=0 ;;
     --skip-tests) RUN_TESTS=0 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -159,8 +163,7 @@ printf '%s (%s) %s-local\n' "$VERSION" "$BUILD" "$SHORT_SHA" > "$SK/.version"
   -c "Set :CFBundleVersion $BUILD" \
   "$APP/Contents/Info.plist"
 
-# ------------------------------------------------------------------ ad-hoc sign with fixed designated requirement
-say "Signing Blurt.app (identifier dev.blurt.recorder)"
+# ------------------------------------------------------------------ sign (prefer trusted local certificate for TCC persistence)
 ENT=$(mktemp "${TMPDIR:-/tmp}/blurt-local-ent.XXXXXX.plist")
 trap 'rm -f "$ENT"' EXIT
 cat > "$ENT" <<'PLIST'
@@ -171,8 +174,22 @@ cat > "$ENT" <<'PLIST'
 </dict></plist>
 PLIST
 
-codesign --force --sign - --entitlements "$ENT" --identifier dev.blurt.recorder \
-  -r='designated => identifier "dev.blurt.recorder"' "$APP"
+WANT_SIGN=${BLURT_LOCAL_SIGN_IDENTITY:-Blurt Local}
+SIGN_HASH=""
+if [ "$WANT_SIGN" != "-" ]; then
+  SIGN_HASH=$(security find-identity -v -p codesigning 2>/dev/null \
+    | awk -v target="$WANT_SIGN" '$2 ~ /^[0-9A-Fa-f]{40}$/ && ($2 == target || index($0, "\"" target "\"") > 0) { print $2; exit }')
+fi
+
+if [ -n "$SIGN_HASH" ]; then
+  say "Signing Blurt.app with certificate '$WANT_SIGN' ($SIGN_HASH)"
+  codesign --force --sign "$SIGN_HASH" --entitlements "$ENT" --identifier dev.blurt.recorder "$APP"
+else
+  warn "Trusted code signing identity '$WANT_SIGN' not found — falling back to ad-hoc signing (macOS permissions may need re-granting across rebuilds)"
+  say "Signing Blurt.app (ad-hoc, identifier dev.blurt.recorder)"
+  codesign --force --sign - --entitlements "$ENT" --identifier dev.blurt.recorder \
+    -r='designated => identifier "dev.blurt.recorder"' "$APP"
+fi
 codesign --verify --deep --strict "$APP"
 
 if [ "$INSTALL" -eq 0 ]; then
@@ -225,5 +242,15 @@ rm -rf "$OLD"
 codesign --verify --deep --strict "$INSTALL_APP"
 
 say "Launching Blurt $VERSION ($BUILD, $SHORT_SHA)"
-open "$INSTALL_APP"
+# Wait briefly so LaunchServices clears the replaced bundle's previous process record (avoids -600 procNotFound).
+sleep 0.5
+launched=0
+for _ in 1 2 3; do
+  if open "$INSTALL_APP" 2>/dev/null; then
+    launched=1
+    break
+  fi
+  sleep 1
+done
+[ "$launched" -eq 1 ] || open "$INSTALL_APP"
 say "Done!"
