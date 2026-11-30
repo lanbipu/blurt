@@ -431,10 +431,8 @@
 "capture.text.overlay.mode.original" = "Original";
 "capture.text.overlay.mode.original.tip" = "Switch to original (hold ⌥ to peek)";
 "capture.text.overlay.mode.compare" = "Compare";
-"capture.text.overlay.mode.compare.tip" = "Original above, translation below";
+"capture.text.overlay.mode.compare.tip" = "Show original and translation line by line";
 "capture.text.overlay.copy" = "Copy";
-"capture.text.overlay.compare.original" = "Original";
-"capture.text.overlay.compare.translation" = "Translation";
 "capture.text.card.copy" = "Copy";
 "capture.text.card.copied" = "Copied";
 "capture.text.card.ax" = "Text from Screen";

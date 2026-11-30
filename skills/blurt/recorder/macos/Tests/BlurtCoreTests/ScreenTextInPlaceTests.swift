@@ -504,53 +504,247 @@ final class ScreenTextInPlaceTests: XCTestCase {
         XCTAssertTrue(SettingsCatalog.search("原位显示", off: []).contains { $0.entry.id == "screentext.translate_display" })
     }
 
-    // MARK: - 7. Compare layout (original above, translation below) & toolbar docking
+    // MARK: - 7. Interleaved line-by-line bilingual pairs & toolbar docking
 
-    func testCompareLayoutAndToolbarDocking() {
+    func testBilingualPairsAndToolbarDocking() {
+        // 1. Mixed document: paragraph + list + multi-column table + code (one unchanged line, one translated comment)
+        let paraSeg = ScreenTextSegment(text: "First paragraph text.", box: CGRect(x: 0, y: 0, width: 400, height: 30), lineHeight: 24)
+        let listSeg1 = ScreenTextSegment(text: "- Item one", box: CGRect(x: 0, y: 50, width: 300, height: 24), lineHeight: 24)
+        let listSeg2 = ScreenTextSegment(text: "- Item two", box: CGRect(x: 0, y: 80, width: 300, height: 24), lineHeight: 24)
+        let tableRow = ScreenTextSegment(
+            text: "Plan\tPrice",
+            box: CGRect(x: 0, y: 120, width: 400, height: 24),
+            lineHeight: 24,
+            cells: [
+                ScreenTextCell(text: "Plan", box: CGRect(x: 0, y: 120, width: 140, height: 24)),
+                ScreenTextCell(text: "Price", box: CGRect(x: 200, y: 120, width: 120, height: 24)),
+            ]
+        )
+        let codeSeg1 = ScreenTextSegment(text: "let count = 42", box: CGRect(x: 0, y: 160, width: 220, height: 22), lineHeight: 22, monospaced: true)
+        let codeSeg2 = ScreenTextSegment(text: "// Save changes", box: CGRect(x: 0, y: 190, width: 240, height: 22), lineHeight: 22, monospaced: true)
+
+        let doc = ScreenTextDocument(
+            imageSize: CGSize(width: 500, height: 240),
+            text: "First paragraph text.\n\n- Item one\n- Item two\n\nPlan\tPrice\n\nlet count = 42\n// Save changes",
+            blocks: [
+                ScreenTextBlock(kind: .paragraph, box: paraSeg.box, segments: [paraSeg]),
+                ScreenTextBlock(kind: .list, box: listSeg1.box.union(listSeg2.box), segments: [listSeg1, listSeg2]),
+                ScreenTextBlock(kind: .table, box: tableRow.box, segments: [tableRow]),
+                ScreenTextBlock(kind: .preformatted, box: codeSeg1.box.union(codeSeg2.box), segments: [codeSeg1, codeSeg2]),
+            ]
+        )
+        let translated = "第一段正文。\n\n- 第一项\n- 第二项\n\n方案\t价格\n\nlet count = 42\n// 保存更改"
+
+        let pairs = ScreenTextInPlace.bilingualPairs(document: doc, translated: translated)
+        XCTAssertEqual(pairs.count, 6)
+        XCTAssertEqual(pairs[0].original, "First paragraph text.")
+        XCTAssertEqual(pairs[0].translation, "第一段正文。")
+        XCTAssertEqual(pairs[1].original, "- Item one")
+        XCTAssertEqual(pairs[1].translation, "- 第一项")
+        XCTAssertEqual(pairs[2].original, "- Item two")
+        XCTAssertEqual(pairs[2].translation, "- 第二项")
+        // Multi-column table cells are grouped back into one row pair for clean row-by-row comparison
+        XCTAssertEqual(pairs[3].original, "Plan  |  Price")
+        XCTAssertEqual(pairs[3].translation, "方案  |  价格")
+        // Unchanged code line is flagged unchanged so compare view renders it once cleanly
+        XCTAssertTrue(pairs[4].unchanged)
+        XCTAssertTrue(pairs[4].monospaced)
+        XCTAssertFalse(pairs[5].unchanged)
+        XCTAssertEqual(pairs[5].original, "// Save changes")
+        XCTAssertEqual(pairs[5].translation, "// 保存更改")
+
+        // 2. Toolbar docking stays outside selection and inside visible screen (flips above when near bottom)
         let screen = CGRect(x: 0, y: 0, width: 1440, height: 875)
-
-        // 1. Typical paragraph in the middle of the screen: fits completely without scrolling and preserves width
-        let midSel = CGRect(x: 200, y: 500, width: 480, height: 140)
-        let mid = ScreenTextInPlace.compareLayout(selectionFrame: midSel, screenVisibleFrame: screen,
-                                                  translationContentHeight: 160, toolbarReserve: 42)
-        XCTAssertEqual(mid.panelFrame.width, 480)
-        XCTAssertFalse(mid.topScrolls)
-        XCTAssertFalse(mid.bottomScrolls)
-        XCTAssertEqual(mid.topContentHeight, 140)
-        XCTAssertEqual(mid.bottomContentHeight, 160)
-        XCTAssertGreaterThanOrEqual(mid.panelFrame.minY, screen.minY + 8)
-        XCTAssertLessThanOrEqual(mid.panelFrame.maxY, screen.maxY - 8)
-
-        // Toolbar docks below right-aligned when space allows
         let barSize = CGSize(width: 280, height: 34)
-        let bar = ScreenTextInPlace.toolbarFrame(toolbarSize: barSize, around: mid.panelFrame, screenVisibleFrame: screen)
-        XCTAssertEqual(bar.maxX, mid.panelFrame.maxX)
-        XCTAssertEqual(bar.maxY, mid.panelFrame.minY - 8)
 
-        // 2. Narrow 1-word selection expands cleanly to compareMinWidth (320 pt) and clamps near screen right edge
-        let narrowRight = CGRect(x: 1320, y: 400, width: 90, height: 32)
-        let narrow = ScreenTextInPlace.compareLayout(selectionFrame: narrowRight, screenVisibleFrame: screen,
-                                                     translationContentHeight: 44, toolbarReserve: 42)
-        XCTAssertEqual(narrow.panelFrame.width, ScreenTextInPlace.compareMinWidth)
-        XCTAssertLessThanOrEqual(narrow.panelFrame.maxX, screen.maxX - 8)
+        let midSel = CGRect(x: 200, y: 500, width: 480, height: 140)
+        let midBar = ScreenTextInPlace.toolbarFrame(toolbarSize: barSize, around: midSel, screenVisibleFrame: screen)
+        XCTAssertEqual(midBar.maxX, midSel.maxX)
+        XCTAssertEqual(midBar.maxY, midSel.minY - 8)
 
-        // 3. Selection near bottom of screen shifts upward so compare card + toolbar stay inside visible screen
-        let bottomSel = CGRect(x: 300, y: 20, width: 400, height: 120)
-        let bottom = ScreenTextInPlace.compareLayout(selectionFrame: bottomSel, screenVisibleFrame: screen,
-                                                     translationContentHeight: 180, toolbarReserve: 42)
-        XCTAssertGreaterThanOrEqual(bottom.panelFrame.minY, screen.minY + 8 + 42)
-        XCTAssertLessThanOrEqual(bottom.panelFrame.maxY, screen.maxY - 8)
-        let bottomBar = ScreenTextInPlace.toolbarFrame(toolbarSize: barSize, around: bottom.panelFrame, screenVisibleFrame: screen)
-        XCTAssertGreaterThanOrEqual(bottomBar.minY, screen.minY + 8)
+        let bottomSel = CGRect(x: 300, y: 12, width: 400, height: 120)
+        let bottomBar = ScreenTextInPlace.toolbarFrame(toolbarSize: barSize, around: bottomSel, screenVisibleFrame: screen)
+        XCTAssertEqual(bottomBar.minY, bottomSel.maxY + 8)
+        XCTAssertLessThanOrEqual(bottomBar.maxY, screen.maxY - 8)
+    }
 
-        // 4. Very tall selection + very long translation caps inside visible screen and enables scrolling on both halves
-        let tallSel = CGRect(x: 100, y: 120, width: 500, height: 650)
-        let tall = ScreenTextInPlace.compareLayout(selectionFrame: tallSel, screenVisibleFrame: screen,
-                                                   translationContentHeight: 700, toolbarReserve: 42)
-        XCTAssertTrue(tall.topScrolls)
-        XCTAssertTrue(tall.bottomScrolls)
-        XCTAssertLessThanOrEqual(tall.panelFrame.height, screen.height - 16 - 42)
-        XCTAssertGreaterThanOrEqual(tall.panelFrame.minY, screen.minY + 8)
-        XCTAssertLessThanOrEqual(tall.panelFrame.maxY, screen.maxY - 8)
+    // MARK: - 8. Deep-review edge cases (empty cell, Pass 2 list regroup, whitespace lines, mutedInk WCAG, preformatted cells)
+
+    func testReviewEdgeCasesAlignmentBilingualPairsAndMutedInkContrast() throws {
+        // 1. Empty translated table cell falls back to original text AND marks unchanged == true (preserves crisp original pixels)
+        let row = ScreenTextSegment(
+            text: "Plan\t$19\tActive",
+            box: CGRect(x: 10, y: 10, width: 400, height: 24),
+            lineHeight: 24,
+            cells: [
+                ScreenTextCell(text: "Plan", box: CGRect(x: 10, y: 10, width: 80, height: 24)),
+                ScreenTextCell(text: "$19", box: CGRect(x: 150, y: 10, width: 60, height: 24)),
+                ScreenTextCell(text: "Active", box: CGRect(x: 300, y: 10, width: 110, height: 24)),
+            ]
+        )
+        let tableDoc = ScreenTextDocument(imageSize: CGSize(width: 450, height: 60), text: row.text, blocks: [
+            ScreenTextBlock(kind: .table, box: row.box, segments: [row]),
+        ])
+        let emptyCellItems = ScreenTextInPlace.align(document: tableDoc, translated: "方案\t   \t已启用")
+        XCTAssertEqual(emptyCellItems.count, 3)
+        XCTAssertEqual(emptyCellItems[1].translatedText, "$19")
+        XCTAssertTrue(emptyCellItems[1].unchanged)
+
+        // 2. Pass 2: model dropped blank line between paragraph and list AND wrapped a list item across 2 lines,
+        //    while two non-list lines before the list stay separate (never glued together).
+        let intro1 = ScreenTextSegment(text: "Overview", box: CGRect(x: 20, y: 20, width: 300, height: 24), lineHeight: 24)
+        let intro2 = ScreenTextSegment(text: "Details below:", box: CGRect(x: 20, y: 50, width: 300, height: 24), lineHeight: 24)
+        let item1 = ScreenTextSegment(text: "- First item", box: CGRect(x: 20, y: 100, width: 300, height: 24), lineHeight: 24)
+        let item2 = ScreenTextSegment(text: "- Second item", box: CGRect(x: 20, y: 130, width: 300, height: 24), lineHeight: 24)
+        let mixedDoc = ScreenTextDocument(
+            imageSize: CGSize(width: 400, height: 200),
+            text: "Overview\nDetails below:\n\n- First item\n- Second item",
+            blocks: [
+                ScreenTextBlock(kind: .paragraph, box: intro1.box.union(intro2.box), segments: [intro1, intro2]),
+                ScreenTextBlock(kind: .list, box: item1.box.union(item2.box), segments: [item1, item2]),
+            ]
+        )
+        let droppedAndWrapped = ScreenTextInPlace.align(
+            document: mixedDoc,
+            translated: "概述\n详情如下：\n- 第一项内容\n续行补充\n- 第二项"
+        )
+        XCTAssertEqual(droppedAndWrapped.count, 4)
+        XCTAssertEqual(droppedAndWrapped.map(\.translatedText), ["概述", "详情如下：", "- 第一项内容续行补充", "- 第二项"])
+
+        // 3. bilingualPairs handles whitespace-only blank lines inside multi-line fallback items
+        let fallbackItem = ScreenTextAlignedItem(
+            kind: .paragraph,
+            sourceText: "Line one\n   \nLine two",
+            translatedText: "第一行\n\n第二行",
+            box: CGRect(x: 0, y: 0, width: 300, height: 60),
+            blockBox: CGRect(x: 0, y: 0, width: 300, height: 60),
+            lineHeight: 24
+        )
+        let wsPairs = ScreenTextInPlace.bilingualPairs(from: [fallbackItem])
+        XCTAssertEqual(wsPairs.count, 2)
+        XCTAssertEqual(wsPairs[0].original, "Line one")
+        XCTAssertEqual(wsPairs[0].translation, "第一行")
+        XCTAssertEqual(wsPairs[1].original, "Line two")
+        XCTAssertEqual(wsPairs[1].translation, "第二行")
+
+        // 4. buildPatches(from:image:) matches buildPatches(document:image:translated:)
+        let img = renderTextImage(width: 450, height: 60, bg: (1, 1, 1), fg: (0.08, 0.08, 0.08),
+                                  text: "Plan   $19   Active", at: CGPoint(x: 10, y: 12))
+        let aligned = ScreenTextInPlace.align(document: tableDoc, translated: "方案\t$19\t已启用")
+        let pDirect = ScreenTextInPlace.buildPatches(document: tableDoc, image: img, translated: "方案\t$19\t已启用")
+        let pFrom = ScreenTextInPlace.buildPatches(from: aligned, image: img)
+        XCTAssertEqual(pDirect, pFrom)
+
+        // 5. mutedInk preserves WCAG AA contrast (>= 4.5:1) across light, dark, muted gray, and Solarized surfaces
+        let surfaces: [(ScreenTextColor, ScreenTextColor)] = [
+            (.white, .darkInk),
+            (ScreenTextColor(r8: 30, g8: 30, b8: 30), .lightInk),
+            (ScreenTextColor(r8: 238, g8: 238, b8: 238), ScreenTextColor(r8: 85, g8: 85, b8: 85)),
+            (ScreenTextColor(r8: 32, g8: 32, b8: 36), ScreenTextColor(r8: 160, g8: 160, b8: 168)),
+            (ScreenTextColor(r8: 253, g8: 246, b8: 227), ScreenTextColor(r8: 101, g8: 123, b8: 131)),
+        ]
+        for (bg, fg) in surfaces {
+            let muted = ScreenTextInPlace.mutedInk(foreground: fg, background: bg)
+            XCTAssertGreaterThanOrEqual(bg.contrast(with: muted), 4.5, "mutedInk contrast dropped below WCAG AA")
+        }
+        // On high-contrast white/black, mutedInk is genuinely softer than full ink
+        let softOnWhite = ScreenTextInPlace.mutedInk(foreground: .darkInk, background: .white)
+        XCTAssertGreaterThan(softOnWhite.luminance, ScreenTextColor.darkInk.luminance + 0.05)
+
+        // 6. Preformatted multi-column row keeps cell.text free of synthetic indent spaces
+        let gray = solidGray(width: 700, height: 200)
+        let codeA = S.Piece(text: "header", box: CGRect(x: 20, y: 20, width: 80, height: 22))
+        let codeB1 = S.Piece(text: "key", box: CGRect(x: 76, y: 50, width: 45, height: 22))
+        let codeB2 = S.Piece(text: "value", box: CGRect(x: 240, y: 50, width: 65, height: 22))
+        let preDoc = S.layoutDocument([codeA, codeB1, codeB2], gray)
+        XCTAssertEqual(preDoc.blocks.first?.kind, .preformatted)
+        XCTAssertEqual(preDoc.blocks.first?.segments[1].cells.map(\.text), ["key", "value"])
+    }
+
+    // MARK: - 9. Mid-gray WCAG contrast, sentence-level bilingual compare, and newline-split key-value cells
+
+    func testMidGrayContrastSentenceCompareAndNewlineSplitCells() {
+        // 1. Mid-gray backgrounds where neither darkInk nor lightInk reaches 4.5:1 still guarantee WCAG AA via pure black/white.
+        let midGrays = [
+            ScreenTextColor(r8: 118, g8: 118, b8: 118),
+            ScreenTextColor(r8: 120, g8: 120, b8: 120),
+            ScreenTextColor(r8: 128, g8: 128, b8: 128),
+        ]
+        for bg in midGrays {
+            let nilInk = ScreenTextPixelBuffer.ensureContrast(ink: nil, against: bg, minContrast: 4.5)
+            XCTAssertGreaterThanOrEqual(bg.contrast(with: nilInk), 4.5, "nil ink failed WCAG AA on mid-gray")
+            let lightFaint = ScreenTextPixelBuffer.ensureContrast(ink: ScreenTextColor(r8: 135, g8: 135, b8: 135), against: bg, minContrast: 4.5)
+            XCTAssertGreaterThanOrEqual(bg.contrast(with: lightFaint), 4.5, "light faint ink failed WCAG AA on mid-gray")
+            let darkFaint = ScreenTextPixelBuffer.ensureContrast(ink: ScreenTextColor(r8: 105, g8: 105, b8: 105), against: bg, minContrast: 4.5)
+            XCTAssertGreaterThanOrEqual(bg.contrast(with: darkFaint), 4.5, "dark faint ink failed WCAG AA on mid-gray")
+            let muted = ScreenTextInPlace.mutedInk(foreground: nilInk, background: bg)
+            XCTAssertGreaterThanOrEqual(bg.contrast(with: muted), 4.5, "mutedInk failed WCAG AA on mid-gray")
+        }
+
+        // 2. Multi-sentence paragraph splits sentence-by-sentence in Compare (respecting abbreviations, versions, and \n-broken translations).
+        let multiPara = ScreenTextAlignedItem(
+            kind: .paragraph,
+            sourceText: "Blurt v1.2.2 supports Dr. Smith's workflow, e.g. quick OCR. It runs locally on macOS! Does it touch the clipboard? Never.",
+            translatedText: "Blurt v1.2.2 支持 Smith 博士的工作流，例如快速取字。\n它在 macOS 本地运行！\n它会改动剪贴板吗？绝不。",
+            box: CGRect(x: 0, y: 0, width: 480, height: 90),
+            blockBox: CGRect(x: 0, y: 0, width: 480, height: 90),
+            lineHeight: 24
+        )
+        let sentPairs = ScreenTextInPlace.bilingualPairs(from: [multiPara])
+        XCTAssertEqual(sentPairs.count, 4)
+        XCTAssertEqual(sentPairs[0].original, "Blurt v1.2.2 supports Dr. Smith's workflow, e.g. quick OCR.")
+        XCTAssertEqual(sentPairs[0].translation, "Blurt v1.2.2 支持 Smith 博士的工作流，例如快速取字。")
+        XCTAssertEqual(sentPairs[1].original, "It runs locally on macOS!")
+        XCTAssertEqual(sentPairs[1].translation, "它在 macOS 本地运行！")
+        XCTAssertEqual(sentPairs[2].original, "Does it touch the clipboard?")
+        XCTAssertEqual(sentPairs[2].translation, "它会改动剪贴板吗？")
+        XCTAssertEqual(sentPairs[3].original, "Never.")
+        XCTAssertEqual(sentPairs[3].translation, "绝不。")
+
+        // Mismatched sentence counts (translator merged two sentences into one) gracefully stay as one aligned pair.
+        let mergedPara = ScreenTextAlignedItem(
+            kind: .paragraph,
+            sourceText: "First sentence. Second sentence. Third sentence.",
+            translatedText: "前两句合并翻译。第三句。",
+            box: CGRect(x: 0, y: 0, width: 400, height: 60),
+            blockBox: CGRect(x: 0, y: 0, width: 400, height: 60),
+            lineHeight: 24
+        )
+        let mergedPairs = ScreenTextInPlace.bilingualPairs(from: [mergedPara])
+        XCTAssertEqual(mergedPairs.count, 1)
+        XCTAssertEqual(mergedPairs[0].original, mergedPara.sourceText)
+        XCTAssertEqual(mergedPairs[0].translation, mergedPara.translatedText)
+
+        // List items and preformatted code lines are never sentence-split mid-item.
+        let multiSentList = ScreenTextAlignedItem(
+            kind: .list,
+            sourceText: "- Check logs. Retry once.",
+            translatedText: "- 检查日志。重试一次。",
+            box: CGRect(x: 0, y: 0, width: 300, height: 24),
+            blockBox: CGRect(x: 0, y: 0, width: 300, height: 24),
+            lineHeight: 24
+        )
+        XCTAssertEqual(ScreenTextInPlace.bilingualPairs(from: [multiSentList]).count, 1)
+
+        // 3. Single-row multi-column segment where model replaced tab with newline recovers per-cell boxes.
+        let kvRow = ScreenTextSegment(
+            text: "Status\tActive",
+            box: CGRect(x: 20, y: 20, width: 320, height: 24),
+            lineHeight: 24,
+            cells: [
+                ScreenTextCell(text: "Status", box: CGRect(x: 20, y: 20, width: 80, height: 24)),
+                ScreenTextCell(text: "Active", box: CGRect(x: 240, y: 20, width: 100, height: 24)),
+            ]
+        )
+        let kvDoc = ScreenTextDocument(imageSize: CGSize(width: 400, height: 60), text: kvRow.text, blocks: [
+            ScreenTextBlock(kind: .paragraph, box: kvRow.box, segments: [kvRow]),
+        ])
+        let kvItems = ScreenTextInPlace.align(document: kvDoc, translated: "状态\n已启用")
+        XCTAssertEqual(kvItems.count, 2)
+        XCTAssertTrue(kvItems.allSatisfy(\.isTableCell))
+        XCTAssertEqual(kvItems[0].translatedText, "状态")
+        XCTAssertEqual(kvItems[0].box, kvRow.cells[0].box)
+        XCTAssertEqual(kvItems[1].translatedText, "已启用")
+        XCTAssertEqual(kvItems[1].box, kvRow.cells[1].box)
     }
 }

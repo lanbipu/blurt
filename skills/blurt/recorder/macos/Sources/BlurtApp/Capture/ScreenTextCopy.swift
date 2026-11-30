@@ -33,6 +33,8 @@ final class ScreenTextCopy {
     var app: App? { NSApp.delegate as? App }
     static let toastKey = "screen_text"
     private var drag: TextDragPicker?
+    /// Monotonic capture sequence so an obsolete async screenshot/OCR callback never clobbers a newer picker or capture.
+    private var captureSeq = 0
 
     /// The clipboard the result goes on: the general one; a test build's own (DictationInsert.pasteboard:
     /// BLURT_TEST_PASTEBOARD, else one of the process's) — a test never touches the user's clipboard.
@@ -81,6 +83,7 @@ final class ScreenTextCopy {
             return ScreenHelp.show(translate ? .translate : .text, grant: .missing)
         }
         if NoteBubble.shared.isOpen { NoteBubble.shared.commit() }
+        captureSeq += 1
         ScreenTextCard.shared.close(why: "new_capture")
         ScreenTextOverlay.shared.close(why: "new_capture", notifyCancel: true)
         // the second pass on this Mac (or the translation's model): asked to warm up while the user drags
@@ -106,7 +109,10 @@ final class ScreenTextCopy {
     /// `region`: global top-left points. Tests call it directly (`screentext x,y,w,h [PNG]`, `screentranslate …`).
     func read(_ region: CGRect, via: String, translate: Bool = false, target: Target? = nil, still: CGImage? = nil,
               displayRect: NSRect? = nil) {
+        captureSeq += 1
+        let seq = captureSeq
         let t0 = CACurrentMediaTime()
+        let inPlaceMode = translate && Self.translateConfig.displayMode == .inPlace
         let overlayRect: NSRect = {
             if still != nil, let r = displayRect { return r }
             let raw = toNS(region)
@@ -117,19 +123,27 @@ final class ScreenTextCopy {
             }
             return raw
         }()
+        // In-place async recapture (multi-monitor / slow still): capture the exact overlayRect so pixels map 1:1 without distortion.
+        let captureRegion = inPlaceMode ? toCG(overlayRect).integral : region
         // the drag's own still when it has one (what the user saw), else a capture of the region
         let take: (@escaping (CGImage?, CGFloat) -> Void) -> Void = { f in
-            if let s = still { f(s, 2) } else { captureStill(rect: region, showsCursor: false, completion: f) }
+            if let s = still { f(s, 2) } else { captureStill(rect: captureRegion, showsCursor: false, completion: f) }
         }
         take { [weak self] img, _ in
-            guard let self = self else { return }
+            guard let self = self, self.captureSeq == seq, self.drag == nil else { return }
             guard let img = img else { return snapper.snapFailed(use: translate ? .translate : .text) }
             let words = Array(DictationVocabulary.shared.active().prefix(100).map(\.term))
             let shot = CACurrentMediaTime()
-            let inPlaceMode = translate && Self.translateConfig.displayMode == .inPlace
+            // Seamless handoff from TextDragPicker: immediately show the exact same selection frame with
+            // centered "Translating…" BEFORE the picker closes (zero flicker, zero gap during Vision OCR).
+            if inPlaceMode { island.dropToasts(key: Self.toastKey) }
+            let preloadToken: Int? = inPlaceMode ? ScreenTextOverlay.shared.showLoading(frame: overlayRect, image: img) {} : nil
             DispatchQueue.global(qos: .userInitiated).async {
                 let r = try? ScreenText.document(in: img, words: words)
                 DispatchQueue.main.async {
+                    guard self.captureSeq == seq else { return }
+                    // User dismissed the loading frame during OCR (Esc / click outside / new capture): stop quietly.
+                    if let tok = preloadToken, !ScreenTextOverlay.shared.isActive(token: tok) { return }
                     let text = r?.document.text ?? ""
                     var ev: [String: Any] = ["event": "screen_text", "via": via, "chars": text.count, "lines": text.split(separator: "\n").count,
                                              "capture_ms": Int((shot - t0) * 1000), "vision_ms": r?.ms ?? 0,
@@ -140,11 +154,13 @@ final class ScreenTextCopy {
                     if ProcessInfo.processInfo.environment["BLURT_TEST_COMMANDS"] == "1" { ev["text"] = text }   // never in a real run's log
                     emit(ev)
                     guard !text.isEmpty else {
+                        if let tok = preloadToken { ScreenTextOverlay.shared.close(why: "no_text", token: tok) }
                         island.toast(Loc.t("capture.text.none", table: "Capture"), key: Self.toastKey, seconds: 3)
                         return
                     }
                     if inPlaceMode, let doc = r?.document {
-                        self.translate(text, image: img, target: nil, inPlace: InPlaceContext(document: doc, rect: overlayRect, image: img))
+                        self.translate(text, image: img, target: nil,
+                                       inPlace: InPlaceContext(document: doc, rect: overlayRect, image: img, existingToken: preloadToken))
                     } else if translate {
                         self.translate(text, image: img, target: target)
                     } else {
@@ -310,6 +326,8 @@ final class ScreenTextCopy {
         let document: ScreenTextDocument
         let rect: NSRect
         let image: CGImage
+        /// Pre-opened loading overlay token handed off seamlessly from `TextDragPicker` (nil on retry).
+        var existingToken: Int? = nil
     }
 
     /// Translations under way (quitting waits for them a moment: Captures.prepareForQuit), with their original text:
@@ -346,7 +364,11 @@ final class ScreenTextCopy {
             t.seconds = Self.translateBudget
             island.toast(t)
         }
-        working("capture.text.translating")
+        if inPlace == nil {
+            working("capture.text.translating")
+        } else {
+            island.dropToasts(key: Self.toastKey)
+        }
         let cloud = Self.translateCloud
         // "⌥T translates into": Auto (your own language ↔ the other one, "auto:H|O"), or a language — always that
         // language: a text already in it comes back as it is (`X|keep`, 2026-10-30)
@@ -356,26 +378,34 @@ final class ScreenTextCopy {
         switch TranslateDirection.plan(setting, detected: detected, pair: TranslateTargets.pair) {
         case .already(let x):
             emit(["event": "screen_translate", "ok": true, "ms": 0, "detected": detected ?? NSNull(), "already": x.rawValue])
-            return alreadyIn(x, text, inPlace: inPlace != nil)
+            return alreadyIn(x, text, inPlace: inPlace != nil, overlayToken: inPlace?.existingToken)
         case .send(let r): into = r
         }
         let flight = nextFlight
         nextFlight += 1
         inFlight[flight] = (text, into, inPlace != nil)
-        let overlayToken: Int? = inPlace.map { ctx in
-            ScreenTextOverlay.shared.showLoading(frame: ctx.rect, image: ctx.image) { [weak self] in
-                guard let self = self else { return }
-                if self.inFlight.removeValue(forKey: flight) != nil {
-                    island.dropToasts(key: Self.toastKey)
-                    emit(["event": "screen_translate_cancelled", "display": "in_place"])
-                }
+        let cancelOverlay = { [weak self] in
+            guard let self = self else { return }
+            if self.inFlight.removeValue(forKey: flight) != nil {
+                island.dropToasts(key: Self.toastKey)
+                emit(["event": "screen_translate_cancelled", "display": "in_place"])
             }
         }
+        let overlayToken: Int? = inPlace.map { ctx in
+            if let tok = ctx.existingToken, ScreenTextOverlay.shared.attachCancelHandler(token: tok, onCancel: cancelOverlay) {
+                return tok
+            }
+            return ScreenTextOverlay.shared.showLoading(frame: ctx.rect, image: ctx.image, onCancel: cancelOverlay)
+        }
         let t0 = CACurrentMediaTime()
-        // a cold model: the line says it is still at it (the result's line replaces it, by its key)
+        // a cold model: the line says it is still at it (in-place mode updates the centered pill; copy mode updates the island)
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.stillAfter) { [weak self] in
-            guard self?.inFlight[flight] != nil, island.toastLive(key: Self.toastKey) else { return }
-            working("capture.text.still_translating")
+            guard self?.inFlight[flight] != nil else { return }
+            if let tok = overlayToken {
+                ScreenTextOverlay.shared.setLoadingText(Loc.t("capture.text.still_translating", table: "Capture"), token: tok)
+            } else if island.toastLive(key: Self.toastKey) {
+                working("capture.text.still_translating")
+            }
         }
         // the server this press started: wait for it (from the key-down), not the CLI — the dogfood's first ⌥T after
         // every launch checked once, found nothing yet, and fell to the CLI
@@ -412,9 +442,15 @@ final class ScreenTextCopy {
             let rawOut = (r?["ok"] as? Bool == true ? r?["text"] as? String : nil) ?? ""
             let out = rawOut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : rawOut
             let kept = out.isEmpty ? nil : DictationTranslateRoute.keptAsIs(request: into, source: text, output: out)
-            let patches: [ScreenTextPatch] = (inPlace != nil && !out.isEmpty && kept == nil)
-                ? ScreenTextInPlace.buildPatches(document: inPlace!.document, image: inPlace!.image, translated: out)
+            let alignedItems: [ScreenTextAlignedItem] = (inPlace != nil && !out.isEmpty && kept == nil)
+                ? ScreenTextInPlace.align(document: inPlace!.document, translated: out)
                 : []
+            let patches: [ScreenTextPatch] = alignedItems.isEmpty
+                ? []
+                : ScreenTextInPlace.buildPatches(from: alignedItems, image: inPlace!.image)
+            let bilingualPairs: [ScreenTextBilingualPair] = alignedItems.isEmpty
+                ? []
+                : ScreenTextInPlace.bilingualPairs(from: alignedItems)
             DispatchQueue.main.async {
                 // quitting kept it as interrupted already, or user cancelled the loading overlay: nothing more to say
                 guard self.inFlight.removeValue(forKey: flight) != nil else { return }
@@ -428,7 +464,6 @@ final class ScreenTextCopy {
                 if ProcessInfo.processInfo.environment["BLURT_TEST_COMMANDS"] == "1" { ev["text"] = out }
                 emit(ev)
                 guard usable else {
-                    if inPlace != nil { ScreenTextOverlay.shared.close(why: "failed", token: overlayToken) }
                     if serverTimedOut { return self.failed(text, image: image, target: target, inPlace: inPlace, overlayToken: overlayToken) }
                     let why = TranslateFailure(r?["code"] as? String)
                     // nothing here can translate (no cloud model, no local one downloaded yet): say what it takes, with
@@ -437,9 +472,14 @@ final class ScreenTextCopy {
                     guard cloud == nil, why == .other else {
                         return self.failed(text, image: image, target: target, why: why, inPlace: inPlace, overlayToken: overlayToken)
                     }
+                    if inPlace != nil { ScreenTextOverlay.shared.close(why: "failed", token: overlayToken) }
+                    let seqAtRefresh = self.captureSeq
                     return Dictation.shared.refreshPolishModel {
-                        // A newer capture started while refreshing: never clobber its overlay or toast.
-                        if inPlace != nil, ScreenTextOverlay.shared.shown || !self.inFlight.isEmpty { return }
+                        // A newer capture or picker started while refreshing: never clobber its overlay or toast.
+                        if inPlace != nil,
+                           self.captureSeq != seqAtRefresh || self.drag != nil || ScreenTextOverlay.shared.shown || !self.inFlight.isEmpty {
+                            return
+                        }
                         if Dictation.shared.polishModel == nil { self.needsModel(inPlace: inPlace != nil, overlayToken: overlayToken) }
                         else { self.failed(text, image: image, target: target, inPlace: inPlace, overlayToken: overlayToken) }
                     }
@@ -448,7 +488,8 @@ final class ScreenTextCopy {
                 if let ctx = inPlace, let tok = overlayToken {
                     guard !App.terminating, ScreenTextOverlay.shared.isActive(token: tok) else { return }
                     island.dropToasts(key: Self.toastKey)
-                    ScreenTextOverlay.shared.showResult(token: tok, patches: patches, imageSize: ctx.document.imageSize, translatedText: out)
+                    ScreenTextOverlay.shared.showResult(token: tok, patches: patches, bilingualPairs: bilingualPairs,
+                                                        imageSize: ctx.document.imageSize, translatedText: out)
                     return
                 }
                 // the translation is on the clipboard (and pasted by dictation's rules), the island's one line says what
@@ -476,9 +517,13 @@ final class ScreenTextCopy {
             }
             island.toast(Loc.t(key, table: "Capture"), key: Self.toastKey, icon: .warning, seconds: 8,
                          actionTitle: Loc.t("capture.text.try_again", table: "Capture"), action: { [weak self] in
+                guard let self = self else { return }
                 emit(["event": "screen_translate_retry"])
+                self.cancel()
+                self.captureSeq += 1
                 Self.warmTranslator()
-                self?.translate(text, image: image, target: target, inPlace: inPlace)
+                let retryInPlace = inPlace.map { InPlaceContext(document: $0.document, rect: $0.rect, image: $0.image, existingToken: nil) }
+                self.translate(text, image: image, target: target, inPlace: retryInPlace)
             })
         }
         if inPlace != nil {
@@ -540,7 +585,12 @@ final class TextDragPicker {
     let stills = LoupeStills()
     var selection: NSRect? {
         guard let a = start, let b = current else { return nil }
-        return NSRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+        // Whole-point coordinates so the drag border, LoupeStills crop, and ScreenTextOverlay panel align 1:1 on Retina.
+        let minX = min(a.x, b.x).rounded(.down)
+        let minY = min(a.y, b.y).rounded(.down)
+        let maxX = max(a.x, b.x).rounded(.up)
+        let maxY = max(a.y, b.y).rounded(.up)
+        return NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
     init(use: ScreenHelp.Use = .text, done: @escaping (CGRect?, NSRect?, CGImage?) -> Void) { self.use = use; self.done = done }
@@ -595,10 +645,32 @@ final class TextDragPicker {
 
     func finish() {
         let r = selection
-        let crop = r.flatMap { stills.crop($0) }
-        close()
-        guard let s = r, s.width >= 4, s.height >= 4 else { return done(nil, nil, nil) }
-        done(toCG(s).integral, s, crop)
+        guard let s = r, s.width >= 4, s.height >= 4 else {
+            close()
+            return done(nil, nil, nil)
+        }
+        var finalRect = s
+        var crop = stills.crop(s)
+        // Edge-of-screen drags can overshoot a display bound by <= 2 pt: clamp to that display's still
+        // so in-place mode keeps the zero-flicker handoff instead of falling back to an async recapture.
+        if crop == nil, let st = stills.still(at: NSPoint(x: s.midX, y: s.midY)) {
+            let clipped = s.intersection(st.frame)
+            if clipped.width >= 4, clipped.height >= 4,
+               s.width - clipped.width <= 2, s.height - clipped.height <= 2,
+               let c = stills.crop(clipped) {
+                finalRect = clipped
+                crop = c
+            }
+        }
+        // When the frozen still is already captured, hand off BEFORE ordering out the picker windows so
+        // in-place mode keeps the selection box on screen continuously with zero blink or disappearance.
+        if crop != nil {
+            done(toCG(finalRect).integral, finalRect, crop)
+            close()
+        } else {
+            close()
+            done(toCG(finalRect).integral, finalRect, nil)
+        }
     }
 
     func close() {

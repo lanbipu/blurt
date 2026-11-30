@@ -115,8 +115,8 @@ fi
 if [ "$RUN_TESTS" -eq 1 ]; then
   PLATFORM_PATH=$(xcrun --show-sdk-platform-path 2>/dev/null || true)
   if [ -n "$PLATFORM_PATH" ] && [ -d "$PLATFORM_PATH/Developer/Library/Frameworks/XCTest.framework" ]; then
-    say "Running ScreenTextInPlace / DictationTranslate / SettingsCatalog tests"
-    swift test --package-path "$MAC" --filter "ScreenTextInPlace|DictationTranslate|SettingsCatalog"
+    say "Running ScreenTextInPlace / ScreenTextHistory / DictationTranslate / SettingsCatalog tests"
+    swift test --package-path "$MAC" --filter "ScreenTextInPlace|ScreenTextHistory|DictationTranslate|SettingsCatalog"
   else
     warn "Xcode XCTest is not installed (Command Line Tools only) — skipping swift test; running copy & typography checks"
   fi
@@ -136,13 +136,18 @@ SHORT_SHA=$(git rev-parse --short HEAD)
 say "Building local Blurt.app $VERSION ($BUILD, $SHORT_SHA, no Sparkle)"
 mkdir -p "$CACHE_HOME/home" "$CACHE_HOME/ws" "$OUT_DIR"
 printf '{"record": {"install_app": false}}\n' > "$CACHE_HOME/home/config.json"
+# Clear stale assembled bundle (SwiftPM's .build scratch cache stays warm) so a failed build can never redeploy an old binary.
+rm -rf "$CACHE_HOME/home/Blurt.app"
 
-BLURT_HOME="$CACHE_HOME/home" \
-BLURT_WORKSPACE="$CACHE_HOME/ws" \
-BLURT_SPARKLE="" \
-BLURT_UNIVERSAL="" \
-BLURT_TEST_HOOKS="" \
-  uv run -q "$ROOT/skills/blurt/scripts/record.py" build >/dev/null
+BUILD_JSON=$(
+  BLURT_HOME="$CACHE_HOME/home" \
+  BLURT_WORKSPACE="$CACHE_HOME/ws" \
+  BLURT_SPARKLE="" \
+  BLURT_UNIVERSAL="" \
+  BLURT_TEST_HOOKS="" \
+    uv run -q "$ROOT/skills/blurt/scripts/record.py" build
+)
+[ -x "$CACHE_HOME/home/Blurt.app/Contents/MacOS/blurt-recorder" ] || die "record.py build failed: $BUILD_JSON"
 
 APP="$OUT_DIR/Blurt.app"
 rm -rf "$APP"
@@ -165,7 +170,14 @@ printf '%s (%s) %s-local\n' "$VERSION" "$BUILD" "$SHORT_SHA" > "$SK/.version"
 
 # ------------------------------------------------------------------ sign (prefer trusted local certificate for TCC persistence)
 ENT=$(mktemp "${TMPDIR:-/tmp}/blurt-local-ent.XXXXXX.plist")
-trap 'rm -f "$ENT"' EXIT
+STAGE=""
+cleanup() {
+  rm -f "$ENT"
+  if [ -n "$STAGE" ] && [ -e "$STAGE" ]; then
+    rm -rf "$STAGE"
+  fi
+}
+trap cleanup EXIT
 cat > "$ENT" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

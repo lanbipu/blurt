@@ -483,9 +483,10 @@ public enum ScreenText {
                 out.append(rawLines.map(\.text).joined(separator: "\n"))
                 let segs = rawLines.map { entry -> ScreenTextSegment in
                     let t = asciiPunctuation(entry.text)
+                    let cellLine = asciiPunctuation(entry.row.text)
                     return ScreenTextSegment(text: t, box: entry.row.box, lineHeight: entry.row.h,
                                              syntheticIndentSpaces: entry.spaces, monospaced: true,
-                                             cells: punctuatedCells(for: entry.row, lineText: t), rowCount: 1)
+                                             cells: punctuatedCells(for: entry.row, lineText: cellLine), rowCount: 1)
                 }
                 docBlocks.append(ScreenTextBlock(kind: .preformatted, box: blockBox, segments: segs))
                 continue

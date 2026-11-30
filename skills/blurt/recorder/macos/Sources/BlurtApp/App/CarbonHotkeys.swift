@@ -51,7 +51,12 @@ func registerHotkey(_ k: HK, key: Int, mods: Int) -> OSStatus {
     return HotkeyCenter.shared.registerRaw(k.rawValue, code: key, mods: mods)
 }
 
-func unregisterHotkey(_ k: HK) { HotkeyCenter.shared.unregisterRaw(k.rawValue) }
+func unregisterHotkey(_ k: HK) {
+    HotkeyCenter.shared.unregisterRaw(k.rawValue)
+    if k != .translateEsc, ScreenTextOverlay.shared.shown {
+        ScreenTextOverlay.shared.reclaimEscIfNeeded()
+    }
+}
 
 var signalSources: [DispatchSourceSignal] = []
 

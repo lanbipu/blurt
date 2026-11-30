@@ -5,6 +5,7 @@
 // Pure BlurtCore logic with no AppKit window dependencies so every stage is unit-tested.
 import CoreGraphics
 import Foundation
+import NaturalLanguage
 
 /// How ⌥T presents a translation: the default copies (and pastes when a text field is focused),
 /// `.inPlace` draws the translation directly over the selected area without touching the clipboard or history.
@@ -19,29 +20,29 @@ public enum ScreenTextOverlayMode: String, CaseIterable, Hashable {
     case translated
     /// Pure original screenshot crop for quick side-by-side mental comparison.
     case original
-    /// Stacked comparison card: original screenshot above, full readable translation below.
+    /// Interleaved line/segment bilingual compare inside the exact original selection rect (original line above, translation below).
     case compare
 }
 
-/// Geometry of the stacked compare panel (original above, translation below) in AppKit screen coordinates (y up).
-public struct ScreenTextCompareLayout: Equatable {
-    public var panelFrame: CGRect
-    public var headerHeight: CGFloat
-    public var topContentHeight: CGFloat
-    public var dividerHeight: CGFloat
-    public var bottomContentHeight: CGFloat
-    public var topScrolls: Bool
-    public var bottomScrolls: Bool
+/// One interleaved bilingual unit (original line/segment above, translated line/segment directly below)
+/// rendered inside the unchanged selection frame when `mode == .compare`.
+public struct ScreenTextBilingualPair: Equatable {
+    public var kind: ScreenTextBlock.Kind
+    public var original: String
+    public var translation: String
+    public var monospaced: Bool
+    /// True when the line did not change (e.g. pure code/identifiers): compare view shows it once cleanly.
+    public var unchanged: Bool
+    public var lineHeight: CGFloat
 
-    public init(panelFrame: CGRect, headerHeight: CGFloat, topContentHeight: CGFloat,
-                dividerHeight: CGFloat, bottomContentHeight: CGFloat, topScrolls: Bool, bottomScrolls: Bool) {
-        self.panelFrame = panelFrame
-        self.headerHeight = headerHeight
-        self.topContentHeight = topContentHeight
-        self.dividerHeight = dividerHeight
-        self.bottomContentHeight = bottomContentHeight
-        self.topScrolls = topScrolls
-        self.bottomScrolls = bottomScrolls
+    public init(kind: ScreenTextBlock.Kind, original: String, translation: String,
+                monospaced: Bool = false, unchanged: Bool = false, lineHeight: CGFloat = 24) {
+        self.kind = kind
+        self.original = original
+        self.translation = translation
+        self.monospaced = monospaced
+        self.unchanged = unchanged
+        self.lineHeight = lineHeight
     }
 }
 
@@ -324,14 +325,15 @@ public struct ScreenTextPixelBuffer {
         }()
         let isComplex: Bool = {
             guard !varianceSource.isEmpty else { return false }
-            let dists = varianceSource.map { p -> CGFloat in
-                let dr = CGFloat(p.0) - bg.r * 255
-                let dg = CGFloat(p.1) - bg.g * 255
-                let db = CGFloat(p.2) - bg.b * 255
-                return sqrt(dr * dr + dg * dg + db * db)
+            let bgR = bg.r * 255, bgG = bg.g * 255, bgB = bg.b * 255
+            let sqDists = varianceSource.map { p -> CGFloat in
+                let dr = CGFloat(p.0) - bgR
+                let dg = CGFloat(p.1) - bgG
+                let db = CGFloat(p.2) - bgB
+                return dr * dr + dg * dg + db * db
             }.sorted()
-            let keep = max(1, Int(Double(dists.count) * 0.85))
-            let meanSq = dists.prefix(keep).reduce(CGFloat(0)) { $0 + $1 * $1 } / CGFloat(keep)
+            let keep = max(1, Int(Double(sqDists.count) * 0.85))
+            let meanSq = sqDists.prefix(keep).reduce(CGFloat(0), +) / CGFloat(keep)
             let ringRMS = sqrt(meanSq)
             return ringRMS > 22 && interiorBgShare < 0.62
         }()
@@ -339,17 +341,18 @@ public struct ScreenTextPixelBuffer {
         // 2. Foreground ink: interior pixels far enough from background; keep the strongest 35%
         //    (core glyph strokes, excluding grey anti-aliased fringe) and take their mode color.
         let bgR = bg.r * 255, bgG = bg.g * 255, bgB = bg.b * 255
-        var inkCandidates: [(p: (Int, Int, Int), dist: CGFloat)] = []
+        let minInkDistSq: CGFloat = 38 * 38
+        var inkCandidates: [(p: (Int, Int, Int), distSq: CGFloat)] = []
         inkCandidates.reserveCapacity(interior.count / 3)
         for p in interior {
             let dr = CGFloat(p.0) - bgR, dg = CGFloat(p.1) - bgG, db = CGFloat(p.2) - bgB
-            let d = sqrt(dr * dr + dg * dg + db * db)
-            if d >= 38 { inkCandidates.append((p, d)) }
+            let sq = dr * dr + dg * dg + db * db
+            if sq >= minInkDistSq { inkCandidates.append((p, sq)) }
         }
 
         let rawInk: ScreenTextColor? = {
             guard !inkCandidates.isEmpty else { return nil }
-            inkCandidates.sort { $0.dist > $1.dist }
+            inkCandidates.sort { $0.distSq > $1.distSq }
             let strongCount = max(1, Int(ceil(Double(inkCandidates.count) * 0.35)))
             let strong = inkCandidates.prefix(strongCount).map(\.p)
             return Self.modeColor(strong)
@@ -453,7 +456,17 @@ public struct ScreenTextPixelBuffer {
 
     /// Guarantees `contrast(fg, bg) >= minContrast` by nudging `ink` toward dark/light ink while preserving hue & polarity when possible.
     public static func ensureContrast(ink: ScreenTextColor?, against bg: ScreenTextColor, minContrast: CGFloat = 4.5) -> ScreenTextColor {
-        let bestNeutral: ScreenTextColor = bg.contrast(with: .darkInk) >= bg.contrast(with: .lightInk) ? .darkInk : .lightInk
+        let pureBlack = ScreenTextColor(r: 0, g: 0, b: 0)
+        let darkContrast = bg.contrast(with: .darkInk)
+        let lightContrast = bg.contrast(with: .lightInk)
+        let bestNeutral: ScreenTextColor = {
+            if max(darkContrast, lightContrast) >= minContrast {
+                return darkContrast >= lightContrast ? .darkInk : .lightInk
+            }
+            // Mid-gray backgrounds where neither darkInk nor lightInk reaches minContrast: pure black / white
+            // mathematically achieves >= sqrt(21) (~4.58:1) against every sRGB surface.
+            return bg.contrast(with: pureBlack) >= bg.contrast(with: .white) ? pureBlack : .white
+        }()
         guard let ink = ink else { return bestNeutral }
         if bg.contrast(with: ink) >= minContrast { return ink }
         // Prefer preserving the original ink's polarity (light-on-dark vs dark-on-light) when that extreme meets minContrast.
@@ -464,7 +477,7 @@ public struct ScreenTextPixelBuffer {
             else { target = bestNeutral }
         } else {
             if bg.contrast(with: .darkInk) >= minContrast { target = .darkInk }
-            else if bg.contrast(with: ScreenTextColor(r: 0, g: 0, b: 0)) >= minContrast { target = ScreenTextColor(r: 0, g: 0, b: 0) }
+            else if bg.contrast(with: pureBlack) >= minContrast { target = pureBlack }
             else { target = bestNeutral }
         }
         // Binary search the smallest blend factor toward `target` that reaches `minContrast`.
@@ -582,9 +595,13 @@ public enum ScreenTextInPlace {
         let allSegments: [(block: ScreenTextBlock, segment: ScreenTextSegment)] = document.blocks.flatMap { b in
             b.segments.map { (b, $0) }
         }
-        let flatLines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        var flatLines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
             .map(String.init)
             .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        if flatLines.count > allSegments.count && document.blocks.contains(where: { $0.kind == .list }) {
+            let regrouped = regroupListLines(flatLines)
+            if regrouped.count == allSegments.count { flatLines = regrouped }
+        }
         if flatLines.count == allSegments.count {
             var items: [ScreenTextAlignedItem] = []
             for ((block, seg), dstLine) in zip(allSegments, flatLines) {
@@ -607,9 +624,8 @@ public enum ScreenTextInPlace {
                                       unchanged: same, isSingleLineHint: false)]
     }
 
-    /// Full pipeline: align translated text, compute non-overlapping expansion bounds, and sample RGB colors from `image`.
-    public static func buildPatches(document: ScreenTextDocument, image: CGImage, translated: String) -> [ScreenTextPatch] {
-        let items = align(document: document, translated: translated)
+    /// Builds render-ready patches from pre-aligned items (so callers computing both patches and bilingual pairs run `align` only once).
+    public static func buildPatches(from items: [ScreenTextAlignedItem], image: CGImage) -> [ScreenTextPatch] {
         guard !items.isEmpty else { return [] }
         let buffer = ScreenTextPixelBuffer(image)
         let imageBounds = CGRect(origin: .zero, size: CGSize(width: CGFloat(image.width), height: CGFloat(image.height)))
@@ -643,6 +659,11 @@ public enum ScreenTextInPlace {
                                    isTableCell: item.isTableCell, isSingleLineHint: item.isSingleLineHint,
                                    colors: colors)
         }
+    }
+
+    /// Full pipeline: align translated text, compute non-overlapping expansion bounds, and sample RGB colors from `image`.
+    public static func buildPatches(document: ScreenTextDocument, image: CGImage, translated: String) -> [ScreenTextPatch] {
+        buildPatches(from: align(document: document, translated: translated), image: image)
     }
 
     /// Converts an image-pixel rect (top-left origin) into overlay view points (top-left origin).
@@ -721,8 +742,12 @@ public enum ScreenTextInPlace {
             return items
         }
 
-        // Single-segment block (e.g., a paragraph the model split into two lines): keep all translated lines inside segment box.
+        // Single-segment block (e.g., a paragraph the model split into two lines, or a 1-row key-value pair where the
+        // model replaced tabs with newlines): recover per-cell alignment when line count matches cells without tabs.
         if block.segments.count == 1, let seg = block.segments.first {
+            if seg.cells.count > 1, dstLines.count == seg.cells.count, dstLines.allSatisfy({ !$0.contains("\t") }) {
+                return alignSegment(seg, in: block, translatedLine: dstLines.joined(separator: "\t"), nextRowGroup: &nextRowGroup)
+            }
             let display = stripSyntheticIndent(translatedBlock, spaces: seg.syntheticIndentSpaces)
             let same = isUnchanged(source: seg.text, translated: translatedBlock)
             return [ScreenTextAlignedItem(kind: block.kind, sourceText: seg.text, translatedText: display,
@@ -751,7 +776,7 @@ public enum ScreenTextInPlace {
                 return zip(seg.cells.indices, zip(seg.cells, dstCells)).map { colIdx, pair in
                     let (srcCell, dstCell) = pair
                     let trimmed = dstCell.trimmingCharacters(in: .whitespaces)
-                    let same = isUnchanged(source: srcCell.text, translated: trimmed)
+                    let same = trimmed.isEmpty || isUnchanged(source: srcCell.text, translated: trimmed)
                     return ScreenTextAlignedItem(kind: block.kind, sourceText: srcCell.text,
                                                  translatedText: trimmed.isEmpty ? srcCell.text : trimmed,
                                                  box: srcCell.box, blockBox: block.box, lineHeight: seg.lineHeight,
@@ -801,13 +826,15 @@ public enum ScreenTextInPlace {
         return blocks
     }
 
+    private static let multiSpaceRegex = try? NSRegularExpression(pattern: #" {2,}"#)
+
     private static func splitTableCells(_ line: String, expectedCount: Int) -> [String] {
         let byTab = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
         if byTab.count == expectedCount { return byTab }
         // Some models occasionally turn tabs into runs of 2+ spaces: trim outer padding first, and accept only
         // if splitting yields the exact column count.
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if byTab.count == 1, !trimmed.isEmpty, let regex = try? NSRegularExpression(pattern: #" {2,}"#) {
+        if byTab.count == 1, !trimmed.isEmpty, let regex = multiSpaceRegex {
             let ns = trimmed as NSString
             let matches = regex.matches(in: trimmed, range: NSRange(location: 0, length: ns.length))
             if matches.count == expectedCount - 1 {
@@ -824,13 +851,14 @@ public enum ScreenTextInPlace {
         return byTab
     }
 
-    /// Merges lines that do not start with a list marker onto the preceding list item.
+    /// Merges lines that do not start with a list marker onto a preceding list item (never gluing non-list lines together).
     private static func regroupListLines(_ lines: [String]) -> [String] {
         var out: [String] = []
+        var lastIsListItem = false
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             let startsItem = ScreenText.marker(trimmed) != nil
-            if let last = out.last, !startsItem {
+            if let last = out.last, lastIsListItem, !startsItem {
                 let sep: String = {
                     guard let a = last.last, let b = trimmed.first else { return " " }
                     return (ScreenText.isCJK(a) && ScreenText.isCJK(b)) ? "" : " "
@@ -838,6 +866,7 @@ public enum ScreenTextInPlace {
                 out[out.count - 1] = last + sep + trimmed
             } else {
                 out.append(line)
+                lastIsListItem = startsItem
             }
         }
         return out
@@ -870,85 +899,146 @@ public enum ScreenTextInPlace {
         medianLineHeight(of: document.blocks.flatMap(\.segments))
     }
 
-    // MARK: - Compare view & floating toolbar geometry (AppKit screen coordinates, y up)
+    // MARK: - Interleaved line/segment bilingual compare & floating toolbar geometry
 
-    /// Minimum comfortable width for the stacked compare card (clamped to screen width).
-    public static let compareMinWidth: CGFloat = 320
-    /// Compact section header bar height ("Original" / "Translation").
-    public static let compareHeaderHeight: CGFloat = 24
-    /// Horizontal divider thickness between original and translation sections.
-    public static let compareDividerHeight: CGFloat = 1
+    /// Builds interleaved `(original, translation)` pairs from aligned items (grouping table cells back into rows,
+    /// and splitting line-matched multi-line fallbacks into per-line pairs) for in-frame bilingual comparison.
+    public static func bilingualPairs(from items: [ScreenTextAlignedItem]) -> [ScreenTextBilingualPair] {
+        var out: [ScreenTextBilingualPair] = []
+        var i = 0
+        while i < items.count {
+            let item = items[i]
+            if item.isTableCell && item.rowGroupID >= 0 {
+                let gid = item.rowGroupID
+                var group: [ScreenTextAlignedItem] = [item]
+                i += 1
+                while i < items.count, items[i].isTableCell, items[i].rowGroupID == gid {
+                    group.append(items[i])
+                    i += 1
+                }
+                let origRow = group.map { $0.sourceText.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }.joined(separator: "  |  ")
+                let transRow = group.map { $0.translatedText.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }.joined(separator: "  |  ")
+                if !origRow.isEmpty || !transRow.isEmpty {
+                    let same = group.allSatisfy(\.unchanged) || isUnchanged(source: origRow, translated: transRow)
+                    out.append(ScreenTextBilingualPair(
+                        kind: item.kind,
+                        original: origRow,
+                        translation: transRow.isEmpty ? origRow : transRow,
+                        monospaced: item.monospaced,
+                        unchanged: same,
+                        lineHeight: item.lineHeight
+                    ))
+                }
+                continue
+            }
 
-    /// Computes the compare card width for `selectionFrame` inside `screenVisibleFrame`.
-    public static func compareWidth(selectionFrame: CGRect, screenVisibleFrame: CGRect, margin: CGFloat = 8) -> CGFloat {
-        let maxW = max(120, screenVisibleFrame.width - margin * 2)
-        return min(maxW, max(selectionFrame.width, min(compareMinWidth, maxW)))
+            let orig = item.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trans = item.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !orig.isEmpty || !trans.isEmpty {
+                let origLines = orig.split(separator: "\n", omittingEmptySubsequences: false)
+                    .map { String($0).trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                let transLines = trans.split(separator: "\n", omittingEmptySubsequences: false)
+                    .map { String($0).trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                if origLines.count > 1 && origLines.count == transLines.count {
+                    for (ol, tl) in zip(origLines, transLines) {
+                        out.append(ScreenTextBilingualPair(
+                            kind: item.kind,
+                            original: ol.replacingOccurrences(of: "\t", with: "  |  "),
+                            translation: tl.replacingOccurrences(of: "\t", with: "  |  "),
+                            monospaced: item.monospaced,
+                            unchanged: isUnchanged(source: ol, translated: tl),
+                            lineHeight: item.lineHeight
+                        ))
+                    }
+                } else if item.kind == .paragraph, !item.unchanged, !orig.isEmpty, !trans.isEmpty,
+                          case let origSents = splitSentences(orig),
+                          origSents.count > 1,
+                          case let transSents = splitSentences(trans),
+                          origSents.count == transSents.count {
+                    // Multi-sentence paragraph: interleave sentence-by-sentence when sentence counts match 1:1
+                    // so Compare never dumps a whole multi-sentence original above a whole translated block.
+                    for (os, ts) in zip(origSents, transSents) {
+                        out.append(ScreenTextBilingualPair(
+                            kind: item.kind,
+                            original: os.replacingOccurrences(of: "\t", with: "  |  "),
+                            translation: ts.replacingOccurrences(of: "\t", with: "  |  "),
+                            monospaced: item.monospaced,
+                            unchanged: isUnchanged(source: os, translated: ts),
+                            lineHeight: item.lineHeight
+                        ))
+                    }
+                } else {
+                    out.append(ScreenTextBilingualPair(
+                        kind: item.kind,
+                        original: orig.replacingOccurrences(of: "\t", with: "  |  "),
+                        translation: (trans.isEmpty ? orig : trans).replacingOccurrences(of: "\t", with: "  |  "),
+                        monospaced: item.monospaced,
+                        unchanged: item.unchanged || isUnchanged(source: orig, translated: trans),
+                        lineHeight: item.lineHeight
+                    ))
+                }
+            }
+            i += 1
+        }
+        return out
     }
 
-    /// Computes a screen-clamped stacked compare layout (original screenshot above, full translation below).
-    /// Anchors the top edge to `selectionFrame.maxY` when space permits so the original stays right in place,
-    /// shifting upward cleanly when the bottom translation would otherwise cross `screenVisibleFrame.minY`.
-    public static func compareLayout(selectionFrame: CGRect, screenVisibleFrame: CGRect,
-                                     translationContentHeight: CGFloat, toolbarReserve: CGFloat = 44,
-                                     margin: CGFloat = 8) -> ScreenTextCompareLayout {
-        let headerH = compareHeaderHeight
-        let divH = compareDividerHeight
-        let chromeH = headerH * 2 + divH
-        let width = compareWidth(selectionFrame: selectionFrame, screenVisibleFrame: screenVisibleFrame, margin: margin)
+    private static let sentenceAbbrevs: Set<String> = [
+        "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.",
+        "vs.", "etc.", "fig.", "no.", "vol.", "ch.", "p.", "pp.", "e.g.", "i.e.",
+    ]
 
-        let rawOrigH = max(24, selectionFrame.height)
-        let rawTransH = max(36, translationContentHeight)
-        let maxTotalH = max(chromeH + 80, screenVisibleFrame.height - margin * 2 - toolbarReserve)
-        let availableContentH = max(80, maxTotalH - chromeH)
-
-        let topH: CGFloat
-        let bottomH: CGFloat
-        if rawOrigH + rawTransH <= availableContentH {
-            topH = rawOrigH
-            bottomH = rawTransH
-        } else {
-            // Keep both halves legible: cap the taller half while letting a compact half keep its natural height.
-            let halfBudget = floor(availableContentH * 0.48)
-            if rawOrigH <= halfBudget {
-                topH = rawOrigH
-                bottomH = max(48, availableContentH - topH)
-            } else if rawTransH <= availableContentH - halfBudget {
-                bottomH = rawTransH
-                topH = max(48, availableContentH - bottomH)
-            } else {
-                topH = max(48, halfBudget)
-                bottomH = max(48, availableContentH - topH)
+    /// Splits a paragraph into sentences using Apple's `NLTokenizer`, re-joining false splits after common English abbreviations.
+    private static func splitSentences(_ text: String) -> [String] {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return [] }
+        var cleaned = lines[0]
+        for next in lines.dropFirst() {
+            let sep: String = {
+                guard let a = cleaned.last, let b = next.first else { return " " }
+                return (ScreenText.isCJK(a) && ScreenText.isCJK(b)) ? "" : " "
+            }()
+            cleaned += sep + next
+        }
+        let tok = NLTokenizer(unit: .sentence)
+        tok.string = cleaned
+        var raw: [String] = []
+        tok.enumerateTokens(in: cleaned.startIndex..<cleaned.endIndex) { range, _ in
+            let piece = cleaned[range].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !piece.isEmpty { raw.append(piece) }
+            return true
+        }
+        guard raw.count > 1 else { return raw }
+        var merged: [String] = []
+        for piece in raw {
+            if let prev = merged.last {
+                let lastWord = prev.split(whereSeparator: { $0.isWhitespace }).last.map { String($0).lowercased() } ?? ""
+                if sentenceAbbrevs.contains(lastWord) {
+                    merged[merged.count - 1] = prev + " " + piece
+                    continue
+                }
             }
+            merged.append(piece)
         }
+        return merged
+    }
 
-        let totalH = min(maxTotalH, chromeH + topH + bottomH)
-        let minX = screenVisibleFrame.minX + margin
-        let maxX = max(minX, screenVisibleFrame.maxX - margin - width)
-        let x = min(max(selectionFrame.minX, minX), maxX)
+    /// Convenience: aligns `translated` onto `document` and returns interleaved bilingual pairs.
+    public static func bilingualPairs(document: ScreenTextDocument, translated: String) -> [ScreenTextBilingualPair] {
+        bilingualPairs(from: align(document: document, translated: translated))
+    }
 
-        // Anchor the top of the original image close to `selectionFrame.maxY` (accounting for the top header bar).
-        let idealMaxY = min(screenVisibleFrame.maxY - margin, selectionFrame.maxY + headerH)
-        let minAllowedMinY = screenVisibleFrame.minY + margin + toolbarReserve
-        let idealMinY = idealMaxY - totalH
-        let y: CGFloat
-        if idealMinY >= minAllowedMinY {
-            y = idealMinY
-        } else {
-            // Shift upward to keep the entire compare card + below-docked toolbar inside the visible display.
-            let maxYLimit = screenVisibleFrame.maxY - margin
-            y = max(screenVisibleFrame.minY + margin, min(minAllowedMinY, maxYLimit - totalH))
-        }
-
-        let frame = CGRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: totalH.rounded())
-        return ScreenTextCompareLayout(
-            panelFrame: frame,
-            headerHeight: headerH,
-            topContentHeight: topH.rounded(),
-            dividerHeight: divH,
-            bottomContentHeight: max(24, frame.height - chromeH - topH.rounded()),
-            topScrolls: rawOrigH > topH + 1,
-            bottomScrolls: rawTransH > (frame.height - chromeH - topH.rounded()) + 1
-        )
+    /// Computes a visually softer secondary ink color for original lines in Compare mode while preserving a WCAG AA contrast floor.
+    public static func mutedInk(foreground: ScreenTextColor, background: ScreenTextColor,
+                                blend: CGFloat = 0.38, minContrast: CGFloat = 4.5) -> ScreenTextColor {
+        let softened = foreground.blended(toward: background, t: blend)
+        return ScreenTextPixelBuffer.ensureContrast(ink: softened, against: background, minContrast: minContrast)
     }
 
     /// Places the compact overlay toolbar cleanly outside `overlayFrame` using `StripDock`.

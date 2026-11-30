@@ -431,10 +431,8 @@
 "capture.text.overlay.mode.original" = "原文";
 "capture.text.overlay.mode.original.tip" = "切换显示原文（长按 ⌥ 临时查看）";
 "capture.text.overlay.mode.compare" = "对比";
-"capture.text.overlay.mode.compare.tip" = "原文在上，译文在下";
+"capture.text.overlay.mode.compare.tip" = "逐行对照显示原文和译文";
 "capture.text.overlay.copy" = "复制译文";
-"capture.text.overlay.compare.original" = "原文";
-"capture.text.overlay.compare.translation" = "译文";
 "capture.text.card.copy" = "复制";
 "capture.text.card.copied" = "已复制";
 "capture.text.card.ax" = "取到的文字";

@@ -1,10 +1,11 @@
 // In-place translation overlay for ⌥T (AGIHunt/blurt#108):
-// renders translated text directly over the user's selected area in two phases:
-//   1. Loading: frozen original crop + subtle 1.5 pt breathing brand border (Esc or click outside cancels).
-//   2. Result:  original crop underneath (keeping icons, borders, table gridlines and unchanged code sharp)
-//               + per-patch sampled-color cover & adaptive-size reflowed translation,
-//               plus a compact docked CaptureGlass toolbar outside the selection (StripDock) offering:
-//               - Translation / Original (1-click toggle, or hold ⌥ to quick-peek original) / Compare (original above, translation below)
+// hands off seamlessly from TextDragPicker with the exact same selection frame, 10 % selection tint and 2 pt brand
+// border (zero disappear / zero flash):
+//   1. Loading: frozen original crop + identical 10 % selection wash & 2 pt brand rim + centered "Translating…" pill.
+//   2. Result:  loading wash & pill clear smoothly to reveal translated text in the exact same frame, plus a compact
+//               docked CaptureGlass toolbar outside the selection (StripDock) offering:
+//               - Translation (in-place) / Original (1-click toggle, or hold ⌥ to peek) / Compare (interleaved original
+//                 above + translation below, line by line, inside the exact unchanged selection frame)
 //               - Copy translation (writes to clipboard ONLY when clicked; never automatically)
 //               - Close (×)
 // Never automatically modifies the clipboard or ScreenTextHistory, never auto-dismisses;
@@ -16,15 +17,21 @@ import Carbon.HIToolbox
 final class ScreenTextOverlay {
     static let shared = ScreenTextOverlay()
 
+    /// 2 pt outer border sits strictly outside `selectionFrame` — matching `TextDragView.draw`'s `r.insetBy(dx: -1, dy: -1)`
+    /// with `lineWidth = 2` pixel-for-pixel so the handoff from drag to loading has zero jump.
+    static let borderPad: CGFloat = 2
+
     private final class Panel: NSPanel {
         override var canBecomeKey: Bool { false }
         override var canBecomeMain: Bool { false }
+        /// Never let macOS shove the borderless overlay out of the menu bar / Dock / full-screen top area.
+        override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
     }
 
     private var panel: NSPanel?
     private let view = ScreenTextOverlayView()
     private var toolbarPanel: NSPanel?
-    private let toolbarView = ScreenTextOverlayToolbarView()
+    private var toolbarView = ScreenTextOverlayToolbarView()
 
     private(set) var shown = false
     private var loading = false
@@ -42,24 +49,36 @@ final class ScreenTextOverlay {
     private var baseImage: CGImage?
     private var imageSize: CGSize = .zero
     private var patches: [ScreenTextPatch] = []
+    private var bilingualPairs: [ScreenTextBilingualPair] = []
     private var translatedText = ""
     private(set) var mode: ScreenTextOverlayMode = .translated
     private var optionPeeking = false
 
     private var effectiveMode: ScreenTextOverlayMode {
-        (mode == .translated && optionPeeking) ? .original : mode
+        (mode != .original && optionPeeking) ? .original : mode
     }
 
     private init() {
-        toolbarView.onSelectMode = { [weak self] target in
+        wireToolbarCallbacks(toolbarView)
+    }
+
+    private func wireToolbarCallbacks(_ tv: ScreenTextOverlayToolbarView) {
+        tv.onSelectMode = { [weak self] target in
             self?.handleToolbarModeClick(target)
         }
-        toolbarView.onCopy = { [weak self] in
+        tv.onCopy = { [weak self] in
             self?.copyTranslation()
         }
-        toolbarView.onClose = { [weak self] in
+        tv.onClose = { [weak self] in
             self?.close(why: "close_button", notifyCancel: true)
         }
+    }
+
+    private func rebuildToolbarView() {
+        let tv = ScreenTextOverlayToolbarView()
+        wireToolbarCallbacks(tv)
+        toolbarView = tv
+        toolbarPanel?.contentView = tv
     }
 
     deinit {
@@ -70,8 +89,8 @@ final class ScreenTextOverlay {
     /// True if the overlay is still open for the session identified by `token`.
     func isActive(token t: Int) -> Bool { shown && token == t }
 
-    /// Phase 1: immediately freeze the selection in place with a subtle loading rim while `polish.py` translates.
-    /// Returns a session token; `onCancel` runs if the user dismisses before results arrive (Esc / click outside / new capture).
+    /// Phase 1: seamlessly keep the user's exact selection box on screen with its 10 % tint, 2 pt brand border,
+    /// and a centered "Translating…" indicator while OCR + `polish.py` run.
     @discardableResult
     func showLoading(frame: NSRect, image: CGImage, onCancel: @escaping () -> Void) -> Int {
         if shown { close(why: "replaced", notifyCancel: loading) }
@@ -86,24 +105,31 @@ final class ScreenTextOverlay {
         baseImage = image
         imageSize = CGSize(width: image.width, height: image.height)
         patches = []
+        bilingualPairs = []
         translatedText = ""
         mode = .translated
         optionPeeking = false
 
         hideToolbar(instant: true)
 
+        let outerFrame = frame.insetBy(dx: -Self.borderPad, dy: -Self.borderPad)
         let p = ensurePanel()
+        p.setAccessibilityTitle(Loc.t("capture.text.overlay.ax", table: "Capture"))
         p.hasShadow = false
-        p.setFrame(frame, display: false)
-        view.frame = NSRect(origin: .zero, size: frame.size)
-        view.showLoading(image: image)
+        p.setFrame(outerFrame, display: false)
+        view.frame = NSRect(origin: .zero, size: outerFrame.size)
+        view.showLoading(image: image, status: Loc.t("capture.text.translating", table: "Capture"))
+        // Lay out and render synchronously BEFORE TextDragPicker orders out so the handoff has zero blank frame.
+        view.layoutSubtreeIfNeeded()
         // Cancel any in-flight close fade-out animation before showing the panel again.
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0
             p.animator().alphaValue = 1
         }
         p.alphaValue = 1
+        p.displayIfNeeded()
         p.orderFrontRegardless()
+        CATransaction.flush()
         island.orderFront()
 
         holdEsc(true)
@@ -112,8 +138,24 @@ final class ScreenTextOverlay {
         return myToken
     }
 
-    /// Phase 2: transition smoothly from the loading border to the in-place translated patches + docked floating toolbar.
-    func showResult(token t: Int, patches: [ScreenTextPatch], imageSize: CGSize, translatedText: String = "") {
+    /// Upgrades the cancel callback of an already-visible preloaded loading frame (handed off from `TextDragPicker`).
+    @discardableResult
+    func attachCancelHandler(token t: Int, onCancel: @escaping () -> Void) -> Bool {
+        guard shown, loading, token == t else { return false }
+        self.onCancel = onCancel
+        return true
+    }
+
+    /// Updates the centered loading status text (e.g. "Still translating…" after 12 s on a cold model).
+    func setLoadingText(_ text: String, token t: Int) {
+        guard shown, loading, token == t else { return }
+        view.setLoadingText(text)
+    }
+
+    /// Phase 2: fade away the loading wash & centered indicator to reveal the translated text directly inside the
+    /// exact same selection frame, and show the compact docked toolbar outside it.
+    func showResult(token t: Int, patches: [ScreenTextPatch], bilingualPairs: [ScreenTextBilingualPair] = [],
+                    imageSize: CGSize, translatedText: String = "") {
         guard shown, token == t, let p = panel else { return }
         loading = false
         onCancel = nil
@@ -123,6 +165,14 @@ final class ScreenTextOverlay {
         self.translatedText = cleanText.isEmpty
             ? patches.map(\.translatedText).joined(separator: "\n")
             : cleanText
+        if !bilingualPairs.isEmpty {
+            self.bilingualPairs = bilingualPairs
+        } else {
+            self.bilingualPairs = patches.map {
+                ScreenTextBilingualPair(kind: $0.kind, original: $0.sourceText, translation: $0.translatedText,
+                                        monospaced: $0.monospaced, unchanged: $0.unchanged, lineHeight: $0.lineHeight)
+            }
+        }
         mode = .translated
         optionPeeking = false
 
@@ -130,63 +180,43 @@ final class ScreenTextOverlay {
         view.showResult(patches: patches, imageSize: imageSize)
         p.orderFrontRegardless()
 
-        showToolbar(around: selectionFrame, activeMode: .translated)
+        showToolbar(around: p.frame, activeMode: .translated)
         island.orderFront()
         emit(["event": "translate_overlay_shown", "patches": patches.count,
               "unchanged": patches.filter(\.unchanged).count, "frame": frameDump])
     }
 
-    /// Switches between `.translated`, `.original`, and `.compare` (original above, translation below).
+    /// Switches between `.translated`, `.original`, and `.compare` (line-by-line original above / translation below)
+    /// — always keeping the exact user-selected frame completely unchanged.
     func setMode(_ newMode: ScreenTextOverlayMode) {
-        guard shown, !loading, let p = panel, let img = baseImage else { return }
+        guard shown, !loading, let p = panel else { return }
+        let wasPeeking = optionPeeking
         optionPeeking = false
-        guard mode != newMode else { return }
+        guard mode != newMode || wasPeeking else { return }
         mode = newMode
 
         switch newMode {
         case .translated:
-            p.hasShadow = false
-            p.setFrame(selectionFrame, display: false)
-            view.frame = NSRect(origin: .zero, size: selectionFrame.size)
             view.setInPlaceMode(showOriginal: false)
-            p.orderFrontRegardless()
-            positionToolbar(around: selectionFrame)
-            toolbarView.setActiveMode(.translated)
-            island.orderFront()
-
         case .original:
-            p.hasShadow = false
-            p.setFrame(selectionFrame, display: false)
-            view.frame = NSRect(origin: .zero, size: selectionFrame.size)
             view.setInPlaceMode(showOriginal: true)
-            p.orderFrontRegardless()
-            positionToolbar(around: selectionFrame)
-            toolbarView.setActiveMode(.original)
-            island.orderFront()
-
         case .compare:
-            let visible = targetScreenVisibleFrame(for: selectionFrame)
-            let isDark = inferredDarkTheme()
-            let compareW = ScreenTextInPlace.compareWidth(selectionFrame: selectionFrame, screenVisibleFrame: visible)
-            let transH = view.fittingCompareTranslationHeight(text: translatedText, width: compareW)
-            let layout = ScreenTextInPlace.compareLayout(
-                selectionFrame: selectionFrame,
-                screenVisibleFrame: visible,
-                translationContentHeight: transH,
-                toolbarReserve: ScreenTextOverlayToolbarView.barHeight + 8
-            )
-            p.hasShadow = true
-            p.setFrame(layout.panelFrame, display: false)
-            view.frame = NSRect(origin: .zero, size: layout.panelFrame.size)
-            view.showCompare(image: img, selectionSize: selectionFrame.size,
-                             translatedText: translatedText, layout: layout, isDark: isDark)
-            p.invalidateShadow()
-            p.orderFrontRegardless()
-            positionToolbar(around: layout.panelFrame)
-            toolbarView.setActiveMode(.compare)
-            island.orderFront()
+            let colors = dominantSurfaceColors()
+            let sy = imageSize.height > 0 ? selectionFrame.height / imageSize.height : 0.5
+            let bottomInset = toolbarOverlapBottomInset()
+            view.showBilingualCompare(pairs: bilingualPairs, surfaceColors: colors, pixelToPointY: sy, bottomInset: bottomInset)
         }
+        p.orderFrontRegardless()
+        toolbarPanel?.orderFrontRegardless()
+        toolbarView.setActiveMode(newMode)
+        island.orderFront()
         emit(["event": "translate_overlay_mode", "mode": newMode.rawValue, "frame": frameDump])
+    }
+
+    /// Re-claims plain Esc if another Blurt flow held Esc transiently when the overlay opened and just released it.
+    func reclaimEscIfNeeded() {
+        guard shown, !escHeld else { return }
+        holdEsc(true)
     }
 
     /// Copies the complete translated text to the clipboard ONLY on explicit user click; does not close the overlay.
@@ -199,7 +229,7 @@ final class ScreenTextOverlay {
         emit(["event": "translate_overlay_copied", "chars": translatedText.count])
     }
 
-    /// Closes the overlay (`why`: esc | click_outside | close_button | new_capture | replaced | interrupted | space_changed | screen_changed | failed | already | no_model | quit | test).
+    /// Closes the overlay (`why`: esc | click_outside | close_button | new_capture | replaced | interrupted | space_changed | screen_changed | no_text | failed | already | no_model | quit | test).
     /// When `token` is provided, only closes if that session is still the active overlay (prevents stale flights from closing a newer overlay).
     func close(why: String, notifyCancel: Bool = false, token expectedToken: Int? = nil) {
         guard shown else { return }
@@ -216,7 +246,6 @@ final class ScreenTextOverlay {
 
         holdEsc(false)
         removeMonitors()
-        view.stopLoadingAnimation()
         emit(["event": "translate_overlay_closed", "why": why, "was_loading": wasLoading])
 
         if notifyCancel && wasLoading { cancelHandler?() }
@@ -231,10 +260,10 @@ final class ScreenTextOverlay {
                 p.animator().alphaValue = 0
             }
             p.orderOut(nil)
-            p.hasShadow = false
             view.clear()
             baseImage = nil
             patches = []
+            bilingualPairs = []
             translatedText = ""
             return
         }
@@ -245,10 +274,10 @@ final class ScreenTextOverlay {
         }, completionHandler: { [weak self] in
             guard let self = self, self.token == closeToken else { return }
             p.orderOut(nil)
-            p.hasShadow = false
             self.view.clear()
             self.baseImage = nil
             self.patches = []
+            self.bilingualPairs = []
             self.translatedText = ""
         })
     }
@@ -256,21 +285,46 @@ final class ScreenTextOverlay {
     // MARK: - Toolbar Actions & Helpers
 
     private func handleToolbarModeClick(_ clicked: ScreenTextOverlayMode) {
-        // Clicking Original or Compare while already in that mode toggles smoothly back to Translated (1-button toggle).
-        if clicked == mode && clicked != .translated {
+        // Clicking Original or Compare while already in that mode (and not peeking) toggles smoothly back to Translated.
+        if !optionPeeking && clicked == mode && clicked != .translated {
             setMode(.translated)
         } else {
             setMode(clicked)
         }
     }
 
-    private func inferredDarkTheme() -> Bool {
-        let lums = patches.map(\.colors.background.luminance).sorted()
-        if !lums.isEmpty { return lums[lums.count / 2] < 0.45 }
-        if let img = baseImage, let buf = ScreenTextPixelBuffer(img) {
-            return buf.sampleColors(for: CGRect(origin: .zero, size: CGSize(width: img.width, height: img.height))).background.luminance < 0.45
+    /// Dominant background & WCAG-verified foreground colors of the selection (area-weighted median luminance so a
+    /// couple of tiny dark badges never override a large page paragraph) so Compare mode blends cleanly with the page.
+    private func dominantSurfaceColors() -> SampledColors {
+        if !patches.isEmpty {
+            let weighted = patches
+                .map { (patch: $0, area: max(1, $0.box.width * $0.box.height)) }
+                .sorted { $0.patch.colors.background.luminance < $1.patch.colors.background.luminance }
+            let halfArea = weighted.reduce(CGFloat(0)) { $0 + $1.area } * 0.5
+            var acc: CGFloat = 0
+            var chosen = weighted[weighted.count / 2].patch.colors
+            for entry in weighted {
+                acc += entry.area
+                if acc >= halfArea {
+                    chosen = entry.patch.colors
+                    break
+                }
+            }
+            let fg = ScreenTextPixelBuffer.ensureContrast(ink: chosen.foreground, against: chosen.background, minContrast: 4.5)
+            return SampledColors(background: chosen.background, foreground: fg, isComplexBackground: false)
         }
-        return false
+        if let img = baseImage, let buf = ScreenTextPixelBuffer(img) {
+            return buf.sampleColors(for: CGRect(origin: .zero, size: CGSize(width: img.width, height: img.height)))
+        }
+        return SampledColors(background: .white, foreground: .darkInk, isComplexBackground: false)
+    }
+
+    /// Extra bottom scroll inset when a near-full-screen selection forces StripDock to dock the toolbar inside its bottom edge.
+    private func toolbarOverlapBottomInset() -> CGFloat {
+        guard let tp = toolbarPanel, tp.isVisible else { return 0 }
+        let barFrame = tp.frame
+        guard barFrame.intersects(selectionFrame) else { return 0 }
+        return max(0, barFrame.maxY - selectionFrame.minY + 8)
     }
 
     private func targetScreenVisibleFrame(for rect: NSRect) -> NSRect {
@@ -314,7 +368,7 @@ final class ScreenTextOverlay {
         tp.hidesOnDeactivate = false
         tp.isOpaque = false
         tp.backgroundColor = .clear
-        tp.hasShadow = false
+        tp.hasShadow = true
         tp.ignoresMouseEvents = false
         tp.becomesKeyOnlyIfNeeded = false
         tp.acceptsMouseMovedEvents = true
@@ -328,9 +382,12 @@ final class ScreenTextOverlay {
     }
 
     private func showToolbar(around anchor: NSRect, activeMode: ScreenTextOverlayMode) {
-        toolbarView.resetCopyState()
+        // Recreate toolbar view each session so IslandButton never retains stale hover/pressed highlights
+        // and any in-session UI language switch takes effect immediately.
+        rebuildToolbarView()
         toolbarView.setActiveMode(activeMode)
         let tp = ensureToolbarPanel()
+        tp.setAccessibilityTitle(Loc.t("capture.text.overlay.toolbar.ax", table: "Capture"))
         positionToolbar(around: anchor)
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0
@@ -349,11 +406,10 @@ final class ScreenTextOverlay {
         guard let tp = toolbarPanel else { return }
         let visible = targetScreenVisibleFrame(for: anchor)
         let barSize = toolbarView.barSize
-        let pad = ScreenTextOverlayToolbarView.shadowPad
         let barFrame = ScreenTextInPlace.toolbarFrame(toolbarSize: barSize, around: anchor, screenVisibleFrame: visible)
-        let panelFrame = barFrame.insetBy(dx: -pad, dy: -pad)
-        toolbarView.frame = NSRect(origin: .zero, size: panelFrame.size)
-        tp.setFrame(panelFrame, display: true)
+        toolbarView.frame = NSRect(origin: .zero, size: barFrame.size)
+        tp.setFrame(barFrame, display: true)
+        tp.invalidateShadow()
     }
 
     private func hideToolbar(instant: Bool, closeToken: Int? = nil) {
@@ -431,28 +487,111 @@ final class ScreenTextOverlay {
         guard shown, let p = panel else { return }
         let pt = NSEvent.mouseLocation
         let inOverlay = p.frame.contains(pt)
-        let pad = ScreenTextOverlayToolbarView.shadowPad
-        let inToolbar = (toolbarPanel?.isVisible == true)
-            && (toolbarPanel?.frame.insetBy(dx: pad, dy: pad).contains(pt) ?? false)
+        let inToolbar = (toolbarPanel?.isVisible == true) && (toolbarPanel?.frame.contains(pt) ?? false)
         if !inOverlay && !inToolbar {
             close(why: "click_outside", notifyCancel: true)
         }
     }
 
     private func handleFlagsChanged(_ event: NSEvent) {
-        guard shown, !loading, mode == .translated else { return }
+        guard shown, !loading, mode != .original else { return }
         let mods = event.modifierFlags.intersection([.option, .command, .control, .shift])
         let peek = (mods == .option)
         guard peek != optionPeeking else { return }
         optionPeeking = peek
-        view.setInPlaceMode(showOriginal: peek)
+        view.setPeekOriginal(peek)
         toolbarView.setActiveMode(effectiveMode)
     }
 
     private var frameDump: [Double] {
         guard let p = panel else { return [] }
-        let r = toCG(p.frame)
+        let r = toCG(p.frame.insetBy(dx: Self.borderPad, dy: Self.borderPad))
         return [r.minX, r.minY, r.width, r.height].map { Double($0) }
+    }
+}
+
+// MARK: - Centered Loading Indicator (matching selection frame tint)
+
+private final class OverlayLoadingView: NSView {
+    private let pill = NSView()
+    private let spinner = NSProgressIndicator()
+    private let label = NSTextField(labelWithString: "")
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        // Exact same 10 % selection wash as TextDragView so the box never shifts color on mouse-up.
+        layer?.backgroundColor = BrandColor.Island.selection.withAlphaComponent(0.10).cgColor
+
+        pill.wantsLayer = true
+        CaptureGlass.apply(pill.layer, radius: 14)
+        // OverlayLoadingView is flipped (y-down), so positive height casts the drop shadow downward.
+        pill.layer?.shadowOffset = CGSize(width: 0, height: 3)
+        addSubview(pill)
+
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        spinner.appearance = NSAppearance(named: .darkAqua)
+        pill.addSubview(spinner)
+
+        label.font = .systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = NSColor(white: 1, alpha: 0.94)
+        label.lineBreakMode = .byTruncatingTail
+        pill.addSubview(label)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func start(text: String) {
+        label.stringValue = text
+        spinner.startAnimation(nil)
+        needsLayout = true
+    }
+
+    func update(text: String) {
+        label.stringValue = text
+        needsLayout = true
+    }
+
+    func stop() {
+        spinner.stopAnimation(nil)
+    }
+
+    override func layout() {
+        super.layout()
+        let bw = bounds.width, bh = bounds.height
+        let labelFit = label.sizeThatFits(NSSize(width: 400, height: 40))
+        let labelW = ceil(labelFit.width)
+        let labelH = ceil(labelFit.height)
+        let spinSize: CGFloat = 14
+        let fullW = 11 + spinSize + 6 + labelW + 10
+        let fullH: CGFloat = max(28, labelH + 10)
+
+        if bw >= fullW + 8 && bh >= fullH + 4 {
+            // Full centered pill: [spinner] Translating…
+            pill.isHidden = false
+            label.isHidden = false
+            CaptureGlass.apply(pill.layer, radius: fullH / 2)
+            pill.layer?.shadowOffset = CGSize(width: 0, height: 3)
+            pill.frame = NSRect(x: ((bw - fullW) / 2).rounded(), y: ((bh - fullH) / 2).rounded(), width: fullW, height: fullH)
+            spinner.frame = NSRect(x: 11, y: ((fullH - spinSize) / 2).rounded(), width: spinSize, height: spinSize)
+            label.frame = NSRect(x: 11 + spinSize + 6, y: ((fullH - labelH) / 2).rounded(), width: labelW, height: labelH)
+        } else if bw >= 26 && bh >= 24 {
+            // Compact spinner-only circle for tiny 1-line selections (never clips)
+            let d: CGFloat = min(26, min(bw - 4, bh - 2))
+            pill.isHidden = false
+            label.isHidden = true
+            CaptureGlass.apply(pill.layer, radius: d / 2)
+            pill.layer?.shadowOffset = CGSize(width: 0, height: 3)
+            pill.frame = NSRect(x: ((bw - d) / 2).rounded(), y: ((bh - d) / 2).rounded(), width: d, height: d)
+            let s = min(spinSize, max(10, d - 8))
+            spinner.frame = NSRect(x: (d - s) / 2, y: (d - s) / 2, width: s, height: s)
+        } else {
+            pill.isHidden = true
+        }
     }
 }
 
@@ -460,8 +599,6 @@ final class ScreenTextOverlay {
 
 private final class ScreenTextOverlayToolbarView: NSView {
     static let barHeight: CGFloat = 34
-    /// Extra outer margin inside the borderless panel so CaptureGlass's soft shadow never clips.
-    static let shadowPad: CGFloat = 8
     private static let padX: CGFloat = 5
     private static let buttonH: CGFloat = 26
     private static let gap: CGFloat = 2
@@ -489,7 +626,9 @@ private final class ScreenTextOverlayToolbarView: NSView {
         wantsLayer = true
 
         surface.wantsLayer = true
-        CaptureGlass.apply(surface.layer, radius: Self.barHeight / 2)
+        // Shadow is provided by toolbarPanel.hasShadow = true (unclipped native WindowServer pill shadow, zero dead click margin).
+        CaptureGlass.apply(surface.layer, radius: Self.barHeight / 2, shadow: false)
+        surface.layer?.masksToBounds = true
         addSubview(surface)
 
         translatedBtn = makeBarButton(
@@ -505,7 +644,7 @@ private final class ScreenTextOverlayToolbarView: NSView {
         ) { [weak self] in self?.onSelectMode?(.original) }
 
         compareBtn = makeBarButton(
-            symbol: "rectangle.split.1x2",
+            icon: .lines,
             title: Loc.t("capture.text.overlay.mode.compare", table: "Capture"),
             tip: Loc.t("capture.text.overlay.mode.compare.tip", table: "Capture")
         ) { [weak self] in self?.onSelectMode?(.compare) }
@@ -557,7 +696,7 @@ private final class ScreenTextOverlayToolbarView: NSView {
     }
 
     private func compactWidth(of b: IslandButton) -> CGFloat {
-        max(52, ceil(b.intrinsicContentSize.width) - 2)
+        max(52, ceil(b.intrinsicContentSize.width))
     }
 
     var barSize: NSSize {
@@ -572,10 +711,7 @@ private final class ScreenTextOverlayToolbarView: NSView {
         return NSSize(width: totalW, height: Self.barHeight)
     }
 
-    override var fittingSize: NSSize {
-        let s = barSize
-        return NSSize(width: s.width + Self.shadowPad * 2, height: s.height + Self.shadowPad * 2)
-    }
+    override var fittingSize: NSSize { barSize }
 
     override func layout() {
         super.layout()
@@ -583,9 +719,8 @@ private final class ScreenTextOverlayToolbarView: NSView {
     }
 
     private func layoutControls() {
-        let inset = Self.shadowPad
-        let barW = max(120, bounds.width - inset * 2)
-        surface.frame = NSRect(x: inset, y: inset, width: barW, height: Self.barHeight)
+        let barW = max(120, bounds.width)
+        surface.frame = NSRect(x: 0, y: 0, width: barW, height: Self.barHeight)
 
         let y = (Self.barHeight - Self.buttonH) / 2
         var x = Self.padX
@@ -640,44 +775,199 @@ private final class ScreenTextOverlayToolbarView: NSView {
     }
 }
 
-// MARK: - Stacked Compare View (Original Above, Full Translation Below)
+// MARK: - In-Frame Interleaved Bilingual Compare View (Original line above, Translation line below)
 
-private final class OriginalImageCanvas: NSView {
-    var image: CGImage? { didSet { needsDisplay = true } }
-    var imageDrawRect: CGRect = .zero { didSet { needsDisplay = true } }
+private final class BilingualDocumentView: NSView {
+    private struct LaidOutPair {
+        let topY: CGFloat
+        let bottomY: CGFloat
+        let origStorage: NSTextStorage
+        let origLM: NSLayoutManager
+        let origTC: NSTextContainer
+        let origOrigin: CGPoint
+
+        let transStorage: NSTextStorage?
+        let transLM: NSLayoutManager?
+        let transTC: NSTextContainer?
+        let transOrigin: CGPoint
+        let accentRect: CGRect?
+        let dividerY: CGFloat?
+    }
+
+    private static let accentWidth: CGFloat = 2
+    private static let accentGap: CGFloat = 6
+
+    private var pairs: [ScreenTextBilingualPair] = []
+    private var surfaceColors = SampledColors(background: .white, foreground: .darkInk, isComplexBackground: false)
+    private var pixelToPointY: CGFloat = 0.5
+    private var viewportHeight: CGFloat = 120
+    private var bottomInset: CGFloat = 0
+    private var items: [LaidOutPair] = []
+    private(set) var totalHeight: CGFloat = 0
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    func configure(pairs: [ScreenTextBilingualPair], surfaceColors: SampledColors, pixelToPointY: CGFloat,
+                   width: CGFloat, viewportHeight: CGFloat, bottomInset: CGFloat) {
+        self.pairs = pairs
+        self.surfaceColors = surfaceColors
+        self.pixelToPointY = pixelToPointY
+        self.viewportHeight = viewportHeight
+        self.bottomInset = bottomInset
+        rebuild(width: width)
+        needsDisplay = true
+    }
+
+    func clear() {
+        pairs = []
+        items = []
+        totalHeight = 0
+        bottomInset = 0
+        needsDisplay = true
+    }
+
+    func rebuild(width: CGFloat) {
+        guard width > 8, !pairs.isEmpty else {
+            items = []
+            totalHeight = 0
+            return
+        }
+        let padX: CGFloat = min(10, max(4, (width * 0.06).rounded()))
+        let padY: CGFloat = viewportHeight < 52 ? 4 : 8
+        let innerGap: CGFloat = viewportHeight < 52 ? 1.5 : 2.5
+        let pairGap: CGFloat = viewportHeight < 52 ? 7 : 10
+        let contentW = max(12, width - padX * 2)
+
+        let fg = NSColor(srgbRed: surfaceColors.foreground.r, green: surfaceColors.foreground.g,
+                         blue: surfaceColors.foreground.b, alpha: 1)
+        let origColor = ScreenTextInPlace.mutedInk(foreground: surfaceColors.foreground, background: surfaceColors.background)
+        let origFg = NSColor(srgbRed: origColor.r, green: origColor.g, blue: origColor.b, alpha: 1)
+        let unchangedColor = ScreenTextInPlace.mutedInk(foreground: surfaceColors.foreground, background: surfaceColors.background, blend: 0.18)
+        let unchangedFg = NSColor(srgbRed: unchangedColor.r, green: unchangedColor.g, blue: unchangedColor.b, alpha: 1)
+
+        // Derive a comfortable readable font size matching the page's natural text scale.
+        let hs = pairs.map { $0.lineHeight * pixelToPointY }.filter { $0 > 0 }.sorted()
+        let medianLinePt = hs.isEmpty ? 16 : hs[hs.count / 2]
+        let baseFontSize = min(15.5, max(11.5, medianLinePt * 0.78))
+
+        func layoutBlock(_ text: String, font: NSFont, color: NSColor, width w: CGFloat)
+            -> (NSTextStorage, NSLayoutManager, NSTextContainer, CGSize) {
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byWordWrapping
+            style.lineSpacing = max(1.5, font.pointSize * 0.16)
+            let attr = NSAttributedString(string: text, attributes: [
+                .font: font,
+                .foregroundColor: color,
+                .paragraphStyle: style,
+            ])
+            let storage = NSTextStorage(attributedString: attr)
+            let lm = NSLayoutManager()
+            let tc = NSTextContainer(size: NSSize(width: max(12, w), height: .greatestFiniteMagnitude))
+            tc.lineFragmentPadding = 0
+            lm.addTextContainer(tc)
+            storage.addLayoutManager(lm)
+            lm.ensureLayout(for: tc)
+            return (storage, lm, tc, lm.usedRect(for: tc).size)
+        }
+
+        var y = padY
+        var built: [LaidOutPair] = []
+        built.reserveCapacity(pairs.count)
+
+        for (idx, pair) in pairs.enumerated() {
+            let topY = y
+            let origFont: NSFont = pair.monospaced
+                ? .monospacedSystemFont(ofSize: max(10.5, baseFontSize - 0.5), weight: .regular)
+                : .systemFont(ofSize: max(10.5, baseFontSize - 0.5), weight: .regular)
+            let transFont: NSFont = pair.monospaced
+                ? .monospacedSystemFont(ofSize: baseFontSize, weight: .regular)
+                : .systemFont(ofSize: baseFontSize, weight: .regular)
+            let hasNext = idx + 1 < pairs.count
+
+            if pair.unchanged {
+                let (s, lm, tc, sz) = layoutBlock(pair.original, font: origFont, color: unchangedFg, width: contentW)
+                y += ceil(sz.height)
+                let divY: CGFloat? = hasNext ? (y + pairGap * 0.5).rounded() : nil
+                built.append(LaidOutPair(topY: topY, bottomY: y + (hasNext ? pairGap : 0),
+                                         origStorage: s, origLM: lm, origTC: tc,
+                                         origOrigin: CGPoint(x: padX, y: topY),
+                                         transStorage: nil, transLM: nil, transTC: nil,
+                                         transOrigin: .zero, accentRect: nil, dividerY: divY))
+            } else {
+                let (os, olm, otc, osz) = layoutBlock(pair.original, font: origFont, color: origFg, width: contentW)
+                let origOrigin = CGPoint(x: padX, y: y)
+                y += ceil(osz.height) + innerGap
+
+                let showAccent = contentW >= 40
+                let transX = showAccent ? padX + Self.accentWidth + Self.accentGap : padX
+                let transW = max(12, contentW - (showAccent ? Self.accentWidth + Self.accentGap : 0))
+                let (ts, tlm, ttc, tsz) = layoutBlock(pair.translation, font: transFont, color: fg, width: transW)
+                let transOrigin = CGPoint(x: transX, y: y)
+                let transH = ceil(tsz.height)
+                let accent: CGRect? = showAccent
+                    ? CGRect(x: padX, y: y + 1.5, width: Self.accentWidth, height: max(10, transH - 3))
+                    : nil
+                y += transH
+                let divY: CGFloat? = hasNext ? (y + pairGap * 0.5).rounded() : nil
+                built.append(LaidOutPair(topY: topY, bottomY: y + (hasNext ? pairGap : 0),
+                                         origStorage: os, origLM: olm, origTC: otc, origOrigin: origOrigin,
+                                         transStorage: ts, transLM: tlm, transTC: ttc,
+                                         transOrigin: transOrigin, accentRect: accent, dividerY: divY))
+            }
+
+            if hasNext {
+                y += pairGap
+            }
+        }
+        items = built
+        totalHeight = y + padY + bottomInset
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        guard let img = image, let ctx = NSGraphicsContext.current?.cgContext, imageDrawRect.width > 0, imageDrawRect.height > 0 else { return }
-        ctx.saveGState()
-        ctx.translateBy(x: imageDrawRect.minX, y: imageDrawRect.maxY)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.interpolationQuality = .high
-        ctx.draw(img, in: CGRect(origin: .zero, size: imageDrawRect.size))
-        ctx.restoreGState()
+        let isDark = surfaceColors.background.luminance < 0.45
+        let accentColor = (isDark ? BrandColor.Island.ink : BrandColor.Island.selection).withAlphaComponent(0.72)
+        let dividerColor = NSColor(srgbRed: surfaceColors.foreground.r, green: surfaceColors.foreground.g,
+                                   blue: surfaceColors.foreground.b, alpha: 0.09)
+        let padX: CGFloat = min(10, max(4, (bounds.width * 0.06).rounded()))
+        for item in items {
+            if item.bottomY < dirtyRect.minY || item.topY > dirtyRect.maxY { continue }
+            let origRange = item.origLM.glyphRange(for: item.origTC)
+            item.origLM.drawGlyphs(forGlyphRange: origRange, at: item.origOrigin)
+
+            if let rect = item.accentRect, rect.intersects(dirtyRect) {
+                accentColor.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 1, yRadius: 1).fill()
+            }
+            if let lm = item.transLM, let tc = item.transTC {
+                let r = lm.glyphRange(for: tc)
+                lm.drawGlyphs(forGlyphRange: r, at: item.transOrigin)
+            }
+            if let dy = item.dividerY, dy >= dirtyRect.minY - 1 && dy <= dirtyRect.maxY + 1, bounds.width > padX * 2 + 8 {
+                dividerColor.setFill()
+                NSRect(x: padX, y: dy, width: bounds.width - padX * 2, height: 0.5).fill()
+            }
+        }
     }
 }
 
-private final class ScreenTextCompareView: NSView {
-    private static let textFont = NSFont.systemFont(ofSize: 14, weight: .regular)
-    private static let lineHeight: CGFloat = 21
-    private static let padX: CGFloat = 12
-    private static let padY: CGFloat = 10
+/// Subtle bottom gradient fade indicating more bilingual pairs below (never intercepts scroll/clicks).
+private final class CompareScrollFadeView: NSView {
+    var surfaceColor: NSColor = .white { didSet { needsDisplay = true } }
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        NSGradient(starting: surfaceColor.withAlphaComponent(0), ending: surfaceColor.withAlphaComponent(0.95))?
+            .draw(in: bounds, angle: 90)
+    }
+}
 
-    private let topHeader = NSView()
-    private let topLabel = NSTextField(labelWithString: "")
-    private let topScroll = NSScrollView()
-    private let topCanvas = OriginalImageCanvas()
-    private let divider = NSView()
-    private let bottomHeader = NSView()
-    private let bottomLabel = NSTextField(labelWithString: "")
-    private let bottomScroll = NSScrollView()
-    private let bottomTextView = NSTextView()
-
-    private var currentLayout: ScreenTextCompareLayout?
-    private var originalSize: CGSize = .zero
+private final class ScreenTextBilingualCompareView: NSView {
+    private static let fadeH: CGFloat = 18
+    private let scroll = NSScrollView()
+    private let docView = BilingualDocumentView()
+    private let bottomFade = CompareScrollFadeView()
+    private var lastWidth: CGFloat = 0
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -685,179 +975,93 @@ private final class ScreenTextCompareView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 10
-        layer?.cornerCurve = .continuous
-        layer?.masksToBounds = true
-        layer?.borderWidth = 0.5
 
-        for header in [topHeader, bottomHeader] {
-            header.wantsLayer = true
-            addSubview(header)
-        }
-        topLabel.stringValue = Loc.t("capture.text.overlay.compare.original", table: "Capture")
-        bottomLabel.stringValue = Loc.t("capture.text.overlay.compare.translation", table: "Capture")
-        for label in [topLabel, bottomLabel] {
-            label.font = .systemFont(ofSize: 11, weight: .medium)
-            label.lineBreakMode = .byTruncatingTail
-        }
-        topHeader.addSubview(topLabel)
-        bottomHeader.addSubview(bottomLabel)
+        scroll.documentView = docView
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.verticalScrollElasticity = .allowed
+        addSubview(scroll)
 
-        topScroll.documentView = topCanvas
-        topScroll.drawsBackground = false
-        topScroll.borderType = .noBorder
-        topScroll.hasVerticalScroller = true
-        topScroll.hasHorizontalScroller = false
-        topScroll.autohidesScrollers = true
-        topScroll.scrollerStyle = .overlay
-        topScroll.verticalScrollElasticity = .allowed
-        addSubview(topScroll)
+        bottomFade.isHidden = true
+        addSubview(bottomFade)
 
-        divider.wantsLayer = true
-        addSubview(divider)
-
-        bottomTextView.isEditable = false
-        bottomTextView.isSelectable = false
-        bottomTextView.drawsBackground = false
-        bottomTextView.isRichText = false
-        bottomTextView.textContainerInset = NSSize(width: Self.padX, height: Self.padY)
-        bottomTextView.textContainer?.lineFragmentPadding = 0
-        bottomTextView.textContainer?.widthTracksTextView = true
-        bottomTextView.isVerticallyResizable = true
-        bottomTextView.isHorizontallyResizable = false
-        bottomTextView.setAccessibilityRole(.staticText)
-
-        bottomScroll.documentView = bottomTextView
-        bottomScroll.drawsBackground = false
-        bottomScroll.borderType = .noBorder
-        bottomScroll.hasVerticalScroller = true
-        bottomScroll.hasHorizontalScroller = false
-        bottomScroll.autohidesScrollers = true
-        bottomScroll.scrollerStyle = .overlay
-        bottomScroll.verticalScrollElasticity = .allowed
-        addSubview(bottomScroll)
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
+                                               name: NSView.boundsDidChangeNotification, object: scroll.contentView)
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    private static func textAttributes(color: NSColor) -> [NSAttributedString.Key: Any] {
-        let style = NSMutableParagraphStyle()
-        style.minimumLineHeight = lineHeight
-        style.maximumLineHeight = lineHeight
-        style.lineBreakMode = .byWordWrapping
-        return [.font: textFont, .foregroundColor: color, .paragraphStyle: style]
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
-    func fittingTranslationHeight(text: String, width: CGFloat) -> CGFloat {
-        let textW = max(60, width - Self.padX * 2)
-        let storage = NSTextStorage(attributedString: NSAttributedString(string: text, attributes: Self.textAttributes(color: .labelColor)))
-        let lm = NSLayoutManager()
-        let tc = NSTextContainer(size: NSSize(width: textW, height: .greatestFiniteMagnitude))
-        tc.lineFragmentPadding = 0
-        lm.addTextContainer(tc)
-        storage.addLayoutManager(lm)
-        lm.ensureLayout(for: tc)
-        let h = ceil(lm.usedRect(for: tc).height)
-        return max(Self.lineHeight, h) + Self.padY * 2 + 2
+    @objc private func scrolled() {
+        updateFade()
     }
 
-    func configure(image: CGImage, selectionSize: CGSize, translatedText: String,
-                   layout: ScreenTextCompareLayout, isDark: Bool) {
-        currentLayout = layout
-        originalSize = selectionSize
-        topCanvas.image = image
-
-        let cardBg = isDark
-            ? NSColor(srgbRed: 0.115, green: 0.118, blue: 0.128, alpha: 1)
-            : NSColor(srgbRed: 0.988, green: 0.988, blue: 0.992, alpha: 1)
-        let headerBg = isDark
-            ? NSColor(srgbRed: 0.155, green: 0.160, blue: 0.175, alpha: 1)
-            : NSColor(srgbRed: 0.945, green: 0.950, blue: 0.960, alpha: 1)
-        let headerFg = isDark ? NSColor(white: 0.68, alpha: 1) : NSColor(white: 0.36, alpha: 1)
-        let textFg = isDark ? NSColor(white: 0.93, alpha: 1) : NSColor(white: 0.10, alpha: 1)
-        let ruleColor = isDark ? NSColor(white: 1, alpha: 0.14) : NSColor(white: 0, alpha: 0.10)
-
+    func configure(pairs: [ScreenTextBilingualPair], surfaceColors: SampledColors, pixelToPointY: CGFloat, bottomInset: CGFloat = 0) {
+        let bg = NSColor(srgbRed: surfaceColors.background.r, green: surfaceColors.background.g,
+                         blue: surfaceColors.background.b, alpha: 1)
+        let isDark = surfaceColors.background.luminance < 0.45
         appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-        layer?.backgroundColor = cardBg.cgColor
-        layer?.borderColor = ruleColor.cgColor
-        topHeader.layer?.backgroundColor = headerBg.cgColor
-        bottomHeader.layer?.backgroundColor = headerBg.cgColor
-        topLabel.textColor = headerFg
-        bottomLabel.textColor = headerFg
-        divider.layer?.backgroundColor = ruleColor.cgColor
-        topScroll.scrollerKnobStyle = isDark ? .light : .dark
-        bottomScroll.scrollerKnobStyle = isDark ? .light : .dark
+        layer?.backgroundColor = bg.cgColor
+        scroll.scrollerKnobStyle = isDark ? .light : .dark
+        bottomFade.surfaceColor = bg
 
-        bottomTextView.textStorage?.setAttributedString(
-            NSAttributedString(string: translatedText, attributes: Self.textAttributes(color: textFg))
-        )
-        bottomTextView.setAccessibilityValue(translatedText)
-        needsLayout = true
-        layoutSubtreeIfNeeded()
-        topScroll.contentView.scroll(to: .zero)
-        bottomScroll.contentView.scroll(to: .zero)
-        topScroll.reflectScrolledClipView(topScroll.contentView)
-        bottomScroll.reflectScrolledClipView(bottomScroll.contentView)
+        lastWidth = bounds.width
+        docView.configure(pairs: pairs, surfaceColors: surfaceColors, pixelToPointY: pixelToPointY,
+                          width: bounds.width, viewportHeight: bounds.height, bottomInset: bottomInset)
+        updateFrames()
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        updateFade()
+        if docView.totalHeight > bounds.height + 1 {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, !self.isHidden, self.docView.totalHeight > self.bounds.height + 1 else { return }
+                self.scroll.flashScrollers()
+            }
+        }
     }
 
     func clear() {
-        currentLayout = nil
-        topCanvas.image = nil
-        bottomTextView.textStorage?.setAttributedString(NSAttributedString(string: ""))
+        docView.clear()
+        bottomFade.isHidden = true
+        lastWidth = 0
     }
 
     override func layout() {
         super.layout()
-        guard let l = currentLayout else { return }
-        let w = bounds.width
-        var y: CGFloat = 0
-
-        topHeader.frame = NSRect(x: 0, y: y, width: w, height: l.headerHeight)
-        topLabel.frame = NSRect(x: Self.padX, y: (l.headerHeight - 15) / 2, width: w - Self.padX * 2, height: 15)
-        y += l.headerHeight
-
-        topScroll.frame = NSRect(x: 0, y: y, width: w, height: l.topContentHeight)
-        let drawW: CGFloat
-        let drawH: CGFloat
-        if originalSize.width > w && originalSize.width > 0 {
-            let ratio = w / originalSize.width
-            drawW = w
-            drawH = originalSize.height * ratio
-        } else {
-            drawW = originalSize.width
-            drawH = originalSize.height
+        if abs(bounds.width - lastWidth) > 0.5 && bounds.width > 0 {
+            lastWidth = bounds.width
+            docView.rebuild(width: bounds.width)
         }
-        let canvasH = max(l.topContentHeight, drawH)
-        let drawX = max(0, (w - drawW) / 2)
-        let drawY = max(0, (canvasH - drawH) / 2)
-        topCanvas.frame = NSRect(x: 0, y: 0, width: w, height: canvasH)
-        topCanvas.imageDrawRect = CGRect(x: drawX, y: drawY, width: drawW, height: drawH)
-        y += l.topContentHeight
+        updateFrames()
+        updateFade()
+    }
 
-        divider.frame = NSRect(x: 0, y: y, width: w, height: l.dividerHeight)
-        y += l.dividerHeight
+    private func updateFrames() {
+        scroll.frame = bounds
+        scroll.layoutSubtreeIfNeeded()
+        docView.frame = NSRect(x: 0, y: 0, width: bounds.width, height: max(bounds.height, docView.totalHeight))
+        let fh = min(Self.fadeH, bounds.height * 0.35)
+        bottomFade.frame = NSRect(x: 0, y: max(0, bounds.height - fh), width: bounds.width, height: fh)
+    }
 
-        bottomHeader.frame = NSRect(x: 0, y: y, width: w, height: l.headerHeight)
-        bottomLabel.frame = NSRect(x: Self.padX, y: (l.headerHeight - 15) / 2, width: w - Self.padX * 2, height: 15)
-        y += l.headerHeight
-
-        let bottomH = max(24, bounds.height - y)
-        bottomScroll.frame = NSRect(x: 0, y: y, width: w, height: bottomH)
-        let textW = max(60, w - Self.padX * 2)
-        bottomTextView.textContainer?.containerSize = NSSize(width: textW, height: .greatestFiniteMagnitude)
-        let contentH: CGFloat
-        if let lm = bottomTextView.layoutManager, let tc = bottomTextView.textContainer {
-            lm.ensureLayout(for: tc)
-            contentH = ceil(lm.usedRect(for: tc).height) + Self.padY * 2 + 2
-        } else {
-            contentH = bottomH
-        }
-        bottomTextView.frame = NSRect(x: 0, y: 0, width: w, height: max(bottomH, contentH))
+    private func updateFade() {
+        let overflows = docView.totalHeight > bounds.height + 1
+        let below = docView.frame.height - scroll.contentView.bounds.maxY
+        let show = overflows && below > 2 && bounds.height >= 28
+        if bottomFade.isHidden == show { bottomFade.isHidden = !show }
     }
 }
 
 // MARK: - Overlay Views & Typography Fitting
 
-/// Topmost non-hit-testing view hosting the subtle loading/result border so edge-touching patches never paint over the rim.
+/// Topmost non-hit-testing view hosting the steady 2 pt selection border matching `TextDragView` pixel-for-pixel.
 private final class OverlayBorderView: NSView {
     let borderLayer = CAShapeLayer()
     override var isFlipped: Bool { true }
@@ -867,9 +1071,9 @@ private final class OverlayBorderView: NSView {
         super.init(frame: frame)
         wantsLayer = true
         borderLayer.fillColor = nil
-        borderLayer.lineWidth = 1.5
+        borderLayer.lineWidth = 2.0
         borderLayer.strokeColor = BrandColor.Island.selection.cgColor
-        borderLayer.opacity = 0
+        borderLayer.opacity = 1.0
         layer?.addSublayer(borderLayer)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -892,19 +1096,26 @@ private final class OverlayBorderView: NSView {
 private final class ScreenTextOverlayView: NSView {
     private var baseImage: CGImage?
     private let patchesView = ScreenTextPatchesView()
-    private let compareView = ScreenTextCompareView()
+    private let compareView = ScreenTextBilingualCompareView()
+    private let loadingView = OverlayLoadingView()
     private let borderView = OverlayBorderView()
-    private var borderLayer: CAShapeLayer { borderView.borderLayer }
-    private var isLoadingState = false
     private var inCompareMode = false
+    private var peekingOriginal = false
+    private var animToken = 0
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    /// The exact dragged selection area inside the 2 pt outer border.
+    private var contentRect: CGRect {
+        let p = ScreenTextOverlay.borderPad
+        return bounds.insetBy(dx: p, dy: p)
+    }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.masksToBounds = true
+        layer?.masksToBounds = false
 
         patchesView.wantsLayer = true
         patchesView.isHidden = true
@@ -914,23 +1125,31 @@ private final class ScreenTextOverlayView: NSView {
         compareView.isHidden = true
         addSubview(compareView)
 
+        loadingView.wantsLayer = true
+        loadingView.isHidden = true
+        addSubview(loadingView)
+
         addSubview(borderView)
     }
     required init?(coder: NSCoder) { fatalError() }
 
     override func layout() {
         super.layout()
-        patchesView.frame = bounds
-        compareView.frame = bounds
+        let content = contentRect
+        patchesView.frame = content
+        compareView.frame = content
+        loadingView.frame = content
         borderView.frame = bounds
         borderView.updatePath()
     }
 
-    func showLoading(image: CGImage) {
+    func showLoading(image: CGImage, status: String) {
+        animToken += 1
         baseImage = image
-        isLoadingState = true
         inCompareMode = false
-        layer?.cornerRadius = 0
+        peekingOriginal = false
+        let content = contentRect
+
         compareView.clear()
         compareView.isHidden = true
         patchesView.clear()
@@ -938,64 +1157,65 @@ private final class ScreenTextOverlayView: NSView {
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0
             patchesView.animator().alphaValue = 0
+            loadingView.animator().alphaValue = 1
         }
         patchesView.alphaValue = 0
-        borderView.isHidden = false
+
+        loadingView.frame = content
+        loadingView.alphaValue = 1
+        loadingView.isHidden = false
+        loadingView.start(text: status)
+
         borderView.frame = bounds
-        borderLayer.lineWidth = 1.5
-        borderLayer.strokeColor = BrandColor.Island.selection.cgColor
+        borderView.borderLayer.opacity = 1
         borderView.updatePath()
-        borderLayer.removeAllAnimations()
-        if reduceMotion {
-            borderLayer.opacity = 0.78
-        } else {
-            borderLayer.opacity = 0.85
-            let pulse = CABasicAnimation(keyPath: "opacity")
-            pulse.fromValue = 0.32
-            pulse.toValue = 0.90
-            pulse.duration = 0.95
-            pulse.autoreverses = true
-            pulse.repeatCount = .infinity
-            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            borderLayer.add(pulse, forKey: "loadingPulse")
-        }
         needsDisplay = true
     }
 
-    func showResult(patches: [ScreenTextPatch], imageSize: CGSize) {
-        isLoadingState = false
-        inCompareMode = false
-        layer?.cornerRadius = 0
-        compareView.isHidden = true
-        borderView.isHidden = false
-        borderLayer.removeAllAnimations()
-        borderLayer.lineWidth = 1.0
-        borderLayer.strokeColor = BrandColor.Island.selection.withAlphaComponent(0.24).cgColor
-        borderLayer.opacity = 1
-        borderView.frame = bounds
-        borderView.updatePath()
+    func setLoadingText(_ text: String) {
+        loadingView.update(text: text)
+    }
 
-        patchesView.frame = bounds
+    func showResult(patches: [ScreenTextPatch], imageSize: CGSize) {
+        animToken += 1
+        let myAnim = animToken
+        inCompareMode = false
+        peekingOriginal = false
+        let content = contentRect
+        compareView.isHidden = true
+
+        patchesView.frame = content
         patchesView.set(patches: patches, imageSize: imageSize)
         patchesView.isHidden = false
         patchesView.alphaValue = 0
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = reduceMotion ? 0.05 : 0.16
+
+        borderView.frame = bounds
+        borderView.borderLayer.opacity = 1
+        borderView.updatePath()
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = reduceMotion ? 0.05 : 0.14
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             patchesView.animator().alphaValue = 1
-        }
+            loadingView.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self = self, self.animToken == myAnim else { return }
+            self.loadingView.stop()
+            self.loadingView.isHidden = true
+        })
         needsDisplay = true
     }
 
     /// Switches instantly between in-place translated patches and the pure original crop.
     func setInPlaceMode(showOriginal: Bool) {
+        animToken += 1
         inCompareMode = false
-        layer?.cornerRadius = 0
+        peekingOriginal = false
+        loadingView.stop()
+        loadingView.isHidden = true
+        loadingView.alphaValue = 0
         compareView.isHidden = true
-        borderView.isHidden = false
-        borderView.frame = bounds
-        borderView.updatePath()
-        patchesView.frame = bounds
+        patchesView.frame = contentRect
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0
             patchesView.animator().alphaValue = showOriginal ? 0 : 1
@@ -1005,36 +1225,61 @@ private final class ScreenTextOverlayView: NSView {
         needsDisplay = true
     }
 
-    func fittingCompareTranslationHeight(text: String, width: CGFloat) -> CGFloat {
-        compareView.fittingTranslationHeight(text: text, width: width)
-    }
-
-    func showCompare(image: CGImage, selectionSize: CGSize, translatedText: String,
-                     layout: ScreenTextCompareLayout, isDark: Bool) {
+    /// Shows interleaved line/segment original + translation pairs inside the exact unchanged selection rect.
+    func showBilingualCompare(pairs: [ScreenTextBilingualPair], surfaceColors: SampledColors,
+                              pixelToPointY: CGFloat, bottomInset: CGFloat = 0) {
+        animToken += 1
         inCompareMode = true
-        layer?.cornerRadius = 10
-        layer?.cornerCurve = .continuous
+        peekingOriginal = false
+        loadingView.stop()
+        loadingView.isHidden = true
+        loadingView.alphaValue = 0
         patchesView.isHidden = true
-        borderView.isHidden = true
-        compareView.frame = bounds
-        compareView.configure(image: image, selectionSize: selectionSize,
-                              translatedText: translatedText, layout: layout, isDark: isDark)
+        compareView.frame = contentRect
         compareView.isHidden = false
+        compareView.configure(pairs: pairs, surfaceColors: surfaceColors,
+                              pixelToPointY: pixelToPointY, bottomInset: bottomInset)
         needsDisplay = true
     }
 
-    func stopLoadingAnimation() {
-        borderLayer.removeAllAnimations()
+    /// Temporarily shows the pure original screenshot while Option (⌥) is held, preserving Compare scroll state.
+    func setPeekOriginal(_ on: Bool) {
+        animToken += 1
+        peekingOriginal = on
+        loadingView.stop()
+        loadingView.isHidden = true
+        loadingView.alphaValue = 0
+        if on {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                patchesView.animator().alphaValue = 0
+            }
+            patchesView.isHidden = true
+            patchesView.alphaValue = 0
+            compareView.isHidden = true
+        } else if inCompareMode {
+            patchesView.isHidden = true
+            compareView.isHidden = false
+        } else {
+            compareView.isHidden = true
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0
+                patchesView.animator().alphaValue = 1
+            }
+            patchesView.isHidden = false
+            patchesView.alphaValue = 1
+        }
+        needsDisplay = true
     }
 
     func clear() {
+        animToken += 1
         baseImage = nil
-        isLoadingState = false
         inCompareMode = false
-        layer?.cornerRadius = 0
-        borderLayer.removeAllAnimations()
-        borderLayer.opacity = 0
-        borderView.isHidden = false
+        peekingOriginal = false
+        loadingView.stop()
+        loadingView.isHidden = true
+        loadingView.alphaValue = 0
         patchesView.clear()
         patchesView.isHidden = true
         compareView.clear()
@@ -1043,13 +1288,15 @@ private final class ScreenTextOverlayView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard !inCompareMode, let img = baseImage, let ctx = NSGraphicsContext.current?.cgContext else { return }
-        // `isFlipped == true`: flip CTM back so CGContext.draw renders the screenshot right-side-up.
+        guard (!inCompareMode || peekingOriginal), let img = baseImage, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let dest = contentRect
+        guard dest.width > 0, dest.height > 0 else { return }
+        // `isFlipped == true`: flip CTM back so CGContext.draw renders the screenshot right-side-up inside `contentRect`.
         ctx.saveGState()
-        ctx.translateBy(x: 0, y: bounds.height)
+        ctx.translateBy(x: dest.minX, y: dest.maxY)
         ctx.scaleBy(x: 1, y: -1)
         ctx.interpolationQuality = .high
-        ctx.draw(img, in: bounds)
+        ctx.draw(img, in: CGRect(origin: .zero, size: dest.size))
         ctx.restoreGState()
     }
 }
@@ -1116,10 +1363,12 @@ private final class ScreenTextPatchesView: NSView {
             let text = patch.translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
 
-            let origRect = coreRects[idx]
             let availRect = ScreenTextInPlace.pixelToPoint(patch.availableBox, imageSize: imageSize, overlaySize: bounds.size)
                 .intersection(bounds)
             guard availRect.width >= 4, availRect.height >= 4 else { continue }
+            // Clamp origRect to bounds so negative origins from enlarged Vision crops never clip leading glyphs.
+            let clippedOrig = coreRects[idx].intersection(bounds)
+            let origRect = (!clippedOrig.isNull && !clippedOrig.isEmpty) ? clippedOrig : availRect
 
             let lineHeightPt = max(9, patch.lineHeight * sy)
             let baseSize = min(64, max(10, lineHeightPt * 0.82))
@@ -1158,20 +1407,22 @@ private final class ScreenTextPatchesView: NSView {
                 }
             }
 
+            let eraseX0 = max(bounds.minX, origRect.minX - padLeft)
+            let eraseY0 = max(bounds.minY, origRect.minY - padTop)
             let eraseRect = CGRect(
-                x: max(bounds.minX, origRect.minX - padLeft),
-                y: max(bounds.minY, origRect.minY - padTop),
-                width: min(bounds.maxX, origRect.maxX + padRight) - max(bounds.minX, origRect.minX - padLeft),
-                height: min(bounds.maxY, origRect.maxY + padBottom) - max(bounds.minY, origRect.minY - padTop)
+                x: eraseX0,
+                y: eraseY0,
+                width: max(0, min(bounds.maxX, origRect.maxX + padRight) - eraseX0),
+                height: max(0, min(bounds.maxY, origRect.maxY + padBottom) - eraseY0)
             )
 
+            let backX0 = max(bounds.minX, fit.drawRect.minX - min(padLeft, 1.5))
+            let backY0 = max(bounds.minY, fit.drawRect.minY - min(padTop, 1.0))
             let textBacking = CGRect(
-                x: max(bounds.minX, fit.drawRect.minX - min(padLeft, 1.5)),
-                y: max(bounds.minY, fit.drawRect.minY - min(padTop, 1.0)),
-                width: min(bounds.maxX, fit.drawRect.minX + fit.usedSize.width + min(padRight, 2.0))
-                    - max(bounds.minX, fit.drawRect.minX - min(padLeft, 1.5)),
-                height: min(bounds.maxY, fit.drawRect.minY + fit.usedSize.height + min(padBottom, 1.5))
-                    - max(bounds.minY, fit.drawRect.minY - min(padTop, 1.0))
+                x: backX0,
+                y: backY0,
+                width: max(0, min(bounds.maxX, fit.drawRect.minX + fit.usedSize.width + min(padRight, 2.0)) - backX0),
+                height: max(0, min(bounds.maxY, fit.drawRect.minY + fit.usedSize.height + min(padBottom, 1.5)) - backY0)
             )
 
             // Clamp union strictly against availRect's outer edge (keeping table gridlines and neighbor gutters intact).
@@ -1205,8 +1456,8 @@ private final class ScreenTextPatchesView: NSView {
     private func fitText(_ text: String, origRect: CGRect, availRect: CGRect, baseSize: CGFloat,
                          monospaced: Bool, singleLineHint: Bool, firstIndent: CGFloat, hangIndent: CGFloat,
                          color: NSColor) -> FittedText {
-        let minReadable = min(baseSize, max(10, baseSize * 0.72))
-        let emergencyMin = min(minReadable, 9)
+        let minReadable = min(baseSize, max(9.5, baseSize * 0.72))
+        let emergencyMin = min(minReadable, 8.5)
         let origAllowanceH = origRect.height + max(2.5, baseSize * 0.22)
         let availW = max(12, availRect.width)
         let availH = max(origRect.height, availRect.height)
@@ -1238,8 +1489,9 @@ private final class ScreenTextPatchesView: NSView {
             storage.addLayoutManager(lm)
             lm.ensureLayout(for: tc)
             let used = lm.usedRect(for: tc).size
+            let drawW = width.isFinite ? width : min(availW, ceil(used.width) + 1)
             return FittedText(storage: storage, layoutManager: lm, textContainer: tc,
-                              drawRect: CGRect(x: origRect.minX, y: origRect.minY, width: width, height: min(maxHeight, used.height + 1)),
+                              drawRect: CGRect(x: origRect.minX, y: origRect.minY, width: drawW, height: min(maxHeight, used.height + 1)),
                               usedSize: used)
         }
 
@@ -1260,8 +1512,11 @@ private final class ScreenTextPatchesView: NSView {
 
         // Single-line cells and code lines: try staying on one crisp baseline first.
         if singleLineHint && !text.contains("\n") {
+            var lastSz: CGFloat = -1
             for factor in scales {
                 let sz = max(minReadable, baseSize * factor)
+                if abs(sz - lastSz) < 0.05 { continue }
+                lastSz = sz
                 let single = measure(size: sz, lineSpacingRatio: 0.08, width: .greatestFiniteMagnitude,
                                      maxHeight: .greatestFiniteMagnitude, truncate: false)
                 if single.usedSize.width <= availW && single.usedSize.height <= origAllowanceH {
@@ -1271,9 +1526,12 @@ private final class ScreenTextPatchesView: NSView {
         }
 
         // Phase 1: fit within the original segment height at readable font sizes.
+        var lastSz1: CGFloat = -1, lastSp1: CGFloat = -1
         for (i, factor) in scales.enumerated() {
             let sz = max(minReadable, baseSize * factor)
             let spacing: CGFloat = i == 0 ? 0.14 : 0.08
+            if abs(sz - lastSz1) < 0.05 && abs(spacing - lastSp1) < 0.001 { continue }
+            lastSz1 = sz; lastSp1 = spacing
             let cand = measure(size: sz, lineSpacingRatio: spacing, width: availW,
                                maxHeight: .greatestFiniteMagnitude, truncate: false)
             if cand.usedSize.height <= origAllowanceH {
@@ -1283,8 +1541,11 @@ private final class ScreenTextPatchesView: NSView {
 
         // Phase 2: smoothly use available empty space below (never invading the next block).
         if availH > origAllowanceH + 2 {
+            var lastSz2: CGFloat = -1
             for factor in scales {
                 let sz = max(minReadable, baseSize * factor)
+                if abs(sz - lastSz2) < 0.05 { continue }
+                lastSz2 = sz
                 let cand = measure(size: sz, lineSpacingRatio: 0.08, width: availW,
                                    maxHeight: .greatestFiniteMagnitude, truncate: false)
                 if cand.usedSize.height <= availH {
@@ -1294,8 +1555,11 @@ private final class ScreenTextPatchesView: NSView {
         }
 
         // Phase 3: dense expansion fallback down to emergency floor, then clean tail truncation inside availH.
+        var lastSz3: CGFloat = -1
         for factor in [0.66, 0.60] as [CGFloat] {
             let sz = max(emergencyMin, baseSize * factor)
+            if abs(sz - lastSz3) < 0.05 { continue }
+            lastSz3 = sz
             let cand = measure(size: sz, lineSpacingRatio: 0.05, width: availW,
                                maxHeight: .greatestFiniteMagnitude, truncate: false)
             if cand.usedSize.height <= availH {
@@ -1309,8 +1573,10 @@ private final class ScreenTextPatchesView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        for item in rendered {
-            guard item.fillRect.intersects(dirtyRect) else { continue }
+        let visible = rendered.filter { $0.fillRect.intersects(dirtyRect) }
+        guard !visible.isEmpty else { return }
+        // Pass 1: paint all patch background erasures first so no adjacent patch fill can paint over another patch's glyphs.
+        let paths: [NSBezierPath] = visible.map { item in
             let bgColor = NSColor(srgbRed: item.colors.background.r, green: item.colors.background.g,
                                   blue: item.colors.background.b,
                                   alpha: item.colors.isComplexBackground ? 0.94 : 1.0)
@@ -1318,7 +1584,10 @@ private final class ScreenTextPatchesView: NSView {
             let path = NSBezierPath(roundedRect: item.fillRect, xRadius: radius, yRadius: radius)
             bgColor.setFill()
             path.fill()
-
+            return path
+        }
+        // Pass 2: draw all clipped translated glyphs above the erased backgrounds.
+        for (item, path) in zip(visible, paths) {
             ctx.saveGState()
             path.addClip()
             let range = item.layoutManager.glyphRange(for: item.textContainer)
