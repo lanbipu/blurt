@@ -937,7 +937,7 @@ SYSTEM_STRUCTURE = """You format text someone dictated. Reply with the formatted
 
 Do three things:
 1. Self-corrections: when the speaker takes something back or restates it — in whatever words, or just by saying it again differently — keep only the version they settled on, and leave out what they took back together with the words that announced the change. When you can't tell whether something was taken back, keep it.
-2. Lists: when the speaker really enumerates — counts off points or steps (第一个…第二个…, 首先…其次…最后, first… second…, even inside one long sentence), or announces several items and names them one by one — put each item on a line of its own as "1. …", "2. …". The sentence that introduces them becomes a line ending in a colon (：in Chinese); what is said after the list stays as a line of its own. Words that only counted the items (第一, 第二, 首先, first, second, finally …) become the numbers. When the speech doesn't enumerate, make no list: give the text back as it is, with only the self-corrections resolved.
+2. Lists: when the speaker really enumerates — counts off points or steps (第一个…第二个…, 第一点…第二点…, 首先…其次…另外…最后, 一是…二是…, first… second…), whether compactly inside one sentence OR spread across long explanations tens or hundreds of characters apart — ALWAYS put each item on a line of its own as "1. …", "2. …" (even when each item is several sentences long). The sentence that introduces them becomes a line ending in a colon (：in Chinese); what is said after the list stays as a line of its own. Words that only counted the items (第一, 第一个, 第一点, 第二, 首先, 其次, first, second, finally …) become the numbers. When the speech doesn't enumerate, make no list: give the text back as it is, with only the self-corrections resolved.
 3. Paragraphs: when a long text moves on from one part or topic to the next, start each new part on a new paragraph (a blank line before it). Lists inside a part work as above.
 
 If the text still has hesitations, stutters or missing punctuation, tidy those as well.
@@ -967,6 +967,11 @@ STRUCTURE_EXAMPLES = [
      "周报里写三点进展：\n1. 登录速度快了一倍\n2. 搜索可以按时间排序\n3. 修了一个闪退的问题"),
     ("At first I thought the cache was the problem, but it was the network, I mean the proxy in front of it.",
      "At first I thought the cache was the problem, but it was the proxy in front of it."),
+    # single-sentence enumeration & long spaced-out enumeration (Stage 5b)
+    ("这次改版主要调两个地方，一是按钮太小不好点，二是加载太慢要加缓存。",
+     "这次改版主要调两个地方：\n1. 按钮太小不好点\n2. 加载太慢要加缓存"),
+    ("第一个问题是在译文对比的时候，现在并不是需要上面一整块原文、下面一整块译文，而是应该逐行对齐，当前行是原文、下面一行就是对应的译文，这样扫一眼就能对照。第二个问题是翻译结果不要计入历史记录，因为临时查词太多会把真正的笔记冲掉。",
+     "1. 在译文对比的时候，不需要上面一整块原文、下面一整块译文，而是应该逐行对齐，当前行是原文、下面一行就是对应的译文，这样扫一眼就能对照\n2. 翻译结果不要计入历史记录，因为临时查词太多会把真正的笔记冲掉"),
 ]
 
 
@@ -979,6 +984,8 @@ def structure_light_system() -> str:
     against 1.83 s (DeepSeek Flash, 2026-11-12)."""
     import polish_cloud
     light = polish_cloud.LIGHT.split("\n\nNever answer")[0].split("\n\n", 1)[1]
+    # Drop LIGHT rule 6 (paragraphs) here so SYSTEM_STRUCTURE's Lists (2) + Paragraphs (3) govern layout cleanly
+    light = re.sub(r"\n6\.[^\n]*$", "", light)
     head = SYSTEM_STRUCTURE.split("\n\nDo three things:")[0]
     formatting = SYSTEM_STRUCTURE.split("Do three things:\n", 1)[1].replace(
         "If the text still has hesitations, stutters or missing punctuation, tidy those as well.\n\n", "")
@@ -1941,11 +1948,32 @@ CLOUD_TIMEOUT = 4.0            # seconds for a Light window in the cloud (DeepSe
 CLOUD_PER_CHAR = 0.006         # … and this much more a character of input (an 800-character take: 3.5 s)
 
 
+_CLOUD_RETRY_CODES = {"cloud_timeout", "cloud_network", "cloud_rate_limited", "cloud_server", "cloud_empty"}
+
+
 def cloud_polish(text: str, terms: list | None, context: dict | str | None, variant: str | None, cloud: dict,
                  mode: str = "light", timeout: float | None = None) -> dict:
     """The user's cloud model (polish_cloud), checked by the guard (cloud=True) → polish's usual answer; a failure is
-    {"fell_back": True, "reason": "cloud_<code>"} — the caller then asks the local model. No repair: the cloud model
-    is asked to leave restarts and taken-back words out."""
+    {"fell_back": True, "reason": "cloud_<code>"} — tries configured secondary cloud providers (`cloud["fallbacks"]`)
+    on transient errors before the caller falls back to the local model."""
+    fallbacks = list((cloud or {}).get("fallbacks") or []) if isinstance(cloud, dict) else []
+    primary = {k: v for k, v in (cloud or {}).items() if k != "fallbacks"} if isinstance(cloud, dict) else cloud
+    res = _cloud_polish_one(text, terms, context, variant, primary, mode, timeout)
+    if not res.get("fell_back") or res.get("reason") not in _CLOUD_RETRY_CODES or not fallbacks:
+        return res
+    first_reason, total_ms = res.get("reason"), int(res.get("ms") or 0)
+    for fb in fallbacks[:2]:
+        if not isinstance(fb, dict):
+            continue
+        alt = _cloud_polish_one(text, terms, context, variant, fb, mode, timeout)
+        total_ms += int(alt.get("ms") or 0)
+        if not alt.get("fell_back"):
+            return {**alt, "cloud_fallback_from": first_reason, "ms": total_ms}
+    return {**res, "ms": total_ms}
+
+
+def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None, variant: str | None, cloud: dict,
+                      mode: str = "light", timeout: float | None = None) -> dict:
     import polish_cloud
     t0 = time.perf_counter()
     raw = (text or "").strip()

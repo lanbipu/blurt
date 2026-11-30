@@ -216,9 +216,27 @@ enum CloudStore {
 
     /// What a job's request carries to the scripts ({"provider", "base_url", "model", "protocol", "key"}, the model
     /// also as translate's and Copy Text from Screen's), nil when the job runs on this Mac or has no key.
+    /// For `.polish`, also attaches `fallbacks` — other connected curated polish services tried before local Gemma (Stage 5d).
     static func payload(_ job: CloudJob) -> [String: Any]? {
         guard case .cloud(let id, let model) = route(job), let s = setup.service(id), let k = key(s), !model.isEmpty else { return nil }
-        return payload(s, model: model, key: k)
+        var p = payload(s, model: model, key: k)
+        if job == .polish {
+            let fbs = fallbackPayloads(.polish, excluding: id)
+            if !fbs.isEmpty { p["fallbacks"] = fbs }
+        }
+        return p
+    }
+
+    static func fallbackPayloads(_ job: CloudJob, excluding primaryID: String) -> [[String: Any]] {
+        var out: [[String: Any]] = []
+        var seen: Set<String> = [primaryID]
+        for o in CuratedModels.list.options(job) {
+            guard let s = connected.first(where: { !seen.contains($0.id) && o.runs(on: $0) }),
+                  let k = key(s), !o.model.isEmpty else { continue }
+            seen.insert(s.id)
+            out.append(payload(s, model: o.model, key: k))
+        }
+        return out
     }
 
     static func payload(_ s: CloudService, model: String, key: String) -> [String: Any] {

@@ -442,3 +442,34 @@ def test_cloud_polish_repairs_drifted_number_via_numbers_only(api):
     api.reply = "预算大概是 8 万块左右。"
     r2 = polish.cloud_polish("预算大概是五万，不对，八万块左右", [], None, None, cloud(api))
     assert not r2["fell_back"] and not r2.get("repaired") and r2["text"] == "预算大概是 8 万块左右。"
+
+
+def test_cloud_polish_falls_back_to_secondary_provider_on_transient_failure(api):
+    # Primary fails with 503 (server error), secondary provider succeeds before dropping to local Gemma (Stage 5d)
+    calls = []
+    orig = C._send
+
+    def send(url, body, headers, timeout):
+        calls.append(url)
+        if "primary.invalid" in url:
+            raise C.urllib.error.HTTPError(url, 503, "busy", {}, None)
+        return orig(url, body, headers, timeout)
+
+    C._send = send
+    api.reply = "我们先装依赖，然后跑测试。"
+    try:
+        primary = {"provider": "deepseek", "base_url": "http://primary.invalid/v1", "model": "m1", "protocol": "openai",
+                   "key": "k1", "fallbacks": [cloud(api)]}
+        r = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, primary)
+        assert not r["fell_back"]
+        assert r["text"] == "我们先装依赖，然后跑测试。"
+        assert r.get("cloud_fallback_from") == "cloud_server"
+        assert len(calls) == 2
+    finally:
+        C._send = orig
+
+
+def test_structure_light_prompt_drops_conflicting_paragraph_rule():
+    sys_p = polish.structure_light_system()
+    assert "6. In a long dictation" not in sys_p
+    assert "2. Lists:" in sys_p and "3. Paragraphs:" in sys_p

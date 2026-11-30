@@ -251,6 +251,9 @@ class Repair(unittest.TestCase):
 
     def test_dropped_phrases_come_back(self):
         for c in self.overdelete():
+            if "filler-keep" in (c.get("tags") or []):
+                # 1–2 unit filler-keep counterexamples (然后/其实/的话/对吧) are <= DROP_MAX and test model restraint, not repair()
+                continue
             fixed, _spans = polish.repair(c["input"], c["bad"])
             if c["id"] == "od-09":
                 # 「凌晨」, two units on their own: the size of a filler — the one loss the mechanical repair lets by
@@ -1087,3 +1090,12 @@ class Stage4WrittenFormsAndCloudNumbers(unittest.TestCase):
         ]:
             f_, sp_ = polish.repair(raw, out, numbers_only=True)
             self.assertEqual(sp_, [], f"{raw} -> {out} wrongly repaired to {f_}")
+
+    def test_enumeration_fixture_passes_structured_cloud_guard(self):
+        path = Path(__file__).parent / "fixtures" / "polish_enumeration.jsonl"
+        rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(rows), 6)
+        for r in rows:
+            g = polish.guard(r["input"], r["reference"], mode="structured", cloud=True)
+            self.assertTrue(g["pass"], f"{r['id']}: {g}")
+            self.assertGreaterEqual(polish.list_lines(r["reference"]), r["min_list_lines"], r["id"])

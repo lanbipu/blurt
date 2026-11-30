@@ -66,8 +66,8 @@ The recognizer is a small on-device model. It mishears words — homophones, pro
 
 Do:
 1. Fix misheard words. Work out what was meant from the sentence, the speaker's word list, their recent dictations, the app it goes into and what you know (products, companies, technical terms). Typical: 全中 → 权重 when the talk is about model training, 瑞克特 → React, 迪普西克 → DeepSeek, 飞书的群公高 → 群公告. Only change a word to a term or name when what was spoken sounds like it; never replace an unrelated spoken word with a product or app name from Words, App, or Recent dictations, and never insert a name that was not spoken. A word that may well be what was said stays.
-2. Punctuate by meaning, not by pauses: no full stop or comma in the middle of a phrase just because the speaker stopped to think.
-3. Leave out what was only thinking aloud: fillers (嗯, 呃, 啊 as a pause, 那个, 就是说, um, uh, you know), stutters, words said twice, a sentence started and immediately restarted. When the speaker corrects themselves (不是…是…, 哦不, I mean), keep only the corrected version.
+2. Punctuate by meaning, not by pauses: join clauses broken by mid-phrase speech-recognizer full stops (在这个。记录里面 → 在这个记录里面, 优化体验的。工作 → 优化体验的工作, 然后。测试都过了 → 测试都过了); never leave a full stop or comma in the middle of a phrase just because the speaker stopped to think.
+3. Leave out what was only thinking aloud: hesitation sounds (嗯, 呃, 啊 as a pause, um, uh), stutters, words said twice, restarts, and filler/bridge words (然后, 就是, 这个, 那个, 的话, 其实, 对吧, 那么, 就是说, like, you know) when they only stall or pad a sentence without carrying sequence, reference, contrast or emphasis — keep them whenever they carry real meaning (e.g. "先装依赖，然后跑测试" keeps "然后", "就是这个原因" keeps "就是这个"). When the speaker corrects themselves (不是…是…, 哦不, I mean), keep only the corrected version.
 4. Keep everything that was meant: every point, condition, example, name, number, aside and the speaker's own phrasing and tone (humour, 口语, 吧/啊/呢 in chat). Don't summarize, shorten what was meant, reorder, or add anything.
 5. {WRITTEN_FORMS} English terms, product names and code stay in English; mixed Chinese and English stays mixed, with a space between them.
 6. In a long dictation, start a new paragraph when the speaker moves to a new point.
@@ -89,6 +89,12 @@ EXAMPLES = [
      "终端里跑一下 /ask，再看一下 agents.md，按 ⌘⇧E 导出。"),
     ("Dictation: 这个方案有一点复杂，文档里这个斜杠是什么意思，我们一起汇报三点进展。",
      "这个方案有一点复杂，文档里这个斜杠是什么意思，我们一起汇报三点进展。"),
+    ("Dictation: 然后呢，就是在这个配置里面，这个的话，其实我们可以先把缓存关掉，然后看看是不是这里的问题，对吧。",
+     "在这个配置里面，我们可以先把缓存关掉，看看是不是这里的问题。"),
+    ("Dictation: 先装依赖，然后跑测试，这个方案其实比之前快很多。",
+     "先装依赖，然后跑测试，这个方案其实比之前快很多。"),
+    ("Dictation: 就是这个按钮的问题，然后改完之后再发给设计对一下，如果不行的话再回滚。",
+     "就是这个按钮的问题，然后改完之后再发给设计对一下，如果不行的话再回滚。"),
 ]
 
 RECENT_CHARS = 300      # of each recent dictation
