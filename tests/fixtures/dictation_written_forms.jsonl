@@ -1,0 +1,49 @@
+{"id": "wf-money-01", "lang": "zh", "tags": ["money"], "input": "这个套餐是一百九十九点九九美金一个月", "reference": "这个套餐是 $199.99/月。", "keep": ["$199.99", "月"], "drop": ["一百九十九"]}
+{"id": "wf-money-02", "lang": "zh", "tags": ["money"], "input": "报销一百三十三块人民币", "reference": "报销 ¥133。", "keep": ["¥133"], "drop": ["一百三十三"]}
+{"id": "wf-money-03", "lang": "zh", "tags": ["money"], "input": "这张票花了五十欧元", "reference": "这张票花了 €50。", "keep": ["€50"], "drop": ["五十"]}
+{"id": "wf-money-04", "lang": "zh", "tags": ["money"], "input": "年费是两百英镑", "reference": "年费是 £200。", "keep": ["£200"], "drop": ["两百"]}
+{"id": "wf-money-05", "lang": "zh", "tags": ["money"], "input": "订阅费是幺九九点九九美元", "reference": "订阅费是 $199.99。", "keep": ["$199.99"], "drop": ["幺九九"]}
+{"id": "wf-pct-01", "lang": "zh", "tags": ["percent"], "input": "转化率提升了百分之六十", "reference": "转化率提升了 60%。", "keep": ["60%"], "drop": ["百分之"]}
+{"id": "wf-pct-02", "lang": "zh", "tags": ["percent"], "input": "留存大概是百分之四十二点五", "reference": "留存大概是 42.5%。", "keep": ["42.5%"], "drop": ["百分之"]}
+{"id": "wf-pct-03", "lang": "zh", "tags": ["percent"], "input": "今年增长了百分之六", "reference": "今年增长了 6%。", "keep": ["6%"], "drop": ["百分之"]}
+{"id": "wf-pct-04", "lang": "zh", "tags": ["percent"], "input": "覆盖率要达到百分之九十以上", "reference": "覆盖率要达到 90% 以上。", "keep": ["90%"], "drop": ["百分之"]}
+{"id": "wf-time-01", "lang": "zh", "tags": ["time"], "input": "我们下午三点二十开会", "reference": "我们下午 3:20 开会。", "keep": ["下午", "3:20"], "drop": ["三点二十"]}
+{"id": "wf-time-02", "lang": "zh", "tags": ["time"], "input": "明天上午九点半集合", "reference": "明天上午 9:30 集合。", "keep": ["上午", "9:30"], "drop": ["九点半"]}
+{"id": "wf-time-03", "lang": "zh", "tags": ["time"], "input": "晚上八点整准时开始", "reference": "晚上 8:00 准时开始。", "keep": ["晚上", "8:00"], "drop": ["八点整"]}
+{"id": "wf-time-04", "lang": "zh", "tags": ["time"], "input": "闹钟定在早上七点零五", "reference": "闹钟定在早上 7:05。", "keep": ["早上", "7:05"], "drop": ["七点零五"]}
+{"id": "wf-time-05", "lang": "zh", "tags": ["time"], "input": "下午三点半发版本", "reference": "下午 3:30 发版本。", "keep": ["下午", "3:30"], "drop": ["三点半"]}
+{"id": "wf-dur-01", "lang": "zh", "tags": ["duration"], "input": "这段录音长两分十八秒", "reference": "这段录音长 2 分 18 秒。", "keep": ["2", "18"], "drop": ["两分十八秒"]}
+{"id": "wf-dur-02", "lang": "zh", "tags": ["duration"], "input": "构建一共跑了四十八小时", "reference": "构建一共跑了 48 小时。", "keep": ["48"], "drop": ["四十八"]}
+{"id": "wf-dur-03", "lang": "zh", "tags": ["duration"], "input": "等了大概四十五分钟", "reference": "等了大概 45 分钟。", "keep": ["45"], "drop": ["四十五"]}
+{"id": "wf-date-01", "lang": "zh", "tags": ["date"], "input": "上线定在十二月三号星期三", "reference": "上线定在 12 月 3 号（周三）。", "keep": ["12", "3", "周三"], "drop": ["十二月", "星期三"]}
+{"id": "wf-date-02", "lang": "zh", "tags": ["date"], "input": "我们星期三下午再对一遍", "reference": "我们周三下午再对一遍。", "keep": ["周三"], "drop": ["星期三"]}
+{"id": "wf-date-03", "lang": "zh", "tags": ["date"], "input": "十一月十五号之前把文档补齐", "reference": "11 月 15 号之前把文档补齐。", "keep": ["11", "15"], "drop": ["十一月"]}
+{"id": "wf-ver-01", "lang": "zh", "tags": ["version"], "input": "客户端升到十七点二点一了", "reference": "客户端升到 17.2.1 了。", "keep": ["17.2.1"], "drop": ["十七点二点一"]}
+{"id": "wf-ver-02", "lang": "mix", "tags": ["version"], "input": "把模型切到 V 三十试试", "reference": "把模型切到 V30 试试。", "keep": ["V30"], "drop": ["V 三十"]}
+{"id": "wf-ip-01", "lang": "zh", "tags": ["ip"], "input": "本地地址是一二七点零点零点一", "reference": "本地地址是 127.0.0.1。", "keep": ["127.0.0.1"], "drop": ["一二七"]}
+{"id": "wf-ip-02", "lang": "zh", "tags": ["ip"], "input": "网关是幺九二点幺六八点幺点幺", "reference": "网关是 192.168.1.1。", "keep": ["192.168.1.1"], "drop": ["幺九二"]}
+{"id": "wf-size-01", "lang": "zh", "tags": ["size"], "input": "这个安装包只有五兆", "reference": "这个安装包只有 5MB。", "keep": ["5MB"], "drop": ["五兆"]}
+{"id": "wf-ord-01", "lang": "zh", "tags": ["ordinal"], "input": "先发第三版给设计看一下", "reference": "先发第 3 版给设计看一下。", "keep": ["3", "版"], "drop": []}
+{"id": "wf-cmd-01", "lang": "mix", "tags": ["command"], "input": "先执行一下 slash ask 看看结果", "reference": "先执行一下 /ask 看看结果。", "keep": ["/ask"], "drop": ["slash"]}
+{"id": "wf-cmd-02", "lang": "mix", "tags": ["command"], "input": "在聊天里输入斜杠 design", "reference": "在聊天里输入 /design。", "keep": ["/design"], "drop": ["斜杠"]}
+{"id": "wf-cmd-03", "lang": "mix", "tags": ["command"], "input": "对话太长了跑个 slash compact", "reference": "对话太长了跑个 /compact。", "keep": ["/compact"], "drop": ["slash"]}
+{"id": "wf-file-01", "lang": "mix", "tags": ["filename"], "input": "记得同步更新 agents 点 md", "reference": "记得同步更新 agents.md。", "keep": ["agents.md"], "drop": ["点 md"]}
+{"id": "wf-file-02", "lang": "mix", "tags": ["filename"], "input": "打开 design 点 py 看一下", "reference": "打开 design.py 看一下。", "keep": ["design.py"], "drop": ["点 py"]}
+{"id": "wf-file-03", "lang": "mix", "tags": ["filename"], "input": "配置写在 package 点 json 里", "reference": "配置写在 package.json 里。", "keep": ["package.json"], "drop": ["点 json"]}
+{"id": "wf-flag-01", "lang": "mix", "tags": ["flag"], "input": "终端里跑一下 Claude 杠 p", "reference": "终端里跑一下 claude -p。", "keep": ["-p"], "drop": ["杠"]}
+{"id": "wf-flag-02", "lang": "mix", "tags": ["flag"], "input": "提交的时候带上 git commit 杠 m", "reference": "提交的时候带上 git commit -m。", "keep": ["-m"], "drop": ["杠"]}
+{"id": "wf-path-01", "lang": "mix", "tags": ["path"], "input": "这个文件在 src 斜杠 utils 斜杠 index 点 ts", "reference": "这个文件在 src/utils/index.ts。", "keep": ["src/utils/index.ts"], "drop": ["斜杠"]}
+{"id": "wf-email-01", "lang": "mix", "tags": ["email"], "input": "发到 x at gmail dot com 就行", "reference": "发到 x@gmail.com 就行。", "keep": ["x@gmail.com"], "drop": ["at", "dot"]}
+{"id": "wf-url-01", "lang": "mix", "tags": ["url"], "input": "直接访问 docs dot example dot com", "reference": "直接访问 docs.example.com。", "keep": ["docs.example.com"], "drop": ["dot"]}
+{"id": "wf-key-01", "lang": "mix", "tags": ["shortcut"], "input": "按 Command Shift 加 E 导出", "reference": "按 ⌘⇧E 导出。", "keep": ["⌘⇧E"], "drop": ["Command Shift"]}
+{"id": "wf-key-02", "lang": "mix", "tags": ["shortcut"], "input": "按 Command 加 K 打开搜索", "reference": "按 ⌘K 打开搜索。", "keep": ["⌘K"], "drop": ["Command 加"]}
+{"id": "wf-spell-01", "lang": "mix", "tags": ["spelled"], "input": "这个 A P P 的启动太慢了", "reference": "这个 App 的启动太慢了。", "keep": ["App"], "drop": ["A P P"]}
+{"id": "wf-spell-02", "lang": "mix", "tags": ["spelled"], "input": "直接用 C L I 跑一遍测试", "reference": "直接用 CLI 跑一遍测试。", "keep": ["CLI"], "drop": ["C L I"]}
+{"id": "wf-neg-01", "lang": "zh", "tags": ["counterexample"], "input": "这个方案有一点复杂，我们再简化一下。", "reference": "这个方案有一点复杂，我们再简化一下。", "keep": ["有一点", "一下"], "drop": ["1", "."], "untouched": true}
+{"id": "wf-neg-02", "lang": "zh", "tags": ["counterexample"], "input": "今天主要汇报三点进展。", "reference": "今天主要汇报三点进展。", "keep": ["三点进展"], "drop": ["3:", "3."], "untouched": true}
+{"id": "wf-neg-03", "lang": "zh", "tags": ["counterexample"], "input": "第一点先看一下性能瓶颈。", "reference": "第一点先看一下性能瓶颈。", "keep": ["第一点"], "drop": ["1:", "1."], "untouched": true}
+{"id": "wf-neg-04", "lang": "zh", "tags": ["counterexample"], "input": "文档里这个斜杠是什么意思？", "reference": "文档里这个斜杠是什么意思？", "keep": ["斜杠"], "drop": ["/"], "untouched": true}
+{"id": "wf-neg-05", "lang": "mix", "tags": ["counterexample"], "input": "你点一下 MD 文件看看能不能打开。", "reference": "你点一下 MD 文件看看能不能打开。", "keep": ["点一下", "MD"], "drop": [".md", ".MD"], "untouched": true}
+{"id": "wf-neg-06", "lang": "zh", "tags": ["counterexample"], "input": "我们一起讨论一些细节问题。", "reference": "我们一起讨论一些细节问题。", "keep": ["一起", "一些"], "drop": ["1"], "untouched": true}
+{"id": "wf-neg-07", "lang": "zh", "tags": ["counterexample"], "input": "会上主要讲了两点意见。", "reference": "会上主要讲了两点意见。", "keep": ["两点意见"], "drop": ["2:", "2."], "untouched": true}
+{"id": "wf-neg-08", "lang": "zh", "tags": ["counterexample"], "input": "别理评论区里的杠精。", "reference": "别理评论区里的杠精。", "keep": ["杠精"], "drop": ["-"], "untouched": true}

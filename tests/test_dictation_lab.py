@@ -574,3 +574,58 @@ def test_generated_prompts_are_cleaned_and_appended(home):
     assert len(L.load_pack("builtin-basics")["prompts"]) == n0 + 2
     with pytest.raises(L.Fail):
         L.generate(p, 3, runner=lambda prompt: "no json here")
+
+
+# ------------------------------------------------------------------ stats & v2 cloud config
+def test_stats_summarises_paths_latency_fillers_lists_and_unspoken(home):
+    hd = home / "dictation"
+    rows = [
+        {"id": "d-1", "t": "2026-11-20T10:00:00+09:00", "duration": 10.0, "style": "structured",
+         "model": "deepseek:deepseek-flash", "total_ms": 900, "asr_ms": 200, "structure_ms": 600,
+         "raw": "第一先写测试，然后第二再发布，就是这个流程", "text": "1. 先写测试\n2. 再发布",
+         "polish_path": "cloud_structure", "windows": [{"second": "第一先写测试"}]},
+        {"id": "d-2", "t": "2026-11-25T10:00:00+09:00", "duration": 20.0, "style": "auto",
+         "model": "gemma4-e2b", "total_ms": 2800, "asr_ms": 400, "polish_ms": 800,
+         "cloud_error": "timeout", "unspoken": ["付费→Claude"],
+         "raw": "第一点说一下性能，第二点说一下体验。" + "这个然后就是" * 30,
+         "text": "第一点说一下性能，第二点说一下体验。这个。" + "然后就是这个" * 30,
+         "windows": [{"second": None}]},
+        {"id": "d-3", "t": "2026-11-26T10:00:00+09:00", "duration": 3.0, "raw": "", "text": "",
+         "reason": "asr_failed:cancelled"},
+    ]
+    (hd / "history.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    out = cli("stats", home=home)
+    assert out["ok"] and out["takes"] == 2 and out["failed_or_cancelled"] == 1
+    assert out["paths"]["cloud_structure"]["count"] == 1 and out["paths"]["local"]["count"] == 1
+    assert out["cloud_errors"] == {"timeout": 1}
+    assert out["latency_ms"]["total"]["over_2500"] == 1
+    assert out["enumerations"] == {"spoken": 2, "listed": 1, "rate": 0.5}
+    assert out["paragraphs_150"] == {"long_takes": 1, "paragraphed": 0, "rate": 0.0}
+    assert out["unspoken"] == {"takes": 1, "total": 1}
+    assert out["second_transcript"] == {"windows": 2, "with_second": 1, "rate": 0.5}
+    since = cli("stats", "--since", "2026-11-25", home=home)
+    assert since["takes"] == 1 and since["failed_or_cancelled"] == 1
+
+
+def test_cloud_settings_prefers_v2_record_cloud(home, monkeypatch):
+    (home / "config.json").write_text(json.dumps({
+        "record": {
+            "dictation": {"cloud_polish": {"on": True, "provider": "dashscope"}},
+            "cloud": {"v": 2, "services": [{"id": "dashscope", "preset": "dashscope"},
+                                           {"id": "deepseek", "preset": "deepseek"}],
+                      "jobs": {"polish": {"service": "deepseek"}}},
+        }
+    }), encoding="utf-8")
+    monkeypatch.setenv("BLURT_POLISH_API_KEY", "sk-test")
+    assert L.cloud_settings()["provider"] == "deepseek"
+    assert L.parse_spec("current")["cloud"] is True
+    # explicit local job disables cloud even if legacy cloud_polish.on is true
+    (home / "config.json").write_text(json.dumps({
+        "record": {
+            "dictation": {"cloud_polish": {"on": True, "provider": "dashscope"}},
+            "cloud": {"v": 2, "services": [{"id": "deepseek", "preset": "deepseek"}],
+                      "jobs": {"polish": "local"}},
+        }
+    }), encoding="utf-8")
+    assert L._cloud_v2_config() is None
+    assert L.parse_spec("current")["cloud"] is False

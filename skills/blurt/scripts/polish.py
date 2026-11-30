@@ -2129,14 +2129,26 @@ def in_digits(text: str) -> str:
     return _NUM_RUN.sub(one, t)
 
 
+_SYMBOL_RE = re.compile(r"[/\\$¥€£%:@⌘⇧⌥⌃._-]")
+
+
+def _has_literal(needle: str, text: str) -> bool:
+    return unicodedata.normalize("NFKC", needle).lower() in unicodedata.normalize("NFKC", text or "").lower()
+
+
 def score(case: dict, text: str) -> dict:
     """Scripted quality for one case: the must-keep terms are there, the corrected-away ones are not, the fillers
     are gone, an untouched sentence stays the same (letters and digits), similarity to the reference. A number counts
-    as kept in digits too (in_digits): 一点二万 or 1.2 万, never 一万二."""
+    as kept in digits too (in_digits): 一点二万 or 1.2 万, never 一万二. Items carrying explicit formatting symbols
+    (/, $, %, :, ., -, @, ⌘ …) are matched literally so written-forms cases verify the symbols themselves."""
     import difflib
     n, nd = _norm(text), _norm(in_digits(text))
-    keep = [k for k in case.get("keep", []) if _norm(k) not in n and _norm(in_digits(k)) not in nd]
-    drop = [d for d in case.get("drop", []) if _norm(d) and _norm(d) in n]
+    keep = [k for k in case.get("keep", [])
+            if not (_has_literal(k, text) if _SYMBOL_RE.search(k)
+                    else (_norm(k) in n or _norm(in_digits(k)) in nd))]
+    drop = [d for d in case.get("drop", [])
+            if (_has_literal(d, text) if (_SYMBOL_RE.search(d) or " " in d)
+                else (bool(_norm(d)) and _norm(d) in n))]
     padded = " " + (text or "").lower() + " "
     fillers_in = sum(1 for f in _EVAL_FILLERS if f in " " + case["input"].lower() + " ")
     fillers_left = sum(1 for f in _EVAL_FILLERS if f in padded and f in " " + case["input"].lower() + " ")

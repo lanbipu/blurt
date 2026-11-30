@@ -23,6 +23,10 @@ configurations and run them all again after a change (a regression run). Everyth
                                                       each heard again in one pass (default mode=whole,polish=off)
                                                       beside what was typed, with flags (fell_back, heard_differently,
                                                       seam_marks, spelled_letters, numeral_format) for a reviewer
+  dictation_lab.py stats [--since ISO]                history summary: polish path shares, latency percentiles,
+                                                      filler residue, enumeration→list rate, paragraphing rate,
+                                                      pause-period artifacts, second transcript coverage and unspoken
+                                                      term counts
   dictation_lab.py delete ID…                         remove cases (their folder: audio, case.json, runs)
   dictation_lab.py score --ref T --hyp T [--terms A,B]   metrics + the diff (CJK by character, Latin by word)
   dictation_lab.py configs                            the ASR / polish models there are, and the presets
@@ -479,6 +483,45 @@ def settings() -> dict:
     return d if isinstance(d, dict) else {}
 
 
+def _cloud_v2_config() -> dict | None:
+    """Resolve the active cloud polish service from v2 `record.cloud` (CloudServices.swift), or None when set to
+    local / absent."""
+    cloud = (global_config().get("record") or {}).get("cloud")
+    if not isinstance(cloud, dict):
+        return None
+    services = [s for s in (cloud.get("services") or []) if isinstance(s, dict) and s.get("id")]
+    if not services:
+        return None
+    job = (cloud.get("jobs") or {}).get("polish")
+    if job == "local":
+        return None
+    svc = None
+    model = ""
+    if isinstance(job, dict) and job.get("service"):
+        svc = next((s for s in services if s.get("id") == job["service"]), None)
+        model = str(job.get("model") or "")
+    else:
+        for pref in ("deepseek", "dashscope"):
+            svc = next((s for s in services if s.get("preset") == pref or s.get("id") == pref), None)
+            if svc:
+                break
+        svc = svc or services[0]
+    if not svc:
+        return None
+    preset = str(svc.get("preset") or svc.get("id") or "")
+    base_url = str(svc.get("base_url") or "")
+    if not base_url and preset == "dashscope" and svc.get("region") == "global":
+        base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    proto = "anthropic" if "anthropic" in preset else ""
+    return {"provider": preset, "service_id": svc.get("id"), "base_url": base_url, "model": model, "protocol": proto}
+
+
+def _cloud_configured() -> bool:
+    if isinstance((global_config().get("record") or {}).get("cloud"), dict):
+        return _cloud_v2_config() is not None
+    return bool((settings().get("cloud_polish") or {}).get("on"))
+
+
 def parse_spec(spec: str | dict | None) -> dict:
     """SPEC → {"label", "asr", "polish" (bool), "polish_model", "vocab", "context", "mode", "language"}; None values
     mean "as the app is set" (resolved by the servers: dictation's model, the selected polish model)."""
@@ -503,7 +546,7 @@ def parse_spec(spec: str | dict | None) -> dict:
            "context": s.get("context", True) is not False, "mode": "pieces", "language": None, "style": None,
            "category": None, "rehear": s.get("rehear", True) is not False,
            # "current" polishes as the app does: in the cloud when it is on and the key came along (--key-stdin)
-           "cloud": bool((s.get("cloud_polish") or {}).get("on")) and bool(os.environ.get("BLURT_POLISH_API_KEY")),
+           "cloud": _cloud_configured() and bool(os.environ.get("BLURT_POLISH_API_KEY")),
            # cloud polish gets macOS's transcript of the same audio as "Also heard" (the app: wherever macOS's
            # recogniser runs, docs/design/dictation.md §Second transcript); second=off replays it without
            "second": True}
@@ -591,8 +634,8 @@ def cmd_configs(_a) -> None:
         {"label": "no context", "spec": "context=off"},
         {"label": "whole take", "spec": "mode=whole"},
     ]
-    # cloud polish set up (record.dictation.cloud_polish): the two side by side — this Mac's model and the cloud's
-    if (settings().get("cloud_polish") or {}).get("on") and os.environ.get("BLURT_POLISH_API_KEY"):
+    # cloud polish set up (record.cloud or legacy record.dictation.cloud_polish): the two side by side
+    if _cloud_configured() and os.environ.get("BLURT_POLISH_API_KEY"):
         presets[1:1] = [{"label": "cloud polish", "spec": "cloud=on"}, {"label": "local polish", "spec": "cloud=off"}]
     emit({"ok": True, "asr": {"selected": asr.get("selected"), "models": [m for m in asr.get("models") or [] if m.get("installed")]},
           "polish": {"selected": pol.get("selected"), "models": [m for m in pol.get("models") or [] if m.get("installed")]},
@@ -828,9 +871,10 @@ def tag_summary(tags: list[dict]) -> dict:
 
 
 def cloud_settings() -> dict:
-    """The cloud model the app is set to (record.dictation.cloud_polish), the key from BLURT_POLISH_API_KEY (the app
-    keeps its own in the Keychain)."""
-    c = dict(settings().get("cloud_polish") or {})
+    """The cloud model the app is set to (v2 `record.cloud`, falling back to legacy `record.dictation.cloud_polish`),
+    the key from BLURT_POLISH_API_KEY (the app keeps its own in the Keychain)."""
+    v2 = _cloud_v2_config()
+    c = v2 if v2 is not None else dict(settings().get("cloud_polish") or {})
     key = os.environ.get("BLURT_POLISH_API_KEY") or ""
     if not key:
         raise Fail("cloud=on needs BLURT_POLISH_API_KEY", "usage")
@@ -1780,6 +1824,199 @@ def cmd_learn(a) -> None:
     emit(learn(a.raw, a.corrected))
 
 
+# ------------------------------------------------------------------ history stats (0c)
+_STATS_ENUM = re.compile(
+    r"(?:第\s*[1一][\s\S]+?第\s*[2二]|首先[\s\S]+?(?:其次|最后|然后)|一是[\s\S]+?二是|一、[\s\S]+?二、|"
+    r"\bfirst(?:ly)?\b[\s\S]+?\bsecond(?:ly)?\b)",
+    re.I,
+)
+_STATS_PAUSE_STOP = re.compile(r"(?:的|了|这个|那个|然后|就是|所以|但是|因为|而且|或者|如果|其实|嗯|呃|啊)[。.]")
+_STATS_FILLERS = ("然后", "就是", "这个", "那个", "就是说", "嗯", "呃")
+_STATS_CORE_FILLERS = ("然后", "就是", "这个")
+
+
+def _percentile(vals: list[int | float], p: float) -> int | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int((len(s) - 1) * p + 0.5)))
+    return int(round(s[idx]))
+
+
+def _infer_polish_path(e: dict) -> str:
+    """Which polish path ran on a history entry: explicit `polish_path` when recorded, else inferred from style/model."""
+    p = e.get("polish_path")
+    if isinstance(p, str) and p:
+        return p
+    style = e.get("style")
+    model = e.get("model") or ""
+    if style == "verbatim":
+        return "none"
+    if ":" in model:
+        return "cloud_structure" if style == "structured" and (e.get("structure_ms") or 0) > 0 and not (e.get("polish_ms") or 0) else "cloud_light"
+    if model:
+        return "local"
+    if style == "structured" and (e.get("structure_ms") or 0) > 0:
+        return "cloud_structure"
+    return "none"
+
+
+def history_stats(entries: list[dict], since: str | None = None) -> dict:
+    """Aggregate quality & latency stats over history entries (dictation.load output)."""
+    if since:
+        entries = [e for e in entries if (e.get("t") or "") >= since]
+    entries = sorted(entries, key=lambda e: e.get("t") or "")
+    takes = [e for e in entries if (e.get("raw") or "").strip()]
+    failed = [e for e in entries if not (e.get("raw") or "").strip()]
+
+    fail_reasons: dict[str, int] = {}
+    for e in failed:
+        r = str(e.get("reason") or "empty")
+        fail_reasons[r] = fail_reasons.get(r, 0) + 1
+
+    path_counts: dict[str, int] = {}
+    cloud_errors: dict[str, int] = {}
+    style_counts: dict[str, int] = {}
+    lat_all: list[int] = []
+    lat_by_style: dict[str, list[int]] = {}
+    lat_by_path: dict[str, list[int]] = {}
+    asr_ms_all: list[int] = []
+    polish_ms_all: list[int] = []
+    struct_ms_all: list[int] = []
+
+    raw_chars = text_chars = 0
+    raw_fillers = {f: 0 for f in _STATS_FILLERS}
+    text_fillers = {f: 0 for f in _STATS_FILLERS}
+
+    enum_total = enum_listed = 0
+    long_total = long_para = 0
+    long_sentences = 0
+    pause_stop_takes = 0
+    unspoken_takes = unspoken_total = 0
+    win_total = win_second = 0
+
+    prev_ts: datetime | None = None
+    quick_resay = 0
+
+    for e in takes:
+        raw = str(e.get("raw") or "")
+        txt = str(e.get("text") or "")
+        st = str(e.get("style") or "unknown")
+        path = _infer_polish_path(e)
+        path_counts[path] = path_counts.get(path, 0) + 1
+        style_counts[st] = style_counts.get(st, 0) + 1
+        if e.get("cloud_error"):
+            ce = str(e["cloud_error"])
+            cloud_errors[ce] = cloud_errors.get(ce, 0) + 1
+
+        tms = e.get("total_ms")
+        if isinstance(tms, (int, float)) and tms >= 0:
+            lat_all.append(int(tms))
+            lat_by_style.setdefault(st, []).append(int(tms))
+            group = "cloud" if path.startswith("cloud") else path
+            lat_by_path.setdefault(group, []).append(int(tms))
+        for key, bucket in (("asr_ms", asr_ms_all), ("polish_ms", polish_ms_all), ("structure_ms", struct_ms_all)):
+            v = e.get(key)
+            if isinstance(v, (int, float)) and v > 0:
+                bucket.append(int(v))
+
+        raw_chars += len(raw)
+        text_chars += len(txt)
+        for f in _STATS_FILLERS:
+            raw_fillers[f] += raw.count(f)
+            text_fillers[f] += txt.count(f)
+
+        if _STATS_ENUM.search(raw):
+            enum_total += 1
+            if styles.list_lines(txt) >= 2:
+                enum_listed += 1
+
+        if len(txt) >= 150:
+            long_total += 1
+            if "\n" in txt:
+                long_para += 1
+
+        for seg in re.split(r"[。！？!?.\n]+", txt):
+            if len(seg.strip()) >= 80:
+                long_sentences += 1
+
+        if _STATS_PAUSE_STOP.search(txt):
+            pause_stop_takes += 1
+
+        unsp = e.get("unspoken")
+        if isinstance(unsp, list) and unsp:
+            unspoken_takes += 1
+            unspoken_total += len(unsp)
+
+        for w in e.get("windows") or []:
+            if isinstance(w, dict):
+                win_total += 1
+                if (w.get("second") or "").strip():
+                    win_second += 1
+
+        ts_str = e.get("t")
+        if isinstance(ts_str, str):
+            try:
+                cur_ts = datetime.fromisoformat(ts_str)
+                if prev_ts is not None and 0 < (cur_ts - prev_ts).total_seconds() <= 15:
+                    quick_resay += 1
+                prev_ts = cur_ts
+            except ValueError:
+                pass
+
+    def lat_summary(xs: list[int]) -> dict:
+        return {"n": len(xs), "p50": _percentile(xs, 0.5), "p90": _percentile(xs, 0.9),
+                "p95": _percentile(xs, 0.95), "over_2500": sum(1 for v in xs if v > 2500)}
+
+    n_takes = len(takes)
+    per100 = lambda cnt, ch: round(cnt * 100 / ch, 2) if ch else 0.0  # noqa: E731
+    core_raw = sum(raw_fillers[f] for f in _STATS_CORE_FILLERS)
+    core_text = sum(text_fillers[f] for f in _STATS_CORE_FILLERS)
+
+    return {
+        "total_entries": len(entries),
+        "takes": n_takes,
+        "failed_or_cancelled": len(failed),
+        "failed_reasons": fail_reasons,
+        "date_range": {"first": entries[0].get("t") if entries else None, "last": entries[-1].get("t") if entries else None},
+        "total_minutes": round(sum(float(e.get("duration") or 0) for e in takes) / 60, 1),
+        "styles": style_counts,
+        "paths": {k: {"count": v, "share": round(v / n_takes, 4) if n_takes else 0.0} for k, v in sorted(path_counts.items())},
+        "cloud_errors": cloud_errors,
+        "latency_ms": {
+            "total": lat_summary(lat_all),
+            "by_style": {k: lat_summary(v) for k, v in sorted(lat_by_style.items())},
+            "by_path": {k: lat_summary(v) for k, v in sorted(lat_by_path.items())},
+            "asr": lat_summary(asr_ms_all),
+            "polish": lat_summary(polish_ms_all),
+            "structure": lat_summary(struct_ms_all),
+        },
+        "fillers_per_100_chars": {
+            "core_raw": per100(core_raw, raw_chars),
+            "core_text": per100(core_text, text_chars),
+            "by_word": {f: {"raw": per100(raw_fillers[f], raw_chars), "text": per100(text_fillers[f], text_chars)}
+                        for f in _STATS_FILLERS},
+        },
+        "enumerations": {"spoken": enum_total, "listed": enum_listed,
+                         "rate": round(enum_listed / enum_total, 4) if enum_total else None},
+        "paragraphs_150": {"long_takes": long_total, "paragraphed": long_para,
+                           "rate": round(long_para / long_total, 4) if long_total else None},
+        "long_sentences_80": long_sentences,
+        "pause_stop_takes": {"count": pause_stop_takes, "rate": round(pause_stop_takes / n_takes, 4) if n_takes else 0.0},
+        "unspoken": {"takes": unspoken_takes, "total": unspoken_total},
+        "second_transcript": {"windows": win_total, "with_second": win_second,
+                              "rate": round(win_second / win_total, 4) if win_total else None},
+        "quick_resay_15s": {"count": quick_resay, "rate": round(quick_resay / n_takes, 4) if n_takes else 0.0},
+    }
+
+
+def cmd_stats(a) -> None:
+    import dictation  # noqa: PLC0415
+    path = Path(a.history).expanduser() if getattr(a, "history", None) else blurt_home() / "dictation" / "history.jsonl"
+    entries = dictation.load(path)
+    emit({"ok": True, "since": a.since, **history_stats(entries, since=a.since)})
+
+
 def main() -> None:
     # the app's cloud polish key (the Keychain's) comes on stdin, never on the command line
     if "--key-stdin" in sys.argv:
@@ -1814,6 +2051,9 @@ def main() -> None:
     rv.add_argument("--since")
     rv.add_argument("--last", type=int)
     rv.add_argument("--config")
+    st = sub.add_parser("stats")
+    st.add_argument("--since", help="only entries with timestamp >= ISO")
+    st.add_argument("--history", help="history.jsonl path (default $BLURT_HOME/dictation/history.jsonl)")
     de = sub.add_parser("delete")
     de.add_argument("ids", nargs="+")
     sc = sub.add_parser("score")
@@ -1851,7 +2091,7 @@ def main() -> None:
     a = p.parse_args()
     try:
         {"list": cmd_list, "show": cmd_show, "add": cmd_add, "from-history": cmd_from_history,
-         "import-feedback": cmd_import_feedback, "review": cmd_review, "delete": cmd_delete,
+         "import-feedback": cmd_import_feedback, "review": cmd_review, "stats": cmd_stats, "delete": cmd_delete,
          "score": cmd_score, "configs": cmd_configs, "rerun": cmd_rerun, "run": cmd_run, "export": cmd_export,
          "learn": cmd_learn, "packs": cmd_packs, "pack": cmd_pack, "import-pack": cmd_import_pack,
          "generate": cmd_generate}[a.cmd](a)

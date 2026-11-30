@@ -947,3 +947,35 @@ class Translate(unittest.TestCase):
         r = e.translate("在本地安装一下这个版本，我来测试一下。", "en", check=True)
         self.assertEqual((r["fell_back"], r["reason"], r["text"]), (True, "untranslated", "在本地安装一下这个版本，我来测试一下。"))
         self.assertEqual(r["translated"], "在本地安装这个版本")
+
+
+class WrittenFormsFixture(unittest.TestCase):
+    """Stage 0a fixture integrity + symbol-aware polish.score()."""
+
+    FIXTURE = ROOT / "tests" / "fixtures" / "dictation_written_forms.jsonl"
+
+    def test_fixture_schema_and_references_pass_score(self):
+        rows = [json.loads(ln) for ln in self.FIXTURE.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(rows), 45)
+        ids = set()
+        neg = 0
+        for c in rows:
+            self.assertNotIn(c["id"], ids)
+            ids.add(c["id"])
+            s = polish.score(c, c["reference"])
+            self.assertTrue(s["kept"], f"{c['id']}: reference missed keep {s['missing']}")
+            self.assertTrue(s["dropped_ok"], f"{c['id']}: reference leaked drop {s['leaked']}")
+            if "counterexample" in c["tags"]:
+                neg += 1
+                self.assertTrue(s["untouched_ok"], c["id"])
+        self.assertGreaterEqual(neg, 6)
+
+    def test_symbol_aware_score_catches_unformatted_and_false_conversions(self):
+        cmd_case = {"input": "先执行一下 slash ask", "reference": "先执行一下 /ask。",
+                    "keep": ["/ask"], "drop": ["slash"]}
+        self.assertFalse(polish.score(cmd_case, "先执行一下 slash ask。")["kept"])
+        self.assertTrue(polish.score(cmd_case, "先执行一下 /ask。")["kept"])
+        neg_case = {"input": "文档里这个斜杠是什么意思？", "reference": "文档里这个斜杠是什么意思？",
+                    "keep": ["斜杠"], "drop": ["/"], "untouched": True}
+        self.assertFalse(polish.score(neg_case, "文档里这个 / 是什么意思？")["dropped_ok"])
+        self.assertTrue(polish.score(neg_case, "文档里这个斜杠是什么意思？")["dropped_ok"])
