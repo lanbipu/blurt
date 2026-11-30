@@ -199,7 +199,9 @@ public struct DictationSpeechModels: Equatable {
     public var installedIDs: [String] = []
 
     /// Complementary local second-transcript candidates on macOS < 26 (ordered for zero GPU contention first).
+    /// `sensevoice-small` runs on CPU ONNX (~250 MB, 0 GPU contention) and fits 16 GB Macs; MLX candidates need ≥ 24 GB.
     public static let localSecondCandidates = ["sensevoice-small", "fun-asr-nano-mlx", "qwen3-asr-0.6b-mlx"]
+    public static let localSecondCPUCandidates = ["sensevoice-small"]
 
     public static let vad = "silero-vad"
 
@@ -232,13 +234,15 @@ public struct DictationSpeechModels: Equatable {
     /// Picks an installed complementary local ASR model for macOS < 26 second-transcript ("Also heard") when
     /// AppleSpeech is unavailable (Stage 2a). Never picks `selected` itself and never downloads.
     /// `configured`: optional `record.dictation.second_model` ("off"/"none" disables; a specific installed ID wins).
-    public func localSecondModel(configured: String? = nil) -> String? {
+    /// `ramGB`: physical memory in GiB; below 24 GB only CPU-resident `sensevoice-small` is auto-picked.
+    public func localSecondModel(configured: String? = nil, ramGB: Double = 24) -> String? {
         if let c = configured?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
             let low = c.lowercased()
             if low == "off" || low == "none" { return nil }
             return installedIDs.contains(c) && c != selected ? c : nil
         }
-        return Self.localSecondCandidates.first { installedIDs.contains($0) && $0 != selected }
+        let pool = ramGB >= 23.5 ? Self.localSecondCandidates : Self.localSecondCPUCandidates
+        return pool.first { installedIDs.contains($0) && $0 != selected }
     }
 
     /// Only the VAD is missing (the model is there): the island says that, not "no speech model".

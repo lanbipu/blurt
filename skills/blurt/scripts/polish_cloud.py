@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import select
 import socket
 import ssl
 import threading
@@ -216,13 +217,15 @@ THINKING_OFF = {
 }
 NO_TEMPERATURE = ("api.openai.com", "moonshot", "minimax")      # fixed at 1 there (some refuse any other value)
 OPTIONAL = ("temperature", "thinking", "enable_thinking", "reasoning_effort", "reasoning")
+_bare_lock = threading.Lock()
 _bare: set = set()      # (base URL, model) that refused an optional field: sent without them
 
 
 def request(cfg: dict, msgs: list[dict], max_tokens: int) -> tuple[str, dict, dict]:
     """(url, body, headers) for one request. The key goes in a header only."""
     base = cfg["base_url"].rstrip("/")
-    bare = (base, cfg["model"]) in _bare
+    with _bare_lock:
+        bare = (base, cfg["model"]) in _bare
     if cfg["protocol"] == "anthropic":
         url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
         system = "\n\n".join(m["content"] for m in msgs if m["role"] == "system")
@@ -258,7 +261,8 @@ def complete(cfg: dict, msgs: list[dict], timeout: float, max_tokens: int, allow
     except urllib.error.HTTPError as e:
         if e.code == 400 and any(k in body for k in OPTIONAL):
             # a field this model doesn't take: once more without the optional ones, and remember it
-            _bare.add((cfg["base_url"].rstrip("/"), cfg["model"]))
+            with _bare_lock:
+                _bare.add((cfg["base_url"].rstrip("/"), cfg["model"]))
             _tls.timing = None
             try:
                 j = _send(url, {k: v for k, v in body.items() if k not in OPTIONAL}, headers, timeout)
@@ -286,26 +290,53 @@ def complete(cfg: dict, msgs: list[dict], timeout: float, max_tokens: int, allow
 _POOL_TTL = 55.0               # evict idle sockets before upstream 60 s keep-alive timeout
 _POOL_MAX_PER_HOST = 4
 _pool_lock = threading.Lock()
-_pool: dict[tuple, list[tuple[http.client.HTTPConnection, float]]] = {}
+# Each bucket holds (conn, monotonic_ts, wall_ts) so Mac sleep (which freezes monotonic) still evicts old sockets.
+_pool: dict[tuple, list[tuple[http.client.HTTPConnection, float, float]]] = {}
 _ssl_ctx_lock = threading.Lock()
 _ssl_ctx: ssl.SSLContext | None = None
 _tls = threading.local()
 _RETRY_EXC = (http.client.RemoteDisconnected, http.client.BadStatusLine, http.client.CannotSendRequest,
-              http.client.ResponseNotReady, BrokenPipeError, ConnectionResetError)
+              http.client.ResponseNotReady, BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+              ssl.SSLEOFError, ssl.SSLZeroReturnError)
 
 
 def _get_ssl_context() -> ssl.SSLContext:
     global _ssl_ctx
     with _ssl_ctx_lock:
         if _ssl_ctx is None:
-            _ssl_ctx = ssl.create_default_context()
+            try:
+                import truststore  # noqa: PLC0415
+                _ssl_ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            except Exception:  # noqa: BLE001
+                _ssl_ctx = ssl.create_default_context()
         return _ssl_ctx
+
+
+def _conn_alive(conn: http.client.HTTPConnection) -> bool:
+    """True when an idle keep-alive socket looks usable.
+    For TLS 1.3 sockets, post-handshake NewSessionTicket records sit readable in the kernel buffer until first read,
+    so we only check POLLHUP/POLLERR (not POLLIN) on SSLSocket and let _RETRY_EXC recover if the peer closed."""
+    sock = conn.sock
+    if sock is None:
+        return False
+    if isinstance(sock, ssl.SSLSocket):
+        try:
+            p = select.poll()
+            p.register(sock, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+            return not p.poll(0)
+        except Exception:  # noqa: BLE001
+            return True
+    try:
+        r, _, _ = select.select([sock], [], [], 0.0)
+        return not r
+    except (OSError, ValueError):
+        return False
 
 
 def clear_pool() -> None:
     """Close and remove all pooled keep-alive connections (for tests and shutdown)."""
     with _pool_lock:
-        conns = [c for bucket in _pool.values() for c, _ in bucket]
+        conns = [c for bucket in _pool.values() for c, _, _ in bucket]
         _pool.clear()
     for c in conns:
         try:
@@ -330,22 +361,51 @@ def _resolve_proxy(scheme: str, host: str) -> tuple[str, str, int] | None:
     if not pu.hostname:
         return None
     ps = (pu.scheme or "http").lower()
+    if pu.username or pu.password:
+        # Authenticated proxy: delegate to urllib's ProxyHandler rather than dropping credentials
+        return ("auth", pu.hostname, pu.port or (443 if ps == "https" else 80))
     pp = pu.port or (443 if ps == "https" else 80)
     return (ps, pu.hostname, pp)
 
 
-def _pool_pop(key: tuple) -> http.client.HTTPConnection | None:
-    now = time.monotonic()
+def _expired(mono_ts: float, wall_ts: float, mono_now: float, wall_now: float, max_age: float) -> bool:
+    return (mono_now - mono_ts > max_age) or (abs(wall_now - wall_ts) > max_age)
+
+
+def _sweep_locked(mono_now: float, wall_now: float) -> list[http.client.HTTPConnection]:
+    """Evict expired idle sockets across ALL host buckets (prevents FD leaks on old/fallback keys)."""
     stale: list[http.client.HTTPConnection] = []
-    chosen: http.client.HTTPConnection | None = None
+    empty_keys = []
+    for k, bucket in _pool.items():
+        keep = []
+        for item in bucket:
+            if _expired(item[1], item[2], mono_now, wall_now, _POOL_TTL):
+                stale.append(item[0])
+            else:
+                keep.append(item)
+        if keep:
+            _pool[k] = keep
+        else:
+            empty_keys.append(k)
+    for k in empty_keys:
+        _pool.pop(k, None)
+    return stale
+
+
+def _pool_pop(key: tuple, max_age: float = _POOL_TTL) -> tuple[http.client.HTTPConnection, float, float] | None:
+    mono_now, wall_now = time.monotonic(), time.time()
+    chosen: tuple[http.client.HTTPConnection, float, float] | None = None
     with _pool_lock:
+        stale = _sweep_locked(mono_now, wall_now)
         bucket = _pool.get(key)
         while bucket:
-            conn, ts = bucket.pop()
-            if now - ts <= _POOL_TTL and conn.sock is not None:
-                chosen = conn
+            conn, mts, wts = bucket.pop()
+            if not _expired(mts, wts, mono_now, wall_now, max_age) and _conn_alive(conn):
+                chosen = (conn, mts, wts)
                 break
             stale.append(conn)
+        if bucket is not None and not bucket:
+            _pool.pop(key, None)
     for c in stale:
         try:
             c.close()
@@ -354,16 +414,17 @@ def _pool_pop(key: tuple) -> http.client.HTTPConnection | None:
     return chosen
 
 
-def _pool_push(key: tuple, conn: http.client.HTTPConnection) -> None:
-    evicted: http.client.HTTPConnection | None = None
+def _pool_push(key: tuple, conn: http.client.HTTPConnection, mts: float | None = None, wts: float | None = None) -> None:
+    mono_now, wall_now = time.monotonic(), time.time()
     with _pool_lock:
+        stale = _sweep_locked(mono_now, wall_now)
         bucket = _pool.setdefault(key, [])
         if len(bucket) >= _POOL_MAX_PER_HOST:
-            evicted, _ = bucket.pop(0)
-        bucket.append((conn, time.monotonic()))
-    if evicted is not None:
+            stale.append(bucket.pop(0)[0])
+        bucket.append((conn, mono_now if mts is None else mts, wall_now if wts is None else wts))
+    for c in stale:
         try:
-            evicted.close()
+            c.close()
         except Exception:  # noqa: BLE001
             pass
 
@@ -383,10 +444,11 @@ def _make_conn(scheme: str, host: str, port: int, proxy: tuple[str, str, int] | 
 
 
 def _send_urllib(url: str, body: dict, headers: dict, timeout: float) -> dict:
-    """Fallback for SOCKS proxies that stdlib http.client cannot tunnel directly."""
+    """Fallback for SOCKS, HTTPS, or authenticated proxies that stdlib http.client cannot tunnel directly."""
     t0 = time.perf_counter()
     req = urllib.request.Request(url, json.dumps(body).encode(), headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    ctx = _get_ssl_context() if url.lower().startswith("https://") else None
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
         ttfb = int((time.perf_counter() - t0) * 1000)
         data = json.load(r)
     total = int((time.perf_counter() - t0) * 1000)
@@ -395,13 +457,13 @@ def _send_urllib(url: str, body: dict, headers: dict, timeout: float) -> dict:
 
 
 def _send(url: str, body: dict, headers: dict, timeout: float) -> dict:
-    """POST JSON using a per-host keep-alive pool (with proxy CONNECT support and stale-socket retry)."""
+    """POST JSON using a per-host keep-alive pool (with HTTP proxy CONNECT support and stale-socket retry)."""
     u = urllib.parse.urlsplit(url)
     scheme = (u.scheme or "https").lower()
     host = u.hostname or ""
     port = u.port or (443 if scheme == "https" else 80)
     proxy = _resolve_proxy(scheme, host)
-    if proxy and proxy[0] not in ("http", "https"):
+    if proxy and proxy[0] != "http":
         return _send_urllib(url, body, headers, timeout)
 
     path = (u.path or "/") + (f"?{u.query}" if u.query else "")
@@ -412,11 +474,13 @@ def _send(url: str, body: dict, headers: dict, timeout: float) -> dict:
 
     t_start = time.perf_counter()
     for attempt in range(2):
-        conn = _pool_pop(key) if attempt == 0 else None
+        popped = _pool_pop(key) if attempt == 0 else None
+        conn = popped[0] if popped is not None else None
         reused = conn is not None
+        rem_timeout = max(0.5, timeout - (time.perf_counter() - t_start))
         t_conn0 = time.perf_counter()
         if conn is None:
-            conn = _make_conn(scheme, host, port, proxy, timeout)
+            conn = _make_conn(scheme, host, port, proxy, rem_timeout)
             try:
                 conn.connect()
             except Exception:
@@ -428,9 +492,9 @@ def _send(url: str, body: dict, headers: dict, timeout: float) -> dict:
             connect_ms = int((time.perf_counter() - t_conn0) * 1000)
         else:
             connect_ms = 0
-            conn.timeout = timeout
+            conn.timeout = rem_timeout
             if conn.sock is not None:
-                conn.sock.settimeout(timeout)
+                conn.sock.settimeout(rem_timeout)
 
         t_req0 = time.perf_counter()
         try:
@@ -485,12 +549,14 @@ def _warm_one(cloud: dict, timeout: float) -> dict:
     if not host:
         return {"ok": False, "code": "config", "error": "empty host", "ms": 0}
     proxy = _resolve_proxy(scheme, host)
-    if proxy and proxy[0] not in ("http", "https"):
-        return {"ok": True, "reused": False, "skipped": "socks", "ms": 0}
+    if proxy and proxy[0] != "http":
+        return {"ok": True, "reused": False, "skipped": proxy[0], "ms": 0}
     key = (scheme, host, port, proxy[1] if proxy else "", proxy[2] if proxy else 0)
-    existing = _pool_pop(key)
+    # Keep only genuinely fresh (< 60% TTL) live sockets without refreshing their original timestamps
+    existing = _pool_pop(key, max_age=_POOL_TTL * 0.6)
     if existing is not None:
-        _pool_push(key, existing)
+        conn, orig_mts, orig_wts = existing
+        _pool_push(key, conn, mts=orig_mts, wts=orig_wts)
         return {"ok": True, "host": host, "reused": True, "ms": int((time.perf_counter() - t0) * 1000)}
     conn = _make_conn(scheme, host, port, proxy, timeout)
     try:

@@ -1215,3 +1215,107 @@ class Stage6ServeConcurrency(unittest.TestCase):
         finally:
             polish.ensure_mlx, polish.throttle, polish.supported = saved
         self.assertFalse(polish.SERVE_FILE.exists())
+
+
+class ReviewFixesRegression(unittest.TestCase):
+    """Regression coverage for all P0/P1/P2 findings from the holistic code review."""
+
+    def test_p0_2_numbers_only_repair_preserves_dates_ranges_ratios_and_colloquial_numbers(self):
+        # All valid written forms must pass repair(numbers_only=True) untouched (0 false reverts)
+        valid_pairs = [
+            ("日期是二零二六年十二月三号", "日期是 2026-12-03。"),
+            ("大概十到二十个人", "大概 10-20 个人。"),
+            ("下午三点到五点开会", "下午 3:00-5:00 开会。"),
+            ("早上九点半到十点半", "早上 9:30-10:30。"),
+            ("端口是八零八零和八零八一", "端口是 8080/8081。"),
+            ("完成了三分之一", "完成了 1/3。"),
+            ("预算大概五千到八千元", "预算大概 ¥5000-8000。"),
+            ("比例是一比二", "比例是 1:2。"),
+            ("耗时两分十八秒", "耗时 2:18。"),
+            ("预算大概一万二", "预算大概 12000。"),
+            ("大概两千五百块", "大概 2500 块。"),
+            ("下午三点一刻开会", "下午 3:15 开会。"),
+            ("下午三点三刻集合", "下午 3:45 集合。"),
+            ("支持 H 点二六四和 H 点二六五编码", "支持 H.264 和 H.265 编码。"),
+        ]
+        for raw, out in valid_pairs:
+            fixed, spans = polish.repair(raw, out, numbers_only=True)
+            self.assertEqual(spans, [], f"{raw} -> {out} wrongly repaired to {fixed!r}")
+            self.assertEqual(fixed, out)
+        # Real drift on currency must NOT leave a stray "$" behind
+        fixed, spans = polish.repair("订阅费是幺九九点九九美元", "订阅费是 $99.99。", numbers_only=True)
+        self.assertTrue(spans)
+        self.assertNotIn("$", fixed)
+        self.assertIn("幺九九点九九", fixed)
+
+    def test_p0_3_unspoken_terms_handles_alphanumeric_terms_and_blocks_single_char_acronym_false_neg(self):
+        # Alphanumeric terms whose Chinese digits match spoken form must NOT be falsely reverted
+        alnum_cases = [
+            ("用 GPT 四跑一下", "用 GPT-4 跑一下。", ["GPT-4"]),
+            ("任务编号 B A 十二", "任务编号 BA-12。", ["BA-12"]),
+            ("部署到 K 八 S 上", "部署到 K8s 上。", ["K8s"]),
+            ("换成 Qwen 三模型", "换成 Qwen3 模型。", ["Qwen3"]),
+            ("试试 Qwen 三点五", "试试 Qwen3.5。", ["Qwen3.5"]),
+            ("切到 V 三十版本", "切到 V30 版本。", ["V30"]),
+            ("这台 M 四 Max 很快", "这台 M4 Max 很快。", ["M4 Max"]),
+            ("升级到 iOS 十八", "升级到 iOS 18。", ["iOS 18"]),
+        ]
+        for raw, out, ts in alnum_cases:
+            fixed, rev = polish.unspoken_terms(raw, out, polish.vocab.normalize(ts))
+            self.assertEqual(rev, [], f"{raw} -> {out} falsely reverted {rev} -> {fixed!r}")
+        # Single CJK char "又" must NOT phonetically match English acronym "UE"
+        fixed, rev = polish.unspoken_terms("我又去买了个电脑", "我 UE 去买了个电脑", polish.vocab.normalize(["UE"]))
+        self.assertEqual(rev, ["UE"])
+        self.assertNotIn("UE", fixed)
+        # Spaced multi-word form spoken earlier ("anti gravity") allows joined "antigravity" anywhere in take
+        fixed_ag, rev_ag = polish.unspoken_terms(
+            "我打 anti gravity 的时候，可以把第一个列为 anti 吗？",
+            "我打 antigravity 的时候，可以把第一个列为 antigravity 吗？",
+            polish.vocab.normalize(["Antigravity"]),
+        )
+        self.assertEqual(rev_ag, [], fixed_ag)
+
+    def test_p0_5_cloud_fallback_retries_auth_and_honors_light_timeout(self):
+        import polish_cloud
+        seen_timeouts = []
+
+        def fake_complete(cfg, msgs, timeout, max_tokens, allow_empty=False):
+            seen_timeouts.append((cfg["provider"], round(timeout, 2)))
+            if cfg["provider"] == "deepseek":
+                raise polish_cloud.CloudError("bad key", "auth")
+            return {"text": "好的，收到。", "usage": {}, "ms": 40}
+
+        cloud = {
+            "provider": "deepseek", "key": "bad",
+            "fallbacks": [{"provider": "dashscope", "key": "good", "model": "qwen-flash"}],
+        }
+        with mock.patch.object(polish_cloud, "complete", side_effect=fake_complete):
+            r = polish.cloud_polish("嗯好的收到", [], None, None, cloud, timeout=2.0)
+        self.assertIsNotNone(r)
+        self.assertEqual(r["text"], "好的，收到。")
+        self.assertEqual(seen_timeouts[0][0], "deepseek")
+        self.assertEqual(seen_timeouts[1][0], "dashscope")
+        # Light fallback timeout must be <= remaining shared 3.5 s deadline (never 8 s!)
+        self.assertLessEqual(seen_timeouts[1][1], 3.5)
+
+    def test_p1_2_kept_content_handles_aspect_one_hesitations_and_english_self_correction(self):
+        # Aspectual "一下"/"一点"/"一遍" dropped during cleanup must NOT trigger number_lost
+        self.assertTrue(polish.kept_content("我去看一下这个文档，再改一点细节，检查一遍。", "我去看这个文档，改些细节，再检查。")["pass"])
+        # Spoken English hesitation "um" / "uh" / "ok" dropped, while uppercase "UE" dropped IS caught
+        self.assertTrue(polish.kept_content("um 这个功能明天 ok 就可以上线", "这个功能明天就可以上线。")["pass"])
+        self.assertFalse(polish.kept_content("明天把 UE 的渲染结果导出来", "明天把渲染结果导出来。")["pass"])
+        # English self-correction "POST 不对 PUT" -> "PUT" passes
+        self.assertTrue(polish.kept_content("接口用 POST 不对 PUT 来提交数据", "接口用 PUT 提交数据。")["pass"])
+        # Colloquial numbers and extra written notation ("plus", "minus", "underscore")
+        self.assertTrue(polish.kept_content("预算一万二，按 Command plus K，文件名用 foo underscore bar", "预算 12000，按 ⌘+K，文件名用 foo_bar。")["pass"])
+
+    def test_p1_7_cloud_verdict_allows_vocab_transliteration_si_units_and_filler_runs(self):
+        # Transliterated vocab term ("布兰德" -> "Blender") must NOT trigger script_swap
+        g1 = polish.guard("打开布兰德看模型", "打开 Blender 看模型。", allowed={"blender"}, cloud=True)
+        self.assertTrue(g1["pass"], g1)
+        # Spoken unit ("五兆" -> "5MB") must NOT trigger script_swap
+        g2 = polish.guard("文件大小五兆左右", "文件大小 5MB 左右。", cloud=True)
+        self.assertTrue(g2["pass"], g2)
+        # Heavy filler deletion must NOT falsely trigger chatty
+        g3 = polish.guard("然后我就是去那个看然后一下这个文档", "我去看一下这个文档。", cloud=True)
+        self.assertTrue(g3["pass"], g3)

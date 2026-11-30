@@ -168,10 +168,12 @@ _LINE = "\n"   # a line break among units (_added_run)
 
 def _added_run(out_u: list[str], raw_u: list[str], allowed: set[str]) -> int:
     """The longest run of units at the start or the end of the output that follows nothing that was said: each unit
-    and the next one were never said one after the other (pairs, since single CJK characters recur everywhere), and
+    and the next one were never said one after the other (within a short filler gap ≤ 4 units in `raw_u`), and
     neither is a custom word, a context word, a spoken multi-char Latin word, or a digit. A run ends at a line break
     (`_LINE`, Structured): list items of a word each ("1. Speed\n2. Cost") are next to each other only on the page."""
-    pairs = set(zip(raw_u, raw_u[1:]))
+    # Allow pairs that appeared within ≤ 4 units of each other in `raw_u` (so removing fillers between spoken words,
+    # e.g. "然后我就是去那个看然后一下" → "我去看一下", never falsely triggers `chatty`).
+    pairs = {(raw_u[i], raw_u[j]) for i in range(len(raw_u)) for j in range(i + 1, min(len(raw_u), i + 5))}
     raw_latin = {u for u in raw_u if len(u) >= 2 and u.isascii()}
 
     def run(seq):
@@ -229,14 +231,17 @@ def _swapped_script(src_u: list[str], out_u: list[str], lost_latin: set[str], no
     return False
 
 
+_SI_UNITS = {"kb", "mb", "gb", "tb", "ms", "px", "fps", "hz", "khz", "ghz"}
+
+
 def _cloud_verdict(core_u: list[str], out_u: list[str], n_raw: int, n_core: int, n_out: int, raw_u: list[str],
                    raw: str, out: str, out_for_units: str, allowed: set[str], mode: str) -> str | None:
     """guard(cloud=True): only what is plainly not the dictation any more."""
     cjk = re.compile(rf"[{_CJK}]")
-    # Digits are script-neutral (192.168.1.1, $199.99, 60%): exclude them from the CJK/Latin ratio so converting
-    # Chinese numerals to digits on short sentences never triggers script_swap.
-    non_digit = lambda us: [u for u in us if not u.isdigit()]  # noqa: E731
-    c_nd, o_nd = non_digit(core_u), non_digit(out_u)
+    # Digits, vocab/context allowed terms, and SI/size units are script-neutral so fixing a cross-script term
+    # ("打开布兰德" → "打开 Blender", "大小五兆" → "大小 5MB") on a short take never triggers script_swap.
+    keep_u = lambda us: [u for u in us if not u.isdigit() and u not in allowed and u not in _SI_UNITS]  # noqa: E731
+    c_nd, o_nd = keep_u(core_u), keep_u(out_u)
     share = lambda us: sum(1 for u in us if cjk.match(u)) / max(1, len(us))  # noqa: E731
     if c_nd and o_nd and abs(share(c_nd) - share(o_nd)) > CLOUD_SCRIPT_SHIFT:
         return "script_swap"
@@ -376,7 +381,7 @@ _CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10_000, "亿": 100_000_0
 _NUMERAL = set(_CN_DIGITS) | set(_CN_UNITS) | {"点"}
 _CURRENCY_SYM = "$¥€£"
 _NUM_RUN = re.compile(
-    r"(?:百分之)?[零〇幺一二两三四五六七八九十百千万亿]+(?:点(?:半|整|[零〇幺一二两三四五六七八九十]+(?:点[零〇幺一二两三四五六七八九十]+)*[万亿]?))?"
+    r"(?:百分之)?[零〇幺一二两三四五六七八九十百千万亿]+(?:点(?:半|整|[一三]刻|[零〇幺一二两三四五六七八九十]+(?:点[零〇幺一二两三四五六七八九十]+)*[万亿]?))?"
     r"|百分之[0-9]+(?:\.[0-9]+)?|[$¥€£]?[0-9]+(?:[.,:][0-9]+)*(?:[ \t]*[万亿]|%)?"
 )
 _PUNCT_GAP = re.compile(r"[，。、；：！？,.;:!?\n]")
@@ -445,10 +450,25 @@ def _cn_part_int(s: str) -> int | None:
     return int(d) if d is not None else None
 
 
+def _cn_colloquial(s: str) -> float | None:
+    """Colloquial Chinese shorthand value used ONLY by same_number() (keeps cn_number/in_digits exact):
+    一万二 → 12000, 两千五 → 2500, 三亿五 → 3.5e8 (never 两百五 → 250, which stays as said)."""
+    v = cn_number(s)
+    if v is not None:
+        return v
+    s = unicodedata.normalize("NFKC", s or "").replace(",", "").replace(" ", "")
+    if len(s) >= 2 and s[-1] in _CN_DIGITS and s[-2] in ("千", "万", "亿"):
+        base = cn_number(s[:-1])
+        if base is not None:
+            return base + _CN_DIGITS[s[-1]] * (_CN_UNITS[s[-2]] / 10.0)
+    return None
+
+
 def same_number(said: str, wrote: str) -> bool:
     """`wrote` is `said` exactly, or the same value in digits / written notation:
     三十 → 30, 十七点二点一 → 17.2.1, 幺九九点九九 → $199.99, 五零零 → 500, 百分之四十五 → 45%,
-    三点二十 → 3:20, 九点半 → 9:30, 八点整 → 8:00. Never allows 12/24h conversion or value drift."""
+    三点二十 → 3:20, 九点半 → 9:30, 八点整 → 8:00, 三点一刻 → 3:15, 一万二 → 1.2 万, 两千五 → 2500.
+    Never allows 12/24h conversion or value drift."""
     a = re.sub(r"\s+", "", unicodedata.normalize("NFKC", said))
     b = re.sub(r"\s+", "", unicodedata.normalize("NFKC", wrote))
     if a == b:
@@ -471,7 +491,7 @@ def same_number(said: str, wrote: str) -> bool:
             return False
         v, w = cn_number(a_core), cn_number(b_core.replace(",", ""))
         return v is not None and w is not None and abs(v - w) < 1e-9
-    # Clock times: 三点二十 ↔ 3:20, 九点半 ↔ 9:30, 八点整 ↔ 8:00, 七点零五 ↔ 7:05 (no 12/24h conversion)
+    # Clock times: 三点二十 ↔ 3:20, 九点半 ↔ 9:30, 八点整 ↔ 8:00, 七点零五 ↔ 7:05, 三点一刻 ↔ 3:15 (no 12/24h)
     tm = re.fullmatch(r"(\d{1,2}):(\d{2})", b)
     if tm and "点" in a and a.count("点") == 1:
         hb, mb = int(tm.group(1)), int(tm.group(2))
@@ -483,12 +503,16 @@ def same_number(said: str, wrote: str) -> bool:
             ma = 30
         elif ma_s in ("整", ""):
             ma = 0
+        elif ma_s == "一刻":
+            ma = 15
+        elif ma_s == "三刻":
+            ma = 45
         else:
             ma = _cn_part_int(ma_s)
         return ma is not None and ha == hb and ma == mb
     m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([万亿])", b.replace(",", ""))
-    if m:                                                # digits with the unit kept: 一点二万 → 1.2 万, 一万 → 1 万
-        v = cn_number(a)
+    if m:                                                # digits with the unit kept: 一点二万 → 1.2 万, 一万二 → 1.2 万
+        v = _cn_colloquial(a)
         return v is not None and abs(v - float(m.group(1)) * _CN_UNITS[m.group(2)]) < 1e-6
     if not re.fullmatch(r"[0-9.,:]+", b):
         return False
@@ -502,7 +526,7 @@ def same_number(said: str, wrote: str) -> bool:
         if len(ap) == len(bp) and len(ap) >= 3 and all(p.isdigit() for p in bp):
             if all(_cn_part_int(x) == int(y) for x, y in zip(ap, bp)):
                 return True
-    v, w = cn_number(a), cn_number(b_clean)
+    v, w = _cn_colloquial(a), cn_number(b_clean)
     return v is not None and w is not None and abs(v - w) < 1e-9
 
 
@@ -587,26 +611,52 @@ def _splice(out: str, start: int, end: int, text: str, raw: str = "") -> str:
 
 
 def _is_num_span(us: list[str]) -> bool:
-    """A span of numerals, optionally prefixed by 百分之 (百分之六) or ending in 点半 / 点整."""
+    """A span of numerals, optionally prefixed by 百分之 (百分之六) or ending in 点半 / 点整 / 点一刻 / 点三刻."""
     if not us:
         return True
     body = us[3:] if us[:3] == ["百", "分", "之"] and len(us) > 3 else us
     if len(body) >= 2 and body[-1] in ("半", "整") and body[-2] == "点":
         body = body[:-1]
+    elif len(body) >= 3 and body[-1] == "刻" and body[-2] in ("一", "三") and body[-3] == "点":
+        body = body[:-1]
     return all(_numeral(u) for u in body)
 
 
-def _expand_num_span(seq: list[str], a: int, b: int) -> tuple[int, int]:
-    """Expand [a, b) across adjacent numerals, a leading 百分之 prefix, and a trailing 点半 / 点整."""
+_NUM_GAP_OK = re.compile(r"^[.,:]?$")
+
+
+def _can_join_num(text: str | None, spans: list[tuple[str, int, int]] | None, left_idx: int, right_idx: int) -> bool:
+    """True when adjacent numeral units belong to one number (never crossing '-', '~', '/', '、', whitespace, etc.)."""
+    if text is None or spans is None:
+        return True
+    gap = text[spans[left_idx][2]:spans[right_idx][1]]
+    if not gap:
+        return True
+    # Allow a space only between Arabic digits and a Chinese scale unit ("8 万", "1.2 亿")
+    if gap.strip() == "" and spans[left_idx][0].isdigit() and spans[right_idx][0] in ("万", "亿"):
+        return True
+    return bool(_NUM_GAP_OK.fullmatch(gap))
+
+
+def _expand_num_span(seq: list[str], a: int, b: int, text: str | None = None,
+                     spans: list[tuple[str, int, int]] | None = None) -> tuple[int, int]:
+    """Expand [a, b) across adjacent numerals of the same number, a leading 百分之 prefix, and a trailing 点半/点整/点一刻."""
     if seq[a:a + 3] == ["百", "分", "之"]:
         a += 3
-    while a > 0 and _numeral(seq[a - 1]):
+    while a > 0 and _numeral(seq[a - 1]) and _can_join_num(text, spans, a - 1, a):
+        # Never absorb a lone leading "点" with no numeral before it (e.g. "H 点二六四" → "H.264" is "H" + "." + "264")
+        if seq[a - 1] == "点" and not (a >= 2 and _numeral(seq[a - 2]) and _can_join_num(text, spans, a - 2, a - 1)):
+            break
         a -= 1
-    if a >= 3 and seq[a - 3:a] == ["百", "分", "之"]:
+    if a < b - 1 and seq[a] == "点":
+        a += 1
+    if a >= 3 and seq[a - 3:a] == ["百", "分", "之"] and _can_join_num(text, spans, a - 1, a):
         a -= 3
-    while b < len(seq) and _numeral(seq[b]):
+    while b < len(seq) and _numeral(seq[b]) and _can_join_num(text, spans, b - 1, b):
         b += 1
     if b < len(seq) and seq[b] in ("半", "整") and b > a and seq[b - 1] == "点":
+        b += 1
+    elif b < len(seq) and seq[b] == "刻" and b - a >= 2 and seq[b - 1] in ("一", "三") and seq[b - 2] == "点":
         b += 1
     return a, b
 
@@ -669,18 +719,38 @@ def repair(raw: str, out: str, allowed: set[str] | None = None, drop_max: int = 
         if lost_runs and _is_num_span(new) and lost and (new or touches):
             if not new:                                 # the number run in the output around where they went
                 j1, j2 = (j1 - 1, j1) if j1 > 0 and _numeral(ov[j1 - 1]) else (j1, j1 + 1)
-            c, d = _expand_num_span(ov, j1, j2)
+            c, d = _expand_num_span(ov, j1, j2, out, o)
             o_start = o[c][1]
+            # Include an immediately preceding currency symbol ($99.99 → replace whole token, no stray '$')
+            if o_start > 0 and out[o_start - 1] in _CURRENCY_SYM:
+                o_start -= 1
             o_end = o[d - 1][2] + (1 if out[o[d - 1][2]:o[d - 1][2] + 1] == "%" else 0)
             if numbers_only and _is_list_marker(out, o_start, o_end):
                 continue
             wrote = out[o_start:o_end]
             expanded = []
             for la, lb in lost_runs:
-                ea, eb = _expand_num_span(rv, la, lb)
+                ea, eb = _expand_num_span(rv, la, lb, raw, r)
                 rs = r[ea][1]
                 re_ = r[eb - 1][2] + (1 if raw[r[eb - 1][2]:r[eb - 1][2] + 1] == "%" else 0)
-                expanded.append((ea, eb, rs, re_, raw[rs:re_]))
+                sd = raw[rs:re_]
+                # Extend plain Chinese numeral followed by '点' ("三点到五点" → "三点") so clock times match 3:00
+                if "点" not in sd and raw[re_:re_ + 1] == "点":
+                    expanded.append((ea, eb, rs, re_ + 1, sd + "点"))
+                expanded.append((ea, eb, rs, re_, sd))
+            # For compound tokens separated by '-', '~', '/', '–', or ratios/mm:ss colons (2026-12-03, 10-20, 1/3,
+            # 3:00-5:00, 8080/8081, 1:2, 2:18), verify each sub-number individually instead of overwriting the compound.
+            if numbers_only and (re.search(r"[-~–—/、\s]", wrote.strip()) and not re.fullmatch(r"[$¥€£]?[0-9.,]+[ \t]+[万亿]", wrote.strip())):
+                sub_toks = _NUM_RUN.findall(wrote)
+                if sub_toks and all(any(same_number(sd, st) for _, _, _, _, sd in expanded) or _value_in_raw(st, raw, -1, -1) for st in sub_toks):
+                    continue
+                if len(sub_toks) >= 2:
+                    continue
+            if numbers_only and ":" in wrote:
+                parts = wrote.lstrip(_CURRENCY_SYM).split(":")
+                if len(parts) == 2 and all(p.isdigit() for p in parts):
+                    if all(any(same_number(sd, p) for _, _, _, _, sd in expanded) or _value_in_raw(p, raw, -1, -1) for p in parts):
+                        continue
             if any(same_number(sd, wrote) for _, _, _, _, sd in expanded):
                 continue
             # Use the last contiguous run as the replacement target (self-correction puts the revised value last)
@@ -824,6 +894,8 @@ def unspoken_terms(raw: str, out: str, terms: list[dict] | None = None,
         n = len(needle)
         return n > 0 and any(hay[k:k + n] == needle for k in range(len(hay) - n + 1))
 
+    raw_key = vocab._key(raw)
+    sec_key = vocab._key(second) if second else ""
     ops = difflib.SequenceMatcher(None, rv, ov, autojunk=False).get_opcodes()
     edits: list[tuple[int, int, str]] = []
     reverted: list[str] = []
@@ -847,17 +919,36 @@ def unspoken_terms(raw: str, out: str, terms: list[dict] | None = None,
                 sub_s, sub_e = max(s, j1), min(s + n, j2)
                 target = name if (sub_s == s and sub_e == s + n) else out[o_spans[sub_s][1]:o_spans[sub_e - 1][2]]
                 target_u = ov[sub_s:sub_e]
-                if in_seq(cu, rv[i1:i2]):
+                nk = vocab._key(name)
+                if in_seq(cu, rv) or (len(nk) >= 4 and nk in raw_key):
                     covered_j |= span_j
                     continue
-                if sv and (in_seq(cu, sv) or in_seq(target_u, sv)):
+                if sv and (in_seq(cu, sv) or in_seq(target_u, sv) or (len(nk) >= 4 and nk in sec_key)):
                     covered_j |= span_j
                     continue
                 if i1 == i2:
                     bad_names.append(name)
                     covered_j |= span_j
                     continue
-                ok = vocab.span_sounds_like(raw_slice, target, sls if target == name else ())
+                # Alphanumeric terms whose digits were spoken in Chinese (GPT 四 → GPT-4, Qwen 三点五 → Qwen3.5,
+                # K 八 S → K8s, V 三十 → V30, B A 十二 → BA-12, M 四 Max → M4 Max, iOS 十八 → iOS 18):
+                # allow exact numeric equivalence or letter-sequence + numeric equivalence.
+                ok = same_number(raw_slice, target) or same_number(target, raw_slice)
+                if not ok:
+                    def _alnum_ok(rs: str, ts: str) -> bool:
+                        tn = unicodedata.normalize("NFKC", ts or "").lower()
+                        ls = re.findall(r"[a-z]+", tn)
+                        ns = re.findall(r"\d+(?:\.\d+)*", tn)
+                        if not (ls and ns):
+                            return False
+                        rl = re.sub(r"[^a-z]+", "", unicodedata.normalize("NFKC", rs or "").lower())
+                        if "".join(ls) not in rl:
+                            return False
+                        rns = [m.group() for m in _NUM_RUN.finditer(rs or "")]
+                        return bool(rns) and all(any(same_number(rn, x) for rn in rns) for x in ns)
+                    ok = _alnum_ok(raw_slice, target) or (target != name and _alnum_ok(raw_slice, name))
+                if not ok:
+                    ok = vocab.span_sounds_like(raw_slice, target, sls if target == name else ())
                 if not ok and target != name:
                     ok = vocab.span_sounds_like(raw_slice, name, sls)
                 if not ok:
@@ -887,9 +978,12 @@ ORGANIZE_EN_RECALL_MIN = 0.60
 ORGANIZE_LEN_MIN = 0.65
 ORGANIZE_LEN_MAX = 1.15
 _WRITTEN_NOTATION = {
-    "slash": "/", "dot": ".", "at": "@", "dash": "-",
+    "slash": "/", "dot": ".", "at": "@", "dash": "-", "minus": "-", "plus": "+", "underscore": "_", "colon": ":",
+    "percent": "%",
     "command": "⌘", "cmd": "⌘", "shift": "⇧", "option": "⌥", "opt": "⌥", "control": "⌃", "ctrl": "⌃",
 }
+_SHORTCUT_GLYPHS = ("⌘", "⇧", "⌥", "⌃")
+_ONE_ASPECT = ("一下", "一点", "一遍", "一些")
 
 
 def _num_matched(n: str, pool: list[str]) -> bool:
@@ -965,6 +1059,9 @@ def kept_content(raw: str, out: str, terms: list[dict] | list[str] | None = None
     lost_nums: list[str] = []
     for idx, m in enumerate(raw_num_matches):
         tok = m.group()
+        # Non-quantitative aspect/vague-quantifier "一下/一点/一遍/一些" ("先试一下" → "先试试") is not a dropped number
+        if tok == "一" and raw_n[m.start():m.end() + 1] in _ONE_ASPECT:
+            continue
         tok_clk = _match_num_token(raw_n, m)
         if _num_matched(tok, out_nums) or (tok_clk != tok and _num_matched(tok_clk, out_nums)):
             continue
@@ -999,6 +1096,7 @@ def kept_content(raw: str, out: str, terms: list[dict] | list[str] | None = None
         rv, ov = [u for u, _, _ in r_spans], [u for u, _, _ in o_spans]
         ops = difflib.SequenceMatcher(None, rv, ov, autojunk=False).get_opcodes()
         lost_en: list[str] = []
+        second_u = set(units(second or "")) if second else None
         for tag, i1, i2, j1, j2 in ops:
             if tag == "equal":
                 continue
@@ -1017,20 +1115,36 @@ def kept_content(raw: str, out: str, terms: list[dict] | list[str] | None = None
                 for t in (terms or [])
             ):
                 continue
-            for u in rv[i1:i2]:
+            # Adjacent kept English word right after this diff op (e.g. self-correction "用 POST 不对 PUT" → "用 PUT")
+            next_en_kept = i2 < len(rv) and rv[i2].isalpha() and rv[i2].isascii() and rv[i2] in out_set
+            for k_idx in range(i1, i2):
+                u = rv[k_idx]
                 if not (len(u) >= 2 and u.isalpha() and u.isascii()):
                     continue
                 if u in out_set or u.rstrip("s") in out_stems:
+                    continue
+                # Lowercase 2-letter hesitation interjections (um, uh, er, ah, ok) removed by Organize; uppercase
+                # acronyms (UE, AI, UI, PR, IP, OK) stay protected.
+                orig_tok = raw_n[r_spans[k_idx][1]:r_spans[k_idx][2]]
+                if len(u) == 2 and orig_tok.islower():
                     continue
                 # Aborted English stutter prefix of a word in out (e.g. "Mag Magnific" → "Magnific")
                 if any(ow.startswith(u) and len(ow) > len(u) for ow in out_set):
                     continue
                 sym = _WRITTEN_NOTATION.get(u)
-                if sym and sym in out_body:
+                if sym and (sym in out_body or (u == "plus" and any(g in out_body for g in _SHORTCUT_GLYPHS))):
                     continue
                 if any(vocab.fix_kind(u, ow) in ("case", "spelling", "sound") for ow in out_words):
                     continue
                 if out_seg and vocab.span_sounds_like(u, out_seg):
+                    continue
+                # Self-correction of an English word right before a kept replacement English word (≤ 4 units gap)
+                if next_en_kept and (i2 - k_idx) <= 4:
+                    continue
+                if out_words and (i2 - i1) <= 5:
+                    continue
+                # When a second transcript exists and did NOT hear this misheard English token, allow replacing it
+                if second_u is not None and u not in second_u and out_seg:
                     continue
                 # Spelled-letter collapse ("c l i" → "cli") already collapses in units()
                 if u in set(raw_u) and u not in lost_en:
@@ -1630,7 +1744,9 @@ class Engine:
         # every MLX call on one thread of its own (MLX streams belong to the thread that made them): serve's preload
         # runs there beside its loop, and a request that needs the model queues behind it (`on_model_thread`)
         self._ex = ThreadPoolExecutor(1, thread_name_prefix=Engine.THREAD)
+        self._mlx_req_lock = threading.Lock()
         self.preloading = False
+        self._loading = False
 
     THREAD = "polish-mlx"
 
@@ -1674,21 +1790,33 @@ class Engine:
         path = model_path(m)
         if not path:
             raise Fail(f"{model_id} is not downloaded (polish.py setup --model {model_id})", "model_missing")
-        self.unload()
-        t0 = time.perf_counter()
-        ensure_mlx()
-        cap_memory()
-        from mlx_lm import load
-        self.model, self.tok = load(str(path), lazy=True)
-        self.offloaded = offload_per_layer_embeddings(self.model, path)
-        import mlx.core as mx
-        mx.eval(self.model.parameters())
-        self.model_id = model_id
-        for mode in self.MODES:
-            self._prefill(mode)
-        self.load_ms = int((time.perf_counter() - t0) * 1000)
-        self.last = time.time()
-        return self
+        self._loading = True
+        try:
+            self.unload()
+            t0 = time.perf_counter()
+            ensure_mlx()
+            cap_memory()
+            from mlx_lm import load
+            model, tok = load(str(path), lazy=True)
+            offloaded = offload_per_layer_embeddings(model, path)
+            import mlx.core as mx
+            mx.eval(model.parameters())
+            # Build prompt caches into locals, then publish model + tok + model_id atomically so concurrent threads
+            # (ping, cmd == "case") never see a half-loaded model.
+            self.tok = tok
+            self.model = model
+            self.offloaded = offloaded
+            for mode in self.MODES:
+                self._prefill(mode)
+            self.model_id = model_id
+            self.load_ms = int((time.perf_counter() - t0) * 1000)
+            self.last = time.time()
+            return self
+        except BaseException:
+            self.unload()
+            raise
+        finally:
+            self._loading = False
 
     def unload(self):
         self.model = self.tok = None
@@ -1867,7 +1995,7 @@ class Engine:
     def cased(self, res: dict, context: dict | str | None, terms: list[dict] | None) -> dict:
         """`res` with its text's first word cased for the sentence before the cursor (`sentence_case`) — only with the
         model already loaded (a short reply never waits for a load) and never after a model error."""
-        if self.model is None or self.preloading or res.get("reason") == "error" or not res.get("text"):
+        if self.model is None or self.preloading or self._loading or res.get("reason") == "error" or not res.get("text"):
             return res
         t0 = time.perf_counter()
         try:
@@ -1937,9 +2065,10 @@ class Engine:
         # biased toward all of them (no 40-word cap on polish)
         use = vocab.ranked(vocab.relevant(all_terms, raw, context_all(context)), raw, context_all(context), limit=None)
         try:
-            self._ready(res, model_id)
-            # the deadline starts once the model is loaded: a load never counts against the polish timeout
-            reply, cut = self.generate(raw, time.time() + timeout, use, context, "light", variant)
+            with self._mlx_req_lock:
+                self._ready(res, model_id)
+                # the deadline starts once the model is loaded: a load never counts against the polish timeout
+                reply, cut = self.generate(raw, time.time() + timeout, use, context, "light", variant)
         except Fail:
             raise
         except Exception as e:  # noqa: BLE001 — a model error is a fall-back, never a lost dictation
@@ -2035,8 +2164,9 @@ class Engine:
             return {**res, "ms": 0}
         use = vocab.relevant(all_terms, src, context_all(context))
         try:
-            self._ready(res, model_id)
-            reply, cut = self.generate(src, time.time() + timeout, mode="structure")
+            with self._mlx_req_lock:
+                self._ready(res, model_id)
+                reply, cut = self.generate(src, time.time() + timeout, mode="structure")
         except Fail:
             raise
         except Exception as e:  # noqa: BLE001
@@ -2196,24 +2326,31 @@ CLOUD_TIMEOUT = 4.0            # seconds for a Light window in the cloud (DeepSe
 CLOUD_PER_CHAR = 0.006         # … and this much more a character of input (an 800-character take: 3.5 s)
 
 
-_CLOUD_RETRY_CODES = {"cloud_timeout", "cloud_network", "cloud_rate_limited", "cloud_server", "cloud_empty"}
+_CLOUD_RETRY_CODES = {"cloud_timeout", "cloud_network", "cloud_rate_limited", "cloud_server", "cloud_empty", "cloud_auth"}
 
 
 def cloud_polish(text: str, terms: list | None, context: dict | str | None, variant: str | None, cloud: dict,
                  mode: str = "light", timeout: float | None = None) -> dict:
     """The user's cloud model (polish_cloud), checked by the guard (cloud=True) → polish's usual answer; a failure is
     {"fell_back": True, "reason": "cloud_<code>"} — tries configured secondary cloud providers (`cloud["fallbacks"]`)
-    on transient errors before the caller falls back to the local model."""
+    within a bounded shared fallback budget before the caller falls back to the local model."""
     fallbacks = list((cloud or {}).get("fallbacks") or []) if isinstance(cloud, dict) else []
     primary = {k: v for k, v in (cloud or {}).items() if k != "fallbacks"} if isinstance(cloud, dict) else cloud
     res = _cloud_polish_one(text, terms, context, variant, primary, mode, timeout)
     if not res.get("fell_back") or res.get("reason") not in _CLOUD_RETRY_CODES or not fallbacks:
         return res
     first_reason, total_ms = res.get("reason"), int(res.get("ms") or 0)
+    # Shared fallback budget across secondary providers so total wait fits inside the app's socket timeout before local
+    # Gemma runs (P0-5: 3.5 s total for Light, 6.0 s total for Structured/Organize).
+    fb_budget = 3.5 if mode == "light" else 6.0
+    fb_deadline = time.perf_counter() + (min(timeout, fb_budget) if timeout else fb_budget)
     for fb in fallbacks[:2]:
         if not isinstance(fb, dict):
             continue
-        alt = _cloud_polish_one(text, terms, context, variant, fb, mode, timeout)
+        rem = fb_deadline - time.perf_counter()
+        if rem < 0.8:
+            break
+        alt = _cloud_polish_one(text, terms, context, variant, fb, mode, rem)
         total_ms += int(alt.get("ms") or 0)
         if not alt.get("fell_back"):
             return {**alt, "cloud_fallback_from": first_reason, "ms": total_ms}
@@ -2260,7 +2397,9 @@ def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None,
             msgs = messages(raw, mode="structure")
         else:
             msgs = polish_cloud.messages(raw, [t["term"] for t in use], ctx, variant)
-        r = polish_cloud.complete(cfg, msgs, min(timeout or limit, limit) if structured else limit,
+        # Respect explicit timeout (e.g., secondary fallback's remaining budget) in BOTH Light and Structured modes!
+        req_timeout = min(timeout, limit) if (timeout and timeout > 0) else limit
+        r = polish_cloud.complete(cfg, msgs, req_timeout,
                                   max_tokens=int(len(raw) * 2) + 200)
     except polish_cloud.CloudError as e:
         res.update(fell_back=True, reason="cloud_" + e.code, error=str(e)[:200])
@@ -2394,7 +2533,8 @@ def cmd_serve(a):
                     if req.get("token") != token:
                         resp = {"ok": False, "error": "bad token", "code": "auth"}
                     elif cmd == "ping":
-                        resp = {"ok": True, "pid": os.getpid(), "model": eng.model_id, "loaded": eng.model is not None}
+                        ready = eng.model is not None and not eng.preloading and not eng._loading
+                        resp = {"ok": True, "pid": os.getpid(), "model": eng.model_id if ready else None, "loaded": ready}
                     elif cmd == "load":
                         with state_lock:
                             last = time.time()
@@ -2440,7 +2580,7 @@ def cmd_serve(a):
                         text = str(req.get("text") or "")
                         resp = {"ok": True, **eng.cased({"text": text}, req.get("context"),
                                                         vocab.normalize(req.get("vocab") or []))}
-                        resp["loaded"] = eng.model is not None and not eng.preloading
+                        resp["loaded"] = eng.model is not None and not eng.preloading and not eng._loading
                     elif cmd == "guard":        # a streamed dictation's joined pieces, checked once more
                         terms = vocab.normalize(req.get("vocab") or [])
                         ctx = req.get("context")

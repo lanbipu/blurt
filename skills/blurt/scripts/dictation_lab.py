@@ -71,6 +71,7 @@ Storage: $BLURT_HOME/dictation/lab/cases/<id>/ {audio.wav, case.json, runs.jsonl
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
@@ -512,7 +513,7 @@ def _cloud_v2_config() -> dict | None:
     base_url = str(svc.get("base_url") or "")
     if not base_url and preset == "dashscope" and svc.get("region") == "global":
         base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
-    proto = "anthropic" if "anthropic" in preset else ""
+    proto = str(svc.get("protocol") or ("anthropic" if "anthropic" in preset else ""))
     return {"provider": preset, "service_id": svc.get("id"), "base_url": base_url, "model": model, "protocol": proto}
 
 
@@ -1021,10 +1022,14 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
                     p = Path(td) / f"w{len(windows)}.wav"
                     write_samples(p, x[ms_[0]["a"]:ms_[-1]["b"]])
                     prior = join_pieces([q["raw"] for q in windows], [q["pause_after"] for q in windows])[-200:]
+                    g_req = next(((segs[i].get("asr_req") or {}) for i in g
+                                  if i < len(segs) and isinstance(segs[i], dict) and segs[i].get("asr_req")), {})
+                    g_lang = cfg.get("language") or g_req.get("language")
+                    g_extra = {**extra, **({"app": g_req["app"]} if isinstance(backend, Servers) and not extra.get("app") and g_req.get("app") else {})}
                     t1 = time.perf_counter()
                     try:
-                        r = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), prior, cfg.get("language"),
-                                        **extra)
+                        r = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), prior, g_lang,
+                                        **g_extra)
                         t = (r.get("text") or "").strip()
                         # an answer that lost what the pieces heard (a language half): the pieces' text, as the app
                         w["lost"] = stitch.rehear_loss(said, t) if t else None
@@ -1046,11 +1051,14 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
                            and (sec_opt == "whole" or (explicit_second and hasattr(backend, "asr_second"))
                                 or hasattr(backend, "second")))
         if want_second:
+            case_req = next(((s.get("asr_req") or {}) for s in segs if isinstance(s, dict) and s.get("asr_req")), {})
+            sec_lang = cfg.get("language") or case_req.get("language")
+            sec_extra = {**extra, **({"app": case_req["app"]} if isinstance(backend, Servers) and not extra.get("app") and case_req.get("app") else {})}
             if sec_opt == "whole":
                 p = Path(td) / "second_whole.wav"
                 write_samples(p, x)
                 t1 = time.perf_counter()
-                r2 = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), "", cfg.get("language"), **extra)
+                r2 = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), "", sec_lang, **sec_extra)
                 second_ms += int((time.perf_counter() - t1) * 1000)
                 seconds = [(r2.get("text") or "").strip()]
             else:
@@ -1063,10 +1071,10 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
                     write_samples(p, x[max(0, a):min(len(x), b)])
                     t1 = time.perf_counter()
                     if isinstance(sec_opt, str) and sec_opt != "apple":
-                        r2 = backend.asr_second(p, sec_opt, bool(cfg.get("vocab")), cfg.get("language"), **extra)
+                        r2 = backend.asr_second(p, sec_opt, bool(cfg.get("vocab")), sec_lang, **sec_extra)
                         seconds.append((r2.get("text") or "").strip())
                     else:
-                        seconds.append(backend.second(p, cfg.get("language")))
+                        seconds.append(backend.second(p, sec_lang))
                     second_ms += int((time.perf_counter() - t1) * 1000)
                 if cfg.get("mode") == "whole" and len(spans) > 1:
                     seconds = [join_pieces(seconds, [g_.get("pause_after") for g_ in segs])]
@@ -2088,7 +2096,7 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
                 if prev_ts is not None and 0 < (cur_ts - prev_ts).total_seconds() <= 15:
                     quick_resay += 1
                 prev_ts = cur_ts
-            except ValueError:
+            except (ValueError, TypeError):
                 pass
 
     def lat_summary(xs: list[int]) -> dict:
@@ -2182,7 +2190,7 @@ def render_blind_ab_html(items: list[dict], label_a: str, label_b: str, seed: in
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>Blurt Blind A/B ({label_a} vs {label_b})</title>
+<title>Blurt Blind A/B ({html.escape(label_a)} vs {html.escape(label_b)})</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; max-width: 1120px; margin: 24px auto; padding: 0 20px 60px; color: #1d1d1f; background: #f5f5f7; }}
   h1 {{ font-size: 22px; margin: 0 0 6px; }}
@@ -2251,7 +2259,7 @@ function render() {{
     const pctB = decided ? Math.round(s.b * 1000 / decided) / 10 : 0;
     const pctAllB = s.voted ? Math.round(s.b * 1000 / s.voted) / 10 : 0;
     rb.className = "reveal-box show";
-    rb.innerHTML = `<strong>揭晓结果</strong>：${{DATA.label_a}} 胜 <b>${{s.a}}</b>，${{DATA.label_b}} 胜 <b>${{s.b}}</b>，平局 <b>${{s.tie}}</b>（未平局中 ${{DATA.label_b}} 占 <b>${{pctB}}%</b>，全部已选中占 <b>${{pctAllB}}%</b>）。<br>丢内容标记：${{DATA.label_a}} = <b>${{s.dropA}}</b>，${{DATA.label_b}} = <b>${{s.dropB}}</b>。`;
+    rb.innerHTML = `<strong>揭晓结果</strong>：${{esc(DATA.label_a)}} 胜 <b>${{s.a}}</b>，${{esc(DATA.label_b)}} 胜 <b>${{s.b}}</b>，平局 <b>${{s.tie}}</b>（未平局中 ${{esc(DATA.label_b)}} 占 <b>${{pctB}}%</b>，全部已选中占 <b>${{pctAllB}}%</b>）。<br>丢内容标记：${{esc(DATA.label_a)}} = <b>${{s.dropA}}</b>，${{esc(DATA.label_b)}} = <b>${{s.dropB}}</b>。`;
   }} else {{
     rb.className = "reveal-box";
   }}
@@ -2264,10 +2272,10 @@ function render() {{
     const leftTag = revealed ? (c.left_is === "a" ? DATA.label_a : DATA.label_b) : "Left";
     const rightTag = revealed ? (c.left_is === "a" ? DATA.label_b : DATA.label_a) : "Right";
     el.innerHTML = `
-      <div class="meta"><strong>#${{c.idx}}</strong> <code>${{c.id}}</code> ${{c.tags.map(t => `<span class="tag">${{t}}</span>`).join("")}} ${{c.same ? '<span class="tag">两边完全相同</span>' : ''}}</div>
+      <div class="meta"><strong>#${{c.idx}}</strong> <code>${{esc(c.id)}}</code> ${{c.tags.map(t => `<span class="tag">${{esc(t)}}</span>`).join("")}} ${{c.same ? '<span class="tag">两边完全相同</span>' : ''}}</div>
       <div class="cols">
-        <div class="pane ${{v.pick === 'left' ? 'chosen' : ''}}"><h3><span>${{leftTag}}</span></h3>${{esc(c.left)}}</div>
-        <div class="pane ${{v.pick === 'right' ? 'chosen' : ''}}"><h3><span>${{rightTag}}</span></h3>${{esc(c.right)}}</div>
+        <div class="pane ${{v.pick === 'left' ? 'chosen' : ''}}"><h3><span>${{esc(leftTag)}}</span></h3>${{esc(c.left)}}</div>
+        <div class="pane ${{v.pick === 'right' ? 'chosen' : ''}}"><h3><span>${{esc(rightTag)}}</span></h3>${{esc(c.right)}}</div>
       </div>
       <div class="controls">
         <button data-p="left" class="${{v.pick === 'left' ? 'active' : ''}}">选 Left</button>
@@ -2290,7 +2298,7 @@ function render() {{
   }}
 }}
 
-function esc(s) {{ return String(s || "").replace(/[&<>]/g, m => ({{'&':'&amp;','<':'&lt;','>':'&gt;'}}[m])); }}
+function esc(s) {{ return String(s || "").replace(/[&<>"']/g, m => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[m])); }}
 
 document.getElementById("btn-reveal").onclick = () => {{ revealed = !revealed; render(); }};
 document.getElementById("btn-reset").onclick = () => {{ if (confirm("清空本地投票记录？")) {{ votes = {{}}; save(); }} }};

@@ -198,14 +198,18 @@ def ranked(terms: list[dict], raw: str = "", context: str = "", limit: int | Non
             s += 3
         if k in low_ctx or any(sl.lower() in low_ctx for sl in t["sounds_like"]):
             s += 2
+        hits = int(t.get("hits") or 0)
+        # Coarse frequency bucket: proven frequently-used terms (e.g. default Claude with 50+ hits) stay at the front
+        # of Qwen3-ASR's 64-term prompt instead of being buried behind zero-hit manual additions, while coarse buckets
+        # prevent per-dictation prompt churn (v0.9 stability rule).
+        freq = 2 if hits >= 5 else (1 if hits >= 1 else 0)
         src = {"manual": 2, "learned": 1}.get(t.get("source"), 0)
-        return (-s, -src, -t.get("hits", 0))
+        return (-s, -freq, -src, -hits)
 
-    # which terms make the cut: relevance, then whose, then use; their order in the prompt: the same without the hit
-    # counts (a name order), so the request doesn't change every time a word is used — the app and the Dictation Lab
-    # send the same terms in the same order (v0.9 dogfood: the order alone moved the language tag)
+    # which terms make the cut: relevance, then frequency tier, then source, then exact hits; their order in the prompt
+    # uses only the coarse tiers + name order so individual hit increments don't churn prompt order between takes.
     chosen = sorted(terms, key=score)[:limit] if limit is not None else list(terms)
-    return sorted(chosen, key=lambda t: (score(t)[:2], t["term"].casefold(), t["term"]))
+    return sorted(chosen, key=lambda t: (score(t)[:3], t["term"].casefold(), t["term"]))
 
 
 def relevant(terms: list[dict], raw: str = "", context: str = "") -> list[dict]:
@@ -539,7 +543,8 @@ def sounds_like_term(heard: str, term: str) -> bool:
         return p1 == q1 or sim(p1, q1) >= 0.7
     p1 = _phonetic(heard, cross=True)
     cands = [_phonetic(term, cross=True)]
-    if term.isalpha() and term.isupper() and 2 <= len(term) <= 5:
+    cjk_n = len(_CJK_RE.findall(heard))
+    if term.isalpha() and term.isupper() and 2 <= len(term) <= 5 and cjk_n >= 2:
         cands.append(_phonetic(term, acronym=True, cross=True))
     best_r = max(sim(p1, q) for q in cands)
     best_s = max(sim(sk(p1), sk(q)) for q in cands)
@@ -785,10 +790,23 @@ def add_terms(terms: list[str | dict], *, rename: dict[str, str] | None = None,
             old_s, new_s = old.strip(), new.strip()
             if not old_s or not new_s or old_s == new_s:
                 continue
-            for r in rows:
-                if r.get("term") == old_s:
-                    r["term"] = new_s
-                    renamed.append(f"{old_s}→{new_s}")
+            src_row = next((r for r in rows if r.get("term") == old_s), None)
+            if src_row is None:
+                continue
+            dst_row = next((r for r in rows if r is not src_row and str(r.get("term") or "").lower() == new_s.lower()), None)
+            if dst_row is not None:
+                dst_row["term"] = new_s
+                dst_row["hits"] = int(dst_row.get("hits") or 0) + int(src_row.get("hits") or 0)
+                if src_row.get("state") == "active":
+                    dst_row["state"] = "active"
+                sl = dst_row.setdefault("sounds_like", [])
+                for s in src_row.get("sounds_like") or []:
+                    if s and s.lower() not in {x.lower() for x in sl} and s.lower() != new_s.lower():
+                        sl.append(s)
+                rows.remove(src_row)
+            else:
+                src_row["term"] = new_s
+            renamed.append(f"{old_s}→{new_s}")
     by_low = {str(r.get("term") or "").lower(): r for r in rows}
     for item in terms:
         if isinstance(item, str):

@@ -139,7 +139,10 @@ enum CloudStore {
         emit(["event": "cloud_service", "action": "remove", "service": svc.id])
     }
 
-    static func invalidateKeys() { lock.lock(); keyed = [:]; lock.unlock() }
+    static func invalidateKeys() {
+        lock.lock(); keyed = [:]; lock.unlock()
+        Key.invalidateCache()
+    }
 
     static func didChange() {
         DispatchQueue.main.async { NotificationCenter.default.post(name: changed, object: nil) }
@@ -221,19 +224,23 @@ enum CloudStore {
         guard case .cloud(let id, let model) = route(job), let s = setup.service(id), let k = key(s), !model.isEmpty else { return nil }
         var p = payload(s, model: model, key: k)
         if job == .polish {
-            let fbs = fallbackPayloads(.polish, excluding: id)
+            let fbs = fallbackPayloads(.polish, excluding: id, primaryEndpoint: "\(s.effectiveBaseURL)|\(model)")
             if !fbs.isEmpty { p["fallbacks"] = fbs }
         }
         return p
     }
 
-    static func fallbackPayloads(_ job: CloudJob, excluding primaryID: String) -> [[String: Any]] {
+    static func fallbackPayloads(_ job: CloudJob, excluding primaryID: String, primaryEndpoint: String? = nil) -> [[String: Any]] {
         var out: [[String: Any]] = []
         var seen: Set<String> = [primaryID]
+        var seenEndpoints: Set<String> = primaryEndpoint.map { [$0] } ?? []
         for o in CuratedModels.list.options(job) {
             guard let s = connected.first(where: { !seen.contains($0.id) && o.runs(on: $0) }),
                   let k = key(s), !o.model.isEmpty else { continue }
+            let ep = "\(s.effectiveBaseURL)|\(o.model)"
+            guard !seenEndpoints.contains(ep) else { continue }
             seen.insert(s.id)
+            seenEndpoints.insert(ep)
             out.append(payload(s, model: o.model, key: k))
         }
         return out
@@ -261,6 +268,14 @@ enum CloudStore {
         static var testBuild: Bool { ProcessInfo.processInfo.environment["BLURT_TEST_COMMANDS"] == "1" }
         private static var testKeys: [String: String] = [:]
         private static let testLock = NSLock()
+        /// In-memory cache of login Keychain lookups (invalidated by `CloudStore.invalidateKeys()`) so Fn key-down
+        /// does not issue 3–4 synchronous Keychain IPC calls on the main thread.
+        private static var cache: [String: String?] = [:]
+        private static let cacheLock = NSLock()
+
+        static func invalidateCache() {
+            cacheLock.lock(); cache = [:]; cacheLock.unlock()
+        }
 
         private static func query(_ account: String) -> [String: Any] {
             [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
@@ -272,13 +287,25 @@ enum CloudStore {
                 if let k = testKeys[account] { return k.isEmpty ? nil : k }
                 return ProcessInfo.processInfo.environment["BLURT_TEST_CLOUD_KEY"].flatMap { $0.isEmpty ? nil : $0 }
             }
+            cacheLock.lock()
+            if let hit = cache[account] { cacheLock.unlock(); return hit }
+            cacheLock.unlock()
             var q = query(account)
             q[kSecReturnData as String] = true
             q[kSecMatchLimit as String] = kSecMatchLimitOne
             var out: AnyObject?
-            guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data,
-                  let k = String(data: d, encoding: .utf8), !k.isEmpty else { return nil }
-            return k
+            let status = SecItemCopyMatching(q as CFDictionary, &out)
+            let result: String?
+            if status == errSecSuccess, let d = out as? Data,
+               let k = String(data: d, encoding: .utf8), !k.isEmpty {
+                result = k
+            } else {
+                result = nil
+            }
+            if status == errSecSuccess || status == errSecItemNotFound {
+                cacheLock.lock(); cache[account] = result; cacheLock.unlock()
+            }
+            return result
         }
 
         @discardableResult

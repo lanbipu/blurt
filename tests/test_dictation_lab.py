@@ -684,3 +684,26 @@ def test_case_from_history_preserves_asr_req_and_language_auto_spec(home):
     assert L.parse_spec("language=auto")["language"] == "auto"
     assert L.parse_spec("language=zh")["language"] == "zh"
     assert L.parse_spec("mode=windows")["language"] is None
+
+
+def test_review_fixes_html_escape_mixed_tz_stats_and_explicit_protocol(home):
+    # P2-2: blind-ab HTML escapes labels, IDs, and tags
+    page = L.render_blind_ab_html(
+        [{"id": "c<1>", "tags": ["<script>"], "raw": "r", "text_a": "a", "text_b": "b"}],
+        "<img onerror=1>", "ok&b", seed=1,
+    )
+    assert "<title>Blurt Blind A/B (&lt;img onerror=1&gt; vs ok&amp;b)</title>" in page
+    assert "esc(DATA.label_a)" in page and "esc(c.id)" in page and "esc(leftTag)" in page
+    # P2-2: history_stats handles mixed naive + timezone-aware ISO timestamps without raising TypeError
+    st = L.history_stats([
+        {"id": "1", "t": "2026-11-20T10:00:00", "raw": "hello", "text": "hello"},
+        {"id": "2", "t": "2026-11-20T10:00:05+09:00", "raw": "world", "text": "world"},
+    ])
+    assert st["takes"] == 2
+    # P2-2: _cloud_v2_config preserves explicit service protocol (e.g. custom Anthropic-compatible proxy)
+    (home / "config.json").write_text(json.dumps({
+        "record": {"cloud": {"v": 2, "services": [
+            {"id": "myproxy", "preset": "custom", "base_url": "https://proxy.example/v1", "protocol": "anthropic"}
+        ], "jobs": {"polish": {"service": "myproxy", "model": "claude-haiku"}}}}
+    }), encoding="utf-8")
+    assert L._cloud_v2_config()["protocol"] == "anthropic"

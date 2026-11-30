@@ -712,3 +712,30 @@ class Stage2ContextAndVocabScale(unittest.TestCase):
             self.assertIn("LinkedIn", loaded)
             self.assertNotIn("Linkedin", loaded)
             self.assertEqual(loaded["Blender"]["sounds_like"], ["布兰德"])
+
+    def test_ranked_keeps_high_hit_default_terms_ahead_of_zero_hit_manual_terms(self):
+        # Adding 50+ zero-hit manual terms must NOT bury high-hit defaults (e.g. Claude with 53 hits) at the tail of
+        # Qwen3-ASR's 64-term prompt where biasing decays.
+        terms = [{"term": f"Manual{i:02d}", "sounds_like": [], "source": "manual", "hits": 0} for i in range(55)]
+        terms += [
+            {"term": "Claude", "sounds_like": ["Cloud"], "source": "default", "hits": 53},
+            {"term": "Claude Code", "sounds_like": [], "source": "default", "hits": 18},
+            {"term": "UnusedDefault", "sounds_like": [], "source": "default", "hits": 0},
+        ]
+        top64 = [t["term"] for t in V.ranked(terms, raw="", context="", limit=V.QWEN_MAX_TERMS)]
+        self.assertEqual(top64[:2], ["Claude", "Claude Code"])
+        self.assertLess(top64.index("Manual00"), top64.index("UnusedDefault"))
+
+    def test_add_terms_rename_collision_merges_without_duplicates(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "vocabulary.json"
+            p.write_text(json.dumps({"schema": V.SCHEMA, "terms": [
+                {"term": "Linkedin", "sounds_like": ["领英"], "source": "manual", "state": "active", "hits": 3, "seen": 2},
+                {"term": "LinkedIn", "sounds_like": ["link in"], "source": "default", "state": "active", "hits": 5, "seen": 1},
+            ]}))
+            r = V.add_terms([], rename={"Linkedin": "LinkedIn"}, path=p)
+            self.assertTrue(r["written"])
+            rows = V.load(p)
+            self.assertEqual([t["term"] for t in rows], ["LinkedIn"])
+            self.assertEqual(rows[0]["hits"], 8)
+            self.assertEqual(set(rows[0]["sounds_like"]), {"领英", "link in"})

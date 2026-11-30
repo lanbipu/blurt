@@ -94,9 +94,16 @@ func runSelfTest(_ args: [String]) -> Never {
                                           ["id": "sensevoice-small", "installed": true],
                                           ["id": "fun-asr-nano-mlx", "installed": true],
                                       ]])
+    let sm2aMlxOnly = DictationSpeechModels(["selected": "qwen3-asr-1.7b-mlx", "recommended": "qwen3-asr-1.7b-mlx",
+                                             "ready": true, "models": [
+                                                 ["id": "qwen3-asr-1.7b-mlx", "installed": true],
+                                                 ["id": "fun-asr-nano-mlx", "installed": true],
+                                             ]])
     check("dictation_second_model",
-          sm2a?.localSecondModel() == "sensevoice-small"
-          && sm2a?.localSecondModel(configured: "fun-asr-nano-mlx") == "fun-asr-nano-mlx"
+          sm2a?.localSecondModel(ramGB: 16) == "sensevoice-small"
+          && sm2aMlxOnly?.localSecondModel(ramGB: 16) == nil
+          && sm2aMlxOnly?.localSecondModel(ramGB: 24) == "fun-asr-nano-mlx"
+          && sm2a?.localSecondModel(configured: "fun-asr-nano-mlx", ramGB: 16) == "fun-asr-nano-mlx"
           && sm2a?.localSecondModel(configured: "qwen3-asr-1.7b-mlx") == nil
           && sm2a?.localSecondModel(configured: "off") == nil)
     try? FileManager.default.removeItem(at: vocab.url.deletingLastPathComponent())

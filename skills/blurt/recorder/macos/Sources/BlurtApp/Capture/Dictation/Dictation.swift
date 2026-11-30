@@ -370,13 +370,18 @@ final class Dictation {
                 return emit(["event": "dictation_prewarm", "why": why, "skipped": "not_installed",
                              "model": self?.speechModels?.selected ?? NSNull()])
             }
-            // macOS's own recogniser: nothing of ours to load (the system keeps its own warm)
-            guard m.selected != AppleSpeech.modelID else {
-                return emit(["event": "dictation_prewarm", "why": why, "skipped": "builtin", "model": m.selected])
+            if m.selected != AppleSpeech.modelID {
+                VoiceInput.warmSpeechModel(dictation: true)
             }
-            VoiceInput.warmSpeechModel(dictation: true)
-            if Dictation.polishOn, DictationCloud.ready, let sec = self.localSecondModel {
-                self.warmSecondSpeech(modelID: sec)
+            if Dictation.polishOn {
+                if DictationCloud.ready, let sec = self.localSecondModel {
+                    self.warmSecondSpeech(modelID: sec)
+                }
+                // Pre-start polish-serve & warm cloud TLS at launch when cloud polish is configured (~40 MB RSS,
+                // no local Gemma weights loaded until key-down).
+                if DictationCloud.ready {
+                    self.warmPolish(preloadLocal: false)
+                }
             }
             emit(["event": "dictation_prewarm", "why": why, "model": m.selected])
         }
@@ -974,7 +979,8 @@ final class Dictation {
     /// Installed local complementary ASR model for macOS < 26 second transcript ("Also heard", Stage 2a).
     var localSecondModel: String? {
         guard !AppleSpeech.available, !AppleSpeech.forDictation, !AppleSpeech.cloudSelected else { return nil }
-        return speechModels?.localSecondModel(configured: Dictation.settings["second_model"] as? String)
+        let gb = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        return speechModels?.localSecondModel(configured: Dictation.settings["second_model"] as? String, ramGB: gb)
     }
 
     func warmSecondSpeech(modelID: String) {
@@ -991,7 +997,7 @@ final class Dictation {
     static func transcribeSecond(_ wav: URL, model: String, vocab: [[String: Any]], language: String) -> [String: Any] {
         guard WarmServer.running("asr-second-serve") else { return ["ok": false, "code": "not_ready"] }
         let req: [String: Any] = ["cmd": "note", "wav": wav.path, "language": language, "purpose": "dictation",
-                                  "model_id": model, "vocab": vocab, "no_download": true]
+                                  "model_id": model, "vocab": vocab, "no_download": true, "voiceprint": false]
         return WarmServer.call("asr-second-serve", req, timeout: 3.0) ?? ["ok": false, "code": "timeout"]
     }
 
@@ -1005,37 +1011,52 @@ final class Dictation {
 
     /// The polish server up (or a stuck one replaced) with its model loaded — dictation's key-down, and a voice note
     /// switched to Structured (its words go through the same structuring pass). Nothing without a polish model.
-    func warmPolish() {
+    func warmPolish(preloadLocal: Bool = true) {
         // the server runs cloud polish too: with no local model it is the cloud's alone (polish.py never downloads one)
         guard polishModel != nil || DictationCloud.ready else { return }
         let cloud = DictationCloud.payload()
+        let hasLocal = polishModel != nil
         if WarmServer.running("polish-serve") {
-            if let cloud {
-                // Stage 6c: pre-connect TLS socket into polish_cloud's keep-alive pool on key-down (0 tokens spent)
-                DispatchQueue.global(qos: .userInitiated).async {
-                    _ = WarmServer.call("polish-serve", ["cmd": "cloud_warm", "cloud": cloud], timeout: 4)
-                }
-            }
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                // the polish server's run file can name a stuck process too (VoiceInput.replaceIfStuck): replaced
+                // check health BEFORE issuing cloud_warm or load so a stuck server is replaced instead of blocked on
                 let pid = WarmServer.pid("polish-serve")
                 let h = WarmServer.health("polish-serve", script: "polish.py")
                 switch h {
                 case .answers, .working:
-                    _ = WarmServer.call("polish-serve", ["cmd": "load"], timeout: 30)
+                    if let cloud {
+                        // Stage 6c: pre-connect TLS socket into polish_cloud's keep-alive pool (0 tokens spent)
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            _ = WarmServer.call("polish-serve", ["cmd": "cloud_warm", "cloud": cloud], timeout: 4)
+                        }
+                    }
+                    if preloadLocal, hasLocal { _ = WarmServer.call("polish-serve", ["cmd": "load"], timeout: 30) }
                 case .gone, .notAServer, .stuck:
-                    self?.replacePolishServer(h, pid: pid)
+                    self?.replacePolishServer(h, pid: pid, preloadLocal: preloadLocal, cloud: cloud)
                 }
             }
         } else if polishServer?.isRunning != true {
-            polishServer = WarmSpawn.start("polish.py", ["serve", "--preload"], server: "polish-serve")
+            let args = preloadLocal && hasLocal ? ["serve", "--preload"] : ["serve"]
+            polishServer = WarmSpawn.start("polish.py", args, server: "polish-serve")
+            if let cloud {
+                Self.warmCloudOncePolishUp(cloud: cloud)
+            }
+        }
+    }
+
+    private static func warmCloudOncePolishUp(cloud: [String: Any]) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let until = Date().addingTimeInterval(6)
+            while !WarmServer.running("polish-serve") && Date() < until { usleep(100_000) }
+            if WarmServer.running("polish-serve") {
+                _ = WarmServer.call("polish-serve", ["cmd": "cloud_warm", "cloud": cloud], timeout: 4)
+            }
         }
     }
 
     /// A polish server that is gone or stuck (`h`, from WarmServer.health) is replaced: a stuck one ended (its `uv` too
     /// when it is ours), a stale file forgotten, and a fresh server preloaded. At key-down (warmPolish) and as soon as a
     /// take's polish finds it stuck (Dictation.polishWait). Blocking (WarmServer.end): off the main thread.
-    func replacePolishServer(_ h: WarmServer.Health, pid: Int32?) {
+    func replacePolishServer(_ h: WarmServer.Health, pid: Int32?, preloadLocal: Bool = true, cloud: [String: Any]? = nil) {
         var result = "forgot"
         var oursStuck = false
         if case .stuck = h, let p = pid {
@@ -1053,7 +1074,11 @@ final class Dictation {
             // a server of ours still starting stays (it writes the run file in a moment)
             guard oursStuck || self.polishServer?.isRunning != true else { return }
             guard self.polishModel != nil || DictationCloud.ready else { return }
-            self.polishServer = WarmSpawn.start("polish.py", ["serve", "--preload"], server: "polish-serve")
+            let args = preloadLocal && self.polishModel != nil ? ["serve", "--preload"] : ["serve"]
+            self.polishServer = WarmSpawn.start("polish.py", args, server: "polish-serve")
+            if let c = cloud ?? DictationCloud.payload() {
+                Self.warmCloudOncePolishUp(cloud: c)
+            }
         }
     }
 
@@ -1178,8 +1203,11 @@ final class Dictation {
             if !live { opt.streaming = false }
         }
         let localSecond = (!appleBeside && !AppleSpeech.available && !AppleSpeech.forDictation) ? localSecondModel : nil
-        opt.second = opt.polish && opt.cloud != nil && (appleBeside || localSecond != nil)
-        opt.secondModel = appleBeside ? nil : localSecond
+        // Only suppress streaming polish for a local second model once `asr-second-serve` is warm and loaded;
+        // on cold start `warm()` still brings it up for the next take without adding wait to this one.
+        let localSecondReady = localSecond != nil && WarmServer.running("asr-second-serve") && !WarmServer.loading("asr-second-serve")
+        opt.second = opt.polish && opt.cloud != nil && (appleBeside || localSecondReady)
+        opt.secondModel = appleBeside ? nil : (localSecondReady ? localSecond : nil)
         opt.voiceGate = Dictation.onlyMyVoice
         if opt.polish, opt.cloud != nil, !AppleSpeech.forDictation, !appleBeside, AppleSpeech.available {
             AppleSpeech.prepare(via: "second")      // its language's files: the next take has the second transcript
@@ -1645,17 +1673,23 @@ final class Dictation {
             // a model still loading (the server's run file says so) gets the time a cold load takes on top
             let loading = WarmServer.loading("asr-serve")
             let defaultLimit = DictationASRFailure.serverTimeout(audioSeconds: audioSeconds, loading: loading)
-            let limit = (!loading ? timeoutOverride.map { min(defaultLimit, $0) } : nil) ?? defaultLimit
+            let capped = (!loading ? timeoutOverride.map { min(defaultLimit, $0) } : nil)
+            let limit = capped ?? defaultLimit
+            var sendReq = req
+            if let c = capped { sendReq["max_s"] = c }
             // a hang is told by the server's behaviour: no answer and no CPU (DictationASRFailure.hung), not the limit;
             // never while its model loads (a load waiting on the disk shows no CPU): the CPU is watched from its end
             let pid = WarmServer.pid("asr-serve")
             var watch = pid.map { CPUWatch(pid: $0) }
-            let (answer, hung) = WarmServer.call("asr-serve", req, timeout: limit) { waited in
+            let (answer, hung) = WarmServer.call("asr-serve", sendReq, timeout: capped != nil ? limit + 0.5 : limit) { waited in
                 if WarmServer.loading("asr-serve") { watch = pid.map { CPUWatch(pid: $0) }; return false }
                 return watch.map { DictationASRFailure.hung(waited: waited, cpuIdle: $0.idle()) } ?? false
             }
             if let r = answer {
                 if r["ok"] as? Bool == true { return r }
+                // Stage 2g: server-side bounded rehear cap expired cleanly — fall back to piece transcripts immediately
+                // (never fall through to a 120 s cold --no-server CLI).
+                if r["code"] as? String == "rehear_timeout" { return r }
                 // no model, a cloud key refused, local-only on: the CLI would only say the same
                 if DictationASRFailure.definite(r["code"] as? String) { return r }
                 // it restarts to add the package this model needs (transcribe.py NeedsRestart): the new one, not a
@@ -1689,6 +1723,8 @@ final class Dictation {
             }
             break
         }
+        // A bounded post-key-up rehear must never spawn a cold 120 s CLI subprocess.
+        if timeoutOverride != nil { return ["ok": false, "code": "rehear_timeout"] }
         let sem = DispatchSemaphore(value: 0)
         var out: [String: Any] = ["ok": false, "code": "error"]
         Task.detached {
@@ -1799,9 +1835,10 @@ final class Dictation {
         let waited = Int(Date().timeIntervalSince(t0) * 1000)
         var req: [String: Any] = ["cmd": "polish", "text": raw, "timeout": timeout, "vocab": vocab, "context": context ?? NSNull()]
         if let v = variant { req["variant"] = v }       // "chat": sentence-final particles stay (dictation-styles.md §3.1)
-        // the user's cloud model (DictationCloud), the local one when it fails: its time comes on top
+        // the user's cloud model (DictationCloud), plus secondary fallback headroom (Stage 5d), then local model
         if let c = cloud { req["cloud"] = c }
-        let extra = cloud == nil ? 0 : DictationCloud.requestBudget(chars: raw.count)
+        let hasFallbacks = ((cloud?["fallbacks"] as? [[String: Any]])?.isEmpty == false)
+        let extra = cloud == nil ? 0 : DictationCloud.requestBudget(chars: raw.count) + (hasFallbacks ? 3.5 : 0)
         guard let limit = polishWait(timeout: timeout, loadBudget: loadBudget, extra: extra, cmd: "polish"),
               var r = polishCall(req, limit: limit, cmd: "polish") else {
             return ["ok": true, "text": raw, "fell_back": true, "reason": "timeout", "load_ms": waited]
@@ -1828,7 +1865,8 @@ final class Dictation {
         if light { req["light"] = true }      // the take's end skipped Light: this call does its job too
         if let c = context { req["context"] = c }
         if let v = variant { req["variant"] = v }
-        let extra = cloud == nil ? 0 : timeout + DictationCloud.requestBudget(chars: text.count)
+        let hasFallbacks = ((cloud?["fallbacks"] as? [[String: Any]])?.isEmpty == false)
+        let extra = cloud == nil ? 0 : timeout + DictationCloud.requestBudget(chars: text.count) + (hasFallbacks ? 6.0 : 0)
         guard let limit = polishWait(timeout: timeout, loadBudget: loadBudget, extra: extra, cmd: "structure"),
               let r = polishCall(req, limit: limit, cmd: "structure"), r["ok"] as? Bool == true else { return nil }
         return r

@@ -537,7 +537,7 @@ def test_keep_alive_pool_reuses_connection_warms_and_recovers_on_drop():
         assert len(accepted) == 1, f"expected 1 reused TCP connection, got {len(accepted)}"
         assert len(posts) == 3
 
-        # Simulate upstream closing idle keep-alive socket: next complete() reconnects transparently
+        # Simulate upstream closing idle keep-alive socket: _conn_alive detects EOF and reconnects transparently
         for sock in list(sockets):
             try:
                 sock.shutdown(2)
@@ -547,7 +547,27 @@ def test_keep_alive_pool_reuses_connection_warms_and_recovers_on_drop():
         time.sleep(0.05)
         r4 = C.complete(cfg, msgs, 5, 50)
         assert r4["text"] == "好的。"
+        assert r4["timing"]["reused"] is False
         assert len(accepted) == 2
+
+        # warm() must not extend the age of an already-aging socket; an old socket (>60% TTL) gets refreshed
+        with C._pool_lock:
+            for k, bucket in C._pool.items():
+                C._pool[k] = [(c, time.monotonic() - C._POOL_TTL * 0.8, time.time() - C._POOL_TTL * 0.8) for c, _, _ in bucket]
+        w_refresh = C.warm(cfg_raw)
+        assert w_refresh["ok"] and w_refresh["reused"] is False
+        deadline = time.time() + 1.0
+        while len(accepted) < 3 and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(accepted) == 3
+
+        # Mac lid sleep simulation: monotonic barely moved, but wall-clock jumped > TTL -> socket must be evicted
+        with C._pool_lock:
+            for k, bucket in C._pool.items():
+                C._pool[k] = [(c, time.monotonic(), time.time() - C._POOL_TTL - 10) for c, _, _ in bucket]
+        r5 = C.complete(cfg, msgs, 5, 50)
+        assert r5["text"] == "好的。" and r5["timing"]["reused"] is False
+        assert len(accepted) == 4
 
         # Concurrent requests run in parallel over separate pooled sockets (no global serialization)
         delay[0] = 0.25
@@ -562,3 +582,31 @@ def test_keep_alive_pool_reuses_connection_warms_and_recovers_on_drop():
         C.clear_pool()
         srv.shutdown()
         srv.server_close()
+
+
+def test_conn_alive_handles_tls_new_session_ticket_and_ssl_eof_in_retry_exc():
+    import os
+    import ssl
+    assert ssl.SSLEOFError in C._RETRY_EXC
+    assert ssl.SSLZeroReturnError in C._RETRY_EXC
+    assert ConnectionAbortedError in C._RETRY_EXC
+    # An SSLSocket with readable buffered handshake bytes (TLS 1.3 NewSessionTicket) must NOT be treated as EOF
+    class FakeSSLSock(ssl.SSLSocket):
+        def __init__(self, fd):
+            self._fd = fd
+        def fileno(self):
+            return self._fd
+
+    r_fd, w_fd = os.pipe()
+    try:
+        os.write(w_fd, b"ticket")
+        fake_conn = type("Conn", (), {"sock": FakeSSLSock(r_fd)})()
+        assert C._conn_alive(fake_conn) is True
+        # Closing the writer triggers POLLHUP -> evicted as dead
+        os.close(w_fd)
+        w_fd = -1
+        assert C._conn_alive(fake_conn) is False
+    finally:
+        os.close(r_fd)
+        if w_fd >= 0:
+            os.close(w_fd)
