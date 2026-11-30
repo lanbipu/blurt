@@ -390,3 +390,26 @@ def test_a_key_no_header_can_carry_is_an_auth_failure_that_never_shows_the_key(a
     # the founder's key ended in two "ç" as ⌥C types them: c + U+0327, which no header can carry
     r = C.check({**cloud(api), "key": "sk-test" + "c\u0327" * 2})
     assert r["ok"] is False and r["code"] == "auth" and "sk-test" not in json.dumps(r)
+
+
+def test_tui_chrome_is_stripped_from_cloud_context():
+    ctx = {"app": "⠋ Ghostty", "before": "────────────────────── ❯ ", "after": "────────",
+           "recent": ["\x1b[32m上一句测试\x1b[0m", "────────"]}
+    msg = C.user_message("帮我跑一下测试", ["Claude"], ctx, "terminal")
+    assert "Near the cursor:" not in msg
+    assert "App: Ghostty (a terminal:" in msg
+    assert "─" not in msg and "⠋" not in msg and "\x1b" not in msg
+    assert "- 上一句测试" in msg
+
+
+def test_cloud_structure_light_includes_second_note_and_full_vocab(api):
+    api.reply = "我用 Blender 做了一个模型。"
+    terms = [f"Term{i:02d}" for i in range(55)] + ["Blender"]
+    r = polish.cloud_polish("我用布兰德做了一个模型", terms, {"second": "我用 Blender 做了一个模型"}, None, cloud(api),
+                            mode="structure_light")
+    assert not r["fell_back"] and r["text"] == "我用 Blender 做了一个模型。"
+    body = api.seen[-1]["body"]
+    assert C.SECOND_NOTE in body["messages"][0]["content"]
+    assert "Also heard: 我用 Blender 做了一个模型" in body["messages"][-1]["content"]
+    # All 56 terms passed to cloud polish without 40-word cap (including Blender despite CJK homophone raw)
+    assert "Blender" in body["messages"][-1]["content"] and "Term54" in body["messages"][-1]["content"]

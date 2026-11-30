@@ -179,18 +179,28 @@ struct DictationContext {
     var before = "", after = "", selection = "", title = "", app = ""
 
     var isEmpty: Bool { before.isEmpty && after.isEmpty && selection.isEmpty && title.isEmpty && app.isEmpty }
-    var payload: [String: Any] { ["before": before, "after": after, "selection": selection, "title": title, "app": app] }
+    var payload: [String: Any] {
+        ["before": DictationContextSanitizer.clean(before),
+         "after": DictationContextSanitizer.clean(after),
+         "selection": DictationContextSanitizer.clean(selection),
+         "title": DictationContextSanitizer.clean(title),
+         "app": DictationContextSanitizer.clean(app)]
+    }
     /// For the speech model's request: the title and 300 characters each side of the cursor. Only which custom words
     /// appear in it is used (their order in the model's word list, the near-miss pass); none of it goes to the model.
     var hint: String {
-        [title, String(before.suffix(300)), selection, String(after.prefix(300))].filter { !$0.isEmpty }.joined(separator: "\n")
+        [DictationContextSanitizer.clean(title),
+         DictationContextSanitizer.clean(String(before.suffix(300))),
+         DictationContextSanitizer.clean(selection),
+         DictationContextSanitizer.clean(String(after.prefix(300)))]
+            .filter { !$0.isEmpty }.joined(separator: "\n")
     }
     /// For the speech model's context (docs/design/dictation.md §Field context): the last 300 characters before the
     /// cursor. The server gives them to a model that takes them (asr_models.json field_context_chars: Qwen3-ASR 1.7B,
     /// Qwen3-ASR Flash), ahead of the text so far; never logged, never in its answer. Never from a password field
     /// (DictationField.focused skips them, so `before` is empty).
     static let asrChars = 300
-    var asrBefore: String { String(before.suffix(DictationContext.asrChars)).trimmingCharacters(in: .whitespacesAndNewlines) }
+    var asrBefore: String { DictationContextSanitizer.clean(String(before.suffix(DictationContext.asrChars))) }
     /// for the history, only with keep_audio (the Lab, feedback reports)
     var debugText: String { "\(title) — \(before)|\(selection.isEmpty ? "" : "[\(selection)]")\(after)" }
 

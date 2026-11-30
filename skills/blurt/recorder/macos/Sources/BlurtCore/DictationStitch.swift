@@ -357,3 +357,32 @@ extension DictationStitch {
         }.count
     }
 }
+
+/// Mechanical context sanitizer (Stage 2c): strips terminal/TUI chrome (ANSI escapes, Box Drawing U+2500–U+257F,
+/// Block Elements U+2580–U+259F, Braille Patterns U+2800–U+28FF, zero-width & control characters), collapses
+/// whitespace, and returns "" when no letter or digit remains. Matches dictation_vocab.sanitize_context().
+public enum DictationContextSanitizer {
+    private static let ansi = try! NSRegularExpression(pattern: #"\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\))"#)
+
+    public static func clean(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        let stripped = ansi.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(stripped.unicodeScalars.count)
+        for u in stripped.unicodeScalars {
+            let v = u.value
+            let noise = (0x2500...0x257F).contains(v) || (0x2580...0x259F).contains(v)
+                || (0x2800...0x28FF).contains(v) || (0x200B...0x200D).contains(v) || v == 0xFEFF
+                || (u.properties.generalCategory == .control && v != 0x09 && v != 0x0A && v != 0x0D)
+            scalars.append(noise ? " " : u)
+        }
+        let collapsed = String(scalars).split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+        guard collapsed.unicodeScalars.contains(where: {
+            let cat = $0.properties.generalCategory
+            return cat == .uppercaseLetter || cat == .lowercaseLetter || cat == .titlecaseLetter
+                || cat == .modifierLetter || cat == .otherLetter
+                || cat == .decimalNumber || cat == .letterNumber || cat == .otherNumber
+        }) else { return "" }
+        return collapsed
+    }
+}

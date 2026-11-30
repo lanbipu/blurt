@@ -3863,6 +3863,8 @@ class NoteEngine:
                 raise Interrupted("another request is waiting")
             stop = None     # one short pass: nothing to look at halfway
 
+        hint = dictation_vocab.sanitize_context(hint)
+        before = dictation_vocab.sanitize_context(before)
         biased = bias(self.backend, vocab, prior, hint, app)
         if prior and hasattr(self.backend, "set_prior"):
             self.backend.set_prior(prior_tail(prior))
@@ -3931,7 +3933,8 @@ def bias(backend, vocab, prior: str | None = None, hint: str | None = None, app:
     terms = dictation_vocab.load() if vocab is True else dictation_vocab.normalize(vocab) if vocab else []
     cap = getattr(backend, "max_terms", dictation_vocab.QWEN_MAX_TERMS)
     limit = min(PRIOR_TERMS, cap) if prior else cap
-    use = dictation_vocab.ranked(terms, prior or "", hint or "", limit)
+    rank_ctx = "\n".join(x for x in (app or "", hint or "") if x)
+    use = dictation_vocab.ranked(terms, prior or "", rank_ctx, limit)
     # the app's name goes first — not to a model whose words are built into it (FunAsrOnnx: a new word list is a new
     # recognizer, ~3 s on a CPU; an app switch must not cost that)
     name = " ".join(str(app or "").split())[:40] if getattr(backend, "app_hint", True) else ""
@@ -4207,7 +4210,9 @@ def cmd_serve(a):
     (serve_exit_reason) when its model went unused for --idle s — an unload left most of
     the memory resident, so the process goes and the app starts it again on the next key-down — when the app that
     started it (--parent) is gone, on "exit", or after --exit-after s without a request while no model is loaded."""
-    global SERVING
+    global SERVING, SERVE_FILE
+    if getattr(a, "name", None):
+        SERVE_FILE = RUN_DIR / f"{a.name}.json"
     if (r := _server_call({"cmd": "ping"}, timeout=2)) and r.get("ok"):
         return emit({"ok": True, "already": True, "pid": r.get("pid")})
     # every installed model's package now, before there is a run file (serve_packages); one that can't be added
@@ -4982,6 +4987,7 @@ def main():
     n.add_argument("--vocab", action="store_true", help="the dictation words: bias the model toward them (hints only)")
     n.add_argument("--no-download", action="store_true", help="a model that isn't here is an error (model_missing), never a download")
     sv = sub.add_parser("serve")
+    sv.add_argument("--name", help="run file name under run/ (default: asr-serve; e.g. asr-second-serve)")
     sv.add_argument("--preload", action="store_true", help="load the voice-note model now (e.g. when recording starts)")
     sv.add_argument("--model-id", dest="model_id", metavar="ID", help="preload this model instead")
     sv.add_argument("--purpose", choices=["note", "dictation"], help="dictation: preload dictation's model")

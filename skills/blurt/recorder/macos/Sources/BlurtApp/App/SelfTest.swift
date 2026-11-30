@@ -85,6 +85,9 @@ func runSelfTest(_ args: [String]) -> Never {
     check("dictation_vocab", fx.first?.fixed == "Claude Code" && vocab.learn(heard: "cloud code", fixed: "Claude Code") == .suggested("Claude Code")
           && vocab.learn(heard: "cloud code", fixed: "Claude Code") == .learned("Claude Code") && vocab.active().first?.soundsLike == ["cloud code"],
           fx.map { "\($0.heard)→\($0.fixed)" })
+    check("dictation_context_clean",
+          DictationContextSanitizer.clean("────────────────────── ❯ ") == ""
+          && DictationContextSanitizer.clean("⠋ Claude Code — \u{001B}[32mok\u{001B}[0m ██") == "Claude Code — ok")
     try? FileManager.default.removeItem(at: vocab.url.deletingLastPathComponent())
 
     // KeyCombo / Config

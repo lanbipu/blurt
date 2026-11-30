@@ -25,9 +25,27 @@ from pathlib import Path
 _CJK = r"㐀-䶿一-鿿豈-﫿"
 _CJK_RE = re.compile(rf"[{_CJK}]")
 _WORD = re.compile(r"[A-Za-z0-9]+(?:['’][A-Za-z]+)?")
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+# TUI chrome stripped before sending field/window context to ASR or polish (Stage 2c):
+# Box Drawing (U+2500–257F), Block Elements (U+2580–259F), Braille Patterns (U+2800–28FF), and zero-width marks.
+_TUI_NOISE_RE = re.compile(r"[\u2500-\u257F\u2580-\u259F\u2800-\u28FF\u200B-\u200D\uFEFF]+")
 MAX_TERMS = 40           # in an ASR prompt or the polish prompt (Whisper's prompt is ~224 tokens)
 QWEN_MAX_TERMS = 64      # Qwen3-ASR's context: ~2 tokens a word, prefilled with the audio (+64 words ≈ +6 ms)
 SCHEMA = 2               # the file's format (BlurtCore DictationVocabulary.schema; the app migrates older files)
+
+
+def sanitize_context(text: str | None) -> str:
+    """Strip terminal/TUI chrome (ANSI escapes, box drawing, block elements, braille spinners, control chars)
+    and collapse whitespace. Returns "" when no letter or digit remains (pure visual chrome carries no words)."""
+    if not text:
+        return ""
+    s = _ANSI_RE.sub(" ", str(text))
+    s = _TUI_NOISE_RE.sub(" ", s)
+    s = "".join(" " if unicodedata.category(c) == "Cc" and c not in "\t\n\r" else c for c in s)
+    s = " ".join(s.split())
+    if not s or not any(unicodedata.category(c)[0] in ("L", "N") for c in s):
+        return ""
+    return s
 
 
 def vocab_file() -> Path:
@@ -161,10 +179,10 @@ def sounds_in(term: str, text: str) -> str | None:
 
 
 # ------------------------------------------------------------------ which terms matter now
-def ranked(terms: list[dict], raw: str = "", context: str = "", limit: int = MAX_TERMS) -> list[dict]:
+def ranked(terms: list[dict], raw: str = "", context: str = "", limit: int | None = MAX_TERMS) -> list[dict]:
     """Relevant first: a sounds-like heard in `raw`, a term (or something spelled like it) in `raw` or the context,
-    then manual before learned before project; the most used of those when there are more than `limit`. Within the
-    same relevance and source, by name: the order never depends on the hit counts."""
+    then manual before learned before project; the most used of those when there are more than `limit` (`None`: keep
+    all). Within the same relevance and source, by name: the order never depends on the hit counts."""
     low_raw = unicodedata.normalize("NFKC", raw or "").lower()
     low_ctx = unicodedata.normalize("NFKC", context or "").lower()
     words = [w.lower() for w in _WORD.findall(low_raw)]
@@ -178,7 +196,7 @@ def ranked(terms: list[dict], raw: str = "", context: str = "", limit: int = MAX
             s += 4
         elif not _CJK_RE.search(k) and any(similar(w, k) for w in words):
             s += 3
-        if k in low_ctx:
+        if k in low_ctx or any(sl.lower() in low_ctx for sl in t["sounds_like"]):
             s += 2
         src = {"manual": 2, "learned": 1}.get(t.get("source"), 0)
         return (-s, -src, -t.get("hits", 0))
@@ -186,7 +204,7 @@ def ranked(terms: list[dict], raw: str = "", context: str = "", limit: int = MAX
     # which terms make the cut: relevance, then whose, then use; their order in the prompt: the same without the hit
     # counts (a name order), so the request doesn't change every time a word is used — the app and the Dictation Lab
     # send the same terms in the same order (v0.9 dogfood: the order alone moved the language tag)
-    chosen = sorted(terms, key=score)[:limit]
+    chosen = sorted(terms, key=score)[:limit] if limit is not None else list(terms)
     return sorted(chosen, key=lambda t: (score(t)[:2], t["term"].casefold(), t["term"]))
 
 

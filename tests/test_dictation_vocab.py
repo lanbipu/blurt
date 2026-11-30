@@ -672,3 +672,28 @@ class SoundsAlike(unittest.TestCase):
         raw = "我们用空中云会收款"
         self.assertEqual([t["term"] for t in V.relevant(terms, raw)], ["空中云汇"])
         self.assertEqual(V.ranked(terms, raw)[0]["term"], "空中云汇")
+
+
+class Stage2ContextAndVocabScale(unittest.TestCase):
+    def test_sanitize_context_strips_tui_chrome_and_keeps_words(self):
+        self.assertEqual(V.sanitize_context("────────────────────── ❯ "), "")
+        self.assertEqual(V.sanitize_context("⠋⠙⠹⠸ ████ ──"), "")
+        self.assertEqual(V.sanitize_context("\x1b[32mClaude Code\x1b[0m — ⠙ working\x07"), "Claude Code — working")
+        self.assertEqual(V.sanitize_context("src/utils/index.ts"), "src/utils/index.ts")
+
+    def test_ranked_over_64_keeps_context_and_raw_matches_not_insertion_order(self):
+        # 90 terms (> QWEN_MAX_TERMS=64), with the relevant terms at the very end
+        terms = [{"term": f"Filler{i:03d}", "sounds_like": [], "source": "manual", "hits": 5} for i in range(85)]
+        terms += [
+            {"term": "ZetaBlender", "sounds_like": ["布兰德"], "source": "manual", "hits": 0},
+            {"term": "ZetaGhostty", "sounds_like": [], "source": "manual", "hits": 0},
+            {"term": "ZetaBybit", "sounds_like": [], "source": "project", "hits": 0},
+        ]
+        top64 = [t["term"] for t in V.ranked(terms, raw="打开布兰德", context="Ghostty\nZetaBybit", limit=V.QWEN_MAX_TERMS)]
+        self.assertEqual(len(top64), V.QWEN_MAX_TERMS)
+        self.assertIn("ZetaBlender", top64[:3])
+        self.assertIn("ZetaBybit", top64[:5])
+        # limit=None keeps every active term uncapped (for polish)
+        all_ranked = V.ranked(terms, raw="打开布兰德", context="ZetaBybit", limit=None)
+        self.assertEqual(len(all_ranked), len(terms))
+        self.assertEqual(all_ranked[0]["term"], "ZetaBlender")

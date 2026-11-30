@@ -837,13 +837,13 @@ def context_text(context: dict | str | None) -> str:
     if not context:
         return ""
     if isinstance(context, str):
-        return " ".join(context.split())[:2 * CONTEXT_CHARS]
-    before = " ".join(str(context.get("before") or "").split())[-CONTEXT_CHARS:]
-    after = " ".join(str(context.get("after") or "").split())[:CONTEXT_CHARS]
-    sel = " ".join(str(context.get("selection") or "").split())[:CONTEXT_CHARS]
+        return vocab.sanitize_context(context)[:2 * CONTEXT_CHARS]
+    before = vocab.sanitize_context(context.get("before"))[-CONTEXT_CHARS:]
+    after = vocab.sanitize_context(context.get("after"))[:CONTEXT_CHARS]
+    sel = vocab.sanitize_context(context.get("selection"))[:CONTEXT_CHARS]
     if before or after or sel:
         return (before + " ▮" + (f"[{sel}]" if sel else "") + (" " + after if after else "")).strip()
-    return " ".join(str(context.get("title") or "").split())[:120]
+    return vocab.sanitize_context(context.get("title"))[:120]
 
 
 def context_all(context: dict | str | None) -> str:
@@ -851,15 +851,16 @@ def context_all(context: dict | str | None) -> str:
     if not context:
         return ""
     if isinstance(context, str):
-        return context
-    return " ".join(str(context.get(k) or "") for k in ("before", "dictated", "selection", "after", "title", "app"))
+        return vocab.sanitize_context(context)
+    return " ".join(s for k in ("before", "dictated", "selection", "after", "title", "app")
+                    if (s := vocab.sanitize_context(context.get(k))))
 
 
 def context_before(context: dict | str | None) -> str:
     """The text right before the cursor: the field's, then what this dictation has typed so far."""
     if not isinstance(context, dict):
         return ""
-    return " ".join(str(context.get(k) or "") for k in ("before", "dictated")).strip()
+    return " ".join(s for k in ("before", "dictated") if (s := vocab.sanitize_context(context.get(k)))).strip()
 
 
 DICTATED_CHARS = 120       # of a streamed dictation's text so far, as the turn before this one
@@ -1474,8 +1475,8 @@ class Engine:
             res["reason"] = "short"
             return {**res, "ms": 0}
         # only the words this dictation may need (heard, spelled alike, or in the field): the speech model was already
-        # biased toward all of them
-        use = vocab.ranked(vocab.relevant(all_terms, raw, context_all(context)), raw, context_all(context))
+        # biased toward all of them (no 40-word cap on polish)
+        use = vocab.ranked(vocab.relevant(all_terms, raw, context_all(context)), raw, context_all(context), limit=None)
         try:
             self._ready(res, model_id)
             # the deadline starts once the model is loaded: a load never counts against the polish timeout
@@ -1729,13 +1730,17 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
         return {**res, "ms": 0}
     all_terms = vocab.load() if terms is None else vocab.normalize(terms)
     ctx = context if isinstance(context, dict) else ({"title": context} if context else None)
-    use = vocab.ranked(vocab.relevant(all_terms, raw, context_all(ctx)), raw, context_all(ctx))
+    # Cloud polish gets the full active vocabulary (ranked by relevance, uncapped) so cross-script homophones
+    # (布兰德 → Blender, 迪普西克 → DeepSeek) are always visible to the model; the unspoken-terms guard keeps
+    # unused terms from being invented.
+    use = vocab.ranked(all_terms, raw, context_all(ctx), limit=None)
     try:
         cfg = polish_cloud.settings(cloud)
         res["model"] = cfg["provider"] + ":" + cfg["model"]
         limit = (structure_timeout_s() if structured else CLOUD_TIMEOUT) + CLOUD_PER_CHAR * len(raw)
         if mode == "structure_light":   # Light's job and the structuring in one call: the words and context too
-            msgs = [{"role": "system", "content": structure_light_system()}]
+            sys_prompt = structure_light_system() + (polish_cloud.SECOND_NOTE if polish_cloud.second_of(ctx) else "")
+            msgs = [{"role": "system", "content": sys_prompt}]
             for q, a in STRUCTURE_EXAMPLES:
                 msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
             msgs.append({"role": "user", "content": polish_cloud.user_message(raw, [t["term"] for t in use], ctx, variant)})

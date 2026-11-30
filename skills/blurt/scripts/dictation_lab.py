@@ -564,7 +564,17 @@ def parse_spec(spec: str | dict | None) -> dict:
         elif k in ("vocab", "context", "rehear", "cloud"):
             cfg[k] = onoff(v)
         elif k == "second":
-            cfg["second"] = str(v).lower() in ("apple", "on", "1", "true", "yes") if not isinstance(v, bool) else v
+            if isinstance(v, bool):
+                cfg["second"] = v
+            else:
+                sv = str(v).strip()
+                low = sv.lower()
+                if low in ("off", "false", "0", "no", "none", ""):
+                    cfg["second"] = False
+                elif low in ("apple", "on", "1", "true", "yes"):
+                    cfg["second"] = True
+                else:
+                    cfg["second"] = sv        # "whole" or an ASR model_id (e.g. fun-asr-nano-mlx, sensevoice-small)
         elif k == "mode":
             if v not in ("pieces", "windows", "whole"):
                 raise Fail(f"mode must be pieces, windows or whole, not {v}", "usage")
@@ -594,9 +604,13 @@ def config_key(cfg: dict) -> str:
              f"mode={cfg.get('mode') or 'pieces'}"]
     if cfg.get("language"):
         parts.append(f"language={cfg['language']}")
+    sec = cfg.get("second", True)
     if cfg.get("cloud") and cfg.get("polish"):
-        # with macOS's transcript as a second opinion (runs from before it keep "cloud=on": they had none)
-        parts.append("cloud=on" + (",second=apple" if cfg.get("second", True) else ""))
+        # with macOS's (or another model's) transcript as a second opinion (runs from before it keep "cloud=on")
+        sec_tag = (",second=apple" if sec is True else f",second={sec}" if sec else "")
+        parts.append("cloud=on" + sec_tag)
+    elif isinstance(sec, str) and sec:
+        parts.append(f"second={sec}")
     # only when on: the runs from before hearing again keep their keys
     if cfg.get("rehear") and (cfg.get("mode") or "pieces") != "whole":
         parts.append("rehear=on")
@@ -748,13 +762,44 @@ class Servers:
             return ""
         return (d.get("text") or "").strip() if d.get("ok") else ""
 
-    def structure(self, text: str, model: str | None, vocab: bool, timeout: float | None = None) -> dict:
+    def asr_second(self, wav: Path, model: str, vocab: bool, language: str | None, hint: str = "",
+                   before: str = "") -> dict:
+        """A second ASR model on its own warm server (`asr-second-serve`), for comparing second-transcript models
+        (fun-asr-nano-mlx, sensevoice-small, qwen3-asr-0.6b-mlx) without evicting the primary model."""
+        args = ["serve", "--name", "asr-second-serve", "--model-id", model, "--idle", "300", "--exit-after", "900"]
+        if not self.ensure("asr-second-serve", "transcribe.py", args):
+            raise Fail(f"the second speech model server ({model}) did not start", "asr_unavailable")
+        req = {"cmd": "note", "wav": str(wav), "language": language or "auto", "purpose": "dictation",
+               "model_id": model, "vocab": True if vocab else []}
+        if hint:
+            req["hint"] = hint
+        if before:
+            req["before"] = before
+        r = self.call("asr-second-serve", req, 180)
+        for _ in range(2):
+            if r is not None:
+                break
+            time.sleep(1)
+            if self.ensure("asr-second-serve", "transcribe.py", args):
+                r = self.call("asr-second-serve", req, 180)
+        if not r or not r.get("ok"):
+            raise Fail((r or {}).get("error") or "second speech model failed", (r or {}).get("code") or "asr_failed")
+        return r
+
+    def structure(self, text: str, model: str | None, vocab: bool, timeout: float | None = None,
+                  light: bool = False, context: dict | None = None, variant: str | None = None) -> dict:
         """polish.py serve's structuring pass (Structured, Auto), as the app calls it at key-up."""
         if not self.ensure("polish-serve", "polish.py", ["serve", "--idle", "300", "--exit-after", "900"]):
             return {"ok": True, "text": text, "fell_back": True, "reason": "unavailable"}
         req = {"cmd": "structure", "text": text, "vocab": None if vocab else []}
         if self.cloud:
             req["cloud"] = self.cloud
+        if light:
+            req["light"] = True
+        if context:
+            req["context"] = context
+        if variant:
+            req["variant"] = variant
         if timeout:
             req["timeout"] = timeout
         if model:
@@ -958,23 +1003,41 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
                     w["asr_ms"] = int((time.perf_counter() - t1) * 1000)
                     asr_ms += w["asr_ms"]
                 windows.append(w)
-        # cloud polish's second opinion (the app: DictationStream's second transcript): macOS's recogniser on each
-        # window's audio (each piece's without hearing again); on a take sent whole (a cloud recogniser at key-up), on
-        # the take's own pieces, joined — they were the live text while talking
+        # cloud polish's second opinion (the app: DictationStream's second transcript): macOS's recogniser (or a
+        # configured local model / whole-take pass) on each window's audio (each piece's without hearing again); on a
+        # take sent whole (a cloud recogniser at key-up), on the take's own pieces, joined.
         seconds: list[str] = []
-        want_second = bool(cfg.get("cloud") and cfg.get("polish") and cfg.get("second", True)
-                           and hasattr(backend, "second"))
+        second_ms = 0
+        sec_opt = cfg.get("second", True)
+        explicit_second = isinstance(sec_opt, str) and bool(sec_opt)
+        want_second = bool((explicit_second or (cfg.get("cloud") and cfg.get("polish") and sec_opt))
+                           and (sec_opt == "whole" or (explicit_second and hasattr(backend, "asr_second"))
+                                or hasattr(backend, "second")))
         if want_second:
-            spans = [(ms_[0]["a"], ms_[-1]["b"]) for ms_ in ([pieces[i] for i in w["pieces"]] for w in windows)] if windows \
-                else [(q["a"], q["b"]) for q in pieces]
-            if cfg.get("mode") == "whole" and len(segs) > 1:
-                spans = [(int(float(g_.get("start", 0)) * SR), int(float(g_.get("end", 0)) * SR)) for g_ in segs]
-            for k, (a, b) in enumerate(spans):
-                p = Path(td) / f"s{k}.wav"
-                write_samples(p, x[max(0, a):min(len(x), b)])
-                seconds.append(backend.second(p, cfg.get("language")))
-            if cfg.get("mode") == "whole" and len(spans) > 1:
-                seconds = [join_pieces(seconds, [g_.get("pause_after") for g_ in segs])]
+            if sec_opt == "whole":
+                p = Path(td) / "second_whole.wav"
+                write_samples(p, x)
+                t1 = time.perf_counter()
+                r2 = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), "", cfg.get("language"), **extra)
+                second_ms += int((time.perf_counter() - t1) * 1000)
+                seconds = [(r2.get("text") or "").strip()]
+            else:
+                spans = [(ms_[0]["a"], ms_[-1]["b"]) for ms_ in ([pieces[i] for i in w["pieces"]] for w in windows)] if windows \
+                    else [(q["a"], q["b"]) for q in pieces]
+                if cfg.get("mode") == "whole" and len(segs) > 1:
+                    spans = [(int(float(g_.get("start", 0)) * SR), int(float(g_.get("end", 0)) * SR)) for g_ in segs]
+                for k, (a, b) in enumerate(spans):
+                    p = Path(td) / f"s{k}.wav"
+                    write_samples(p, x[max(0, a):min(len(x), b)])
+                    t1 = time.perf_counter()
+                    if isinstance(sec_opt, str) and sec_opt != "apple":
+                        r2 = backend.asr_second(p, sec_opt, bool(cfg.get("vocab")), cfg.get("language"), **extra)
+                        seconds.append((r2.get("text") or "").strip())
+                    else:
+                        seconds.append(backend.second(p, cfg.get("language")))
+                    second_ms += int((time.perf_counter() - t1) * 1000)
+                if cfg.get("mode") == "whole" and len(spans) > 1:
+                    seconds = [join_pieces(seconds, [g_.get("pause_after") for g_ in segs])]
     for q in pieces:
         q.pop("a", None); q.pop("b", None)
     units = windows or pieces
@@ -984,8 +1047,10 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     raw = join_pieces([q["raw"] for q in units], [q["pause_after"] for q in units])
     heard = join_pieces([q["asr_text"] for q in units], [q["pause_after"] for q in units])
     tags = [q["tag"] for q in units if q.get("tag")]
+    sec_joined = (seconds[0] if sec_opt == "whole" and seconds
+                  else join_pieces([q.get("second") or "" for q in units], [q["pause_after"] for q in units])) or None
     out = {"segments": pieces, "raw": raw, "asr_text": heard, "polished": None, "text": raw, "fell_back": False,
-           "second": join_pieces([q.get("second") or "" for q in units], [q["pause_after"] for q in units]) or None,
+           "second": sec_joined,
            "reason": None, "repaired": [], "terms_applied": terms, "asr_model": model, "polish_model": None,
            "language": language, "tags": tags, **tag_summary(tags)}
     if windows:
@@ -1009,18 +1074,30 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
         answers.append(r)
         return r
 
-    def structure(text: str) -> dict:
+    def structure(text: str, *, light: bool = False, wctx: dict | None = None) -> dict:
         # Structured / Auto: the polish model's structuring pass over the whole take (polish.py `structure`)
         nonlocal structure_ms
         t1 = time.perf_counter()
-        r = backend.structure(text, cfg.get("polish_model"), bool(cfg.get("vocab")))
+        kw = {"light": True, "context": wctx, **extra} if light else {}
+        r = backend.structure(text, cfg.get("polish_model"), bool(cfg.get("vocab")), **kw)
         structure_ms = int((time.perf_counter() - t1) * 1000)
         return r
     # cloud polish with the second transcript runs once over the whole take at key-up, as in the app
     # (DictationStream.polishAtKeyUp): window by window it made the founder's takes worse (docs/design/dictation.md
     # §Second transcript)
-    at_keyup = want_second and any(seconds)
-    if cfg.get("polish") and raw.strip() and style != "verbatim" and cfg.get("mode") == "windows" and not at_keyup and \
+    at_keyup = want_second and bool(sec_joined)
+    one_call_structured = bool(cfg.get("cloud") and cfg.get("polish") and style == "structured"
+                               and can_structure and at_keyup)
+    if one_call_structured and raw.strip():
+        wctx = {**(ctx or {}), "second": sec_joined} if sec_joined else ctx
+        s_ = structure(raw, light=True, wctx=wctx)
+        structured = {**s_, "input": raw}
+        load_ms += int(s_.get("load_ms") or 0)
+        out.update(polished=s_.get("polished"), text=(s_.get("text") or raw), fell_back=bool(s_.get("fell_back")),
+                   reason=s_.get("reason") if s_.get("fell_back") else None, repaired=s_.get("repaired") or [],
+                   polish_model=s_.get("model"), context_used=bool(s_.get("context")), last_polish_ms=0)
+        out["terms_applied"] += [t for t in s_.get("terms") or [] if t not in out["terms_applied"]]
+    elif cfg.get("polish") and raw.strip() and style != "verbatim" and cfg.get("mode") == "windows" and not at_keyup and \
             (len(units) > 1 or (style == "structured" and can_structure)):
         t1 = time.perf_counter()
         guard = getattr(backend, "guard", None)
@@ -1043,8 +1120,7 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
         out["terms_applied"] += [t for a in answers for t in a.get("terms") or [] if t not in out["terms_applied"]]
     elif cfg.get("polish") and raw.strip() and style != "verbatim":
         t1 = time.perf_counter()
-        sec = join_pieces([q.get("second") or "" for q in units], [q["pause_after"] for q in units])
-        r = one(raw, {**(ctx or {}), "second": sec} if sec else ctx)
+        r = one(raw, {**(ctx or {}), "second": sec_joined} if sec_joined else ctx)
         polish_ms = int((time.perf_counter() - t1) * 1000)
         load_ms += int(r.get("load_ms") or 0)
         out.update(polished=r.get("polished"), text=(r.get("text") or raw), fell_back=bool(r.get("fell_back")),
@@ -1064,8 +1140,8 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     s_text = structured.get("text") if structured and not structured.get("fell_back") else None
     st = styles.apply_style(light_text if s_text is not None else out["text"], style, cat, s_text)
     out.update(text=st["text"], style={"style": style, "category": cat, "rendered": st["rendered"], "variant": st["variant"]})
-    out["timings"] = {"asr_ms": asr_ms, "polish_ms": polish_ms, "structure_ms": structure_ms, "load_ms": load_ms,
-                      "style_ms": int((time.perf_counter() - t2) * 1000),
+    out["timings"] = {"asr_ms": asr_ms, "second_ms": second_ms, "polish_ms": polish_ms, "structure_ms": structure_ms,
+                      "load_ms": load_ms, "style_ms": int((time.perf_counter() - t2) * 1000),
                       "last_polish_ms": out.get("last_polish_ms", 0), "last_asr_ms": last_asr_ms,
                       "windows": len(windows),
                       "after_keyup_ms": out.get("last_polish_ms", 0) + structure_ms,

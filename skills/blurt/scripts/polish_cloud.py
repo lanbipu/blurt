@@ -26,6 +26,8 @@ import time
 import urllib.error
 import urllib.request
 
+import dictation_vocab as vocab
+
 PRESETS = {
     # DeepSeek's Flash with thinking off: the measured default (median 0.95 s, p90 2.1 s from Beijing)
     "deepseek": {"base_url": "https://api.deepseek.com", "model": "deepseek-flash", "protocol": "openai"},
@@ -121,22 +123,24 @@ def user_message(text: str, terms: list[str], context: dict | None, variant: str
     lines = []
     if terms:
         lines.append("Words: " + ", ".join(terms))
-    app = " ".join(str(ctx.get("app") or "").split())[:40]
+    app = vocab.sanitize_context(ctx.get("app"))[:40]
     if app or variant:
         note = {"chat": " (a chat message: keep its tone)",
                 "terminal": " (a terminal: a shell command stays a command, in lower case with no full stop)"}.get(variant or "", "")
         lines.append("App: " + (app or "—") + note)
-    recent = [" ".join(str(r).split())[:RECENT_CHARS] for r in (ctx.get("recent") or [])[-RECENT_N:] if str(r).strip()]
+    recent = [s[:RECENT_CHARS] for r in (ctx.get("recent") or [])[-RECENT_N:] if (s := vocab.sanitize_context(r))]
     if recent:
         lines.append("Recent dictations:")
         lines += ["- " + r for r in recent]
     near = ""
     if any(ctx.get(k) for k in ("before", "after", "selection")):
-        before = " ".join(str(ctx.get("before") or "").split())[-NEAR_CHARS:]
-        after = " ".join(str(ctx.get("after") or "").split())[:NEAR_CHARS]
+        before = vocab.sanitize_context(ctx.get("before"))[-NEAR_CHARS:]
+        after = vocab.sanitize_context(ctx.get("after"))[:NEAR_CHARS]
         # the dictation's own text so far is the turn before; the field's text before it, only when nothing was
         # dictated yet
-        near = ((before if not ctx.get("dictated") else "") + " ▮ " + after).strip()
+        head = before if not ctx.get("dictated") else ""
+        if head or after:
+            near = (head + " ▮ " + after).strip()
     if near and near != "▮":
         lines.append("Near the cursor: " + near)
     second = second_of(ctx)
@@ -153,7 +157,7 @@ def messages(text: str, terms: list[str], context: dict | None, variant: str | N
     m = [{"role": "system", "content": LIGHT + (SECOND_NOTE if second_of(context) else "")}]
     for q, a in EXAMPLES:
         m += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
-    so = " ".join(str((context or {}).get("dictated") or "").split())[-200:] if isinstance(context, dict) else ""
+    so = vocab.sanitize_context((context or {}).get("dictated"))[-200:] if isinstance(context, dict) else ""
     if so:
         m += [{"role": "user", "content": "Dictation: " + so}, {"role": "assistant", "content": so}]
     return m + [{"role": "user", "content": user_message(text, terms, context, variant)}]

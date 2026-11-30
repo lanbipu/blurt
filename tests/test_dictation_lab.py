@@ -629,3 +629,14 @@ def test_cloud_settings_prefers_v2_record_cloud(home, monkeypatch):
     }), encoding="utf-8")
     assert L._cloud_v2_config() is None
     assert L.parse_spec("current")["cloud"] is False
+
+
+def test_second_transcript_config_accepts_model_ids_and_whole(home):
+    c_mod = L.parse_spec("mode=windows,cloud=on,second=fun-asr-nano-mlx")
+    c_whole = L.parse_spec("mode=windows,cloud=on,second=whole")
+    c_off = L.parse_spec("mode=windows,cloud=on,second=off")
+    c_local = L.parse_spec("mode=windows,cloud=off,second=qwen3-asr-0.6b-mlx")
+    assert c_mod["second"] == "fun-asr-nano-mlx" and "second=fun-asr-nano-mlx" in c_mod["key"]
+    assert c_whole["second"] == "whole" and "second=whole" in c_whole["key"]
+    assert c_off["second"] is False and "second=" not in c_off["key"]
+    assert c_local["second"] == "qwen3-asr-0.6b-mlx" and "second=qwen3-asr-0.6b-mlx" in c_local["key"]

@@ -860,7 +860,7 @@ final class DictationStream {
                 _ done: @escaping (Result) -> Void) {
         self.keyUp = keyUp
         self.onlyForLists = onlyForLists
-        let oneCall = structure && !onlyForLists && opt.cloud != nil && opt.polish && !opt.polishAtKeyUp && !opt.wholeAtKeyUp
+        let oneCall = structure && !onlyForLists && opt.cloud != nil && opt.polish && !opt.wholeAtKeyUp
         lock.locked { lightInStructure = oneCall }
         lock.locked { finished = done; delivered = false }
         live.stop()             // no more interim requests: an answer under way still shows until its piece is in
@@ -971,6 +971,14 @@ final class DictationStream {
         let light = lock.locked { lightSkipped }
         var ctx = lock.locked { context }?.payload ?? [:]
         if opt.cloud != nil, !opt.recent.isEmpty { ctx["recent"] = opt.recent }
+        if light, opt.second {
+            let (us, gaps) = lock.locked { (units, unitGaps) }
+            let until = DispatchTime.now() + DictationStream.secondWait
+            let secs = us.map { secondOf($0, until: until) ?? "" }
+            let second = DictationStitch.joinPieces(secs, pauses: gaps)
+            if !second.isEmpty { ctx["second"] = second }
+            r.windows = lock.locked { windows }.map(describeWindow)
+        }
         let s = onlyForLists && opt.cloud != nil
             ? Dictation.structure(r.text, timeout: DictationCloud.requestBudget(chars: r.text.count), loadBudget: opt.loadBudget,
                                   vocab: opt.vocab, cloud: opt.cloud, localFallback: false)
@@ -1058,7 +1066,12 @@ final class DictationStream {
         let raw = DictationStitch.joinPieces(us.map(\.raw), pauses: gaps)
         let heard = DictationStitch.joinPieces(us.map(\.asrText), pauses: gaps)
         if opt.polish, opt.polishAtKeyUp, let last = us.last, !raw.isEmpty, !lock.locked({ skipped }) {
-            polishTake(raw, into: last, units: us, gaps: gaps)
+            if lock.locked({ lightInStructure }) {
+                // Structured + cloud + second: skip polishTake so structure(&r) does one structure_light call with Also heard
+                lock.locked { lightSkipped = true }
+            } else {
+                polishTake(raw, into: last, units: us, gaps: gaps)
+            }
         }
         // polish's windows, then the clause still carried (the dictation ended in it: its ending stays); or the one
         // polish at key-up
