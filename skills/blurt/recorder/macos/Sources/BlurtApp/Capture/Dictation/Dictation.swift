@@ -1556,7 +1556,7 @@ final class Dictation {
     /// The take that is listening now, as it goes on its way once stopped (or waits for Esc's Undo).
     private func take(duration: Double, wav url: URL, stream s: DictationStream, keyUp: CFTimeInterval,
                       switches: DictationSwitches?) -> DictationTake {
-        let polish = Dictation.polishOn && polishModel != nil
+        let polish = Dictation.polishOn && (polishModel != nil || s.opt.cloud != nil)
         // Structured / Auto (the style as the take ends: ⇧ and the island may have changed it): one structuring pass
         let structure = (styleDecision?.style == .structured || styleDecision?.style == .auto) && polish
         let take = DictationTake(id: entryID, front: front, frontKey: frontKey, started: startedAt, duration: duration,

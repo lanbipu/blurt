@@ -368,7 +368,10 @@ _UNIT_SPAN = re.compile(rf"[{_CJK}]|[A-Za-zＡ-Ｚａ-ｚ]+(?:['’][A-Za-z]+)?|
 _CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10_000, "亿": 100_000_000}
 _NUMERAL = set(_CN_DIGITS) | set(_CN_UNITS) | {"点"}
-_NUM_RUN = re.compile(r"[零〇一二两三四五六七八九十百千万亿]+(?:点[零〇一二两三四五六七八九]+[万亿]?)?|[0-9]+(?:[.,:][0-9]+)*%?")
+_NUM_RUN = re.compile(
+    r"(?:百分之)?[零〇一二两三四五六七八九十百千万亿]+(?:点[零〇一二两三四五六七八九]+[万亿]?)?"
+    r"|百分之[0-9]+(?:\.[0-9]+)?|[0-9]+(?:[.,:][0-9]+)*%?"
+)
 _PUNCT_GAP = re.compile(r"[，。、；：！？,.;:!?\n]")
 
 
@@ -428,21 +431,34 @@ def cn_digits(s: str) -> str | None:
 
 def same_number(said: str, wrote: str) -> bool:
     """`wrote` is `said` exactly, or the same value in digits (三十 → 30, 十七点二 → 17.2, 五零零 → 500, 二点三点一 →
-    2.3.1). 一点二万 → 一万二 is not: only a conversion to digits is allowed."""
+    2.3.1, 百分之四十五 → 45%). 一点二万 → 一万二 is not: only a conversion to digits is allowed."""
     a = re.sub(r"\s+", "", unicodedata.normalize("NFKC", said))
     b = re.sub(r"\s+", "", unicodedata.normalize("NFKC", wrote))
     if a == b:
         return True
+    a_pct = a.startswith("百分之") or a.endswith("%")
+    b_pct = b.startswith("百分之") or b.endswith("%")
+    if a_pct or b_pct:
+        if not (a_pct and b_pct):
+            return False
+        a_core = a[3:] if a.startswith("百分之") else a[:-1]
+        b_core = b[3:] if b.startswith("百分之") else b[:-1]
+        if not a_core or not b_core:
+            return False
+        if not re.fullmatch(r"[0-9.,]+", b_core):
+            return False
+        v, w = cn_number(a_core), cn_number(b_core.replace(",", ""))
+        return v is not None and w is not None and abs(v - w) < 1e-9
     m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([万亿])", b.replace(",", ""))
     if m:                                                # digits with the unit kept: 一点二万 → 1.2 万, 一万 → 1 万
         v = cn_number(a)
         return v is not None and abs(v - float(m.group(1)) * _CN_UNITS[m.group(2)]) < 1e-6
-    if not re.fullmatch(r"[0-9.,:%]+", b):
+    if not re.fullmatch(r"[0-9.,:]+", b):
         return False
     seq = "".join("." if c == "点" else c if c.isdigit() else str(_CN_DIGITS[c]) if c in _CN_DIGITS else "?" for c in a)
     if "?" not in seq and seq == b.replace(",", ""):
         return True                                      # read digit by digit (五零零, a version 二点三点一)
-    v, w = cn_number(a), cn_number(b.replace(",", "").rstrip("%"))
+    v, w = cn_number(a), cn_number(b.replace(",", ""))
     return v is not None and w is not None and abs(v - w) < 1e-9
 
 
@@ -526,6 +542,28 @@ def _splice(out: str, start: int, end: int, text: str, raw: str = "") -> str:
     return left + text + right
 
 
+def _is_num_span(us: list[str]) -> bool:
+    """A span of numerals, optionally prefixed by 百分之 (百分之六, 百分之四十二点五)."""
+    if not us:
+        return True
+    if us[:3] == ["百", "分", "之"] and len(us) > 3:
+        return all(_numeral(u) for u in us[3:])
+    return all(_numeral(u) for u in us)
+
+
+def _expand_num_span(seq: list[str], a: int, b: int) -> tuple[int, int]:
+    """Expand [a, b) across adjacent numerals and a leading 百分之 prefix."""
+    if seq[a:a + 3] == ["百", "分", "之"]:
+        a += 3
+    while a > 0 and _numeral(seq[a - 1]):
+        a -= 1
+    if a >= 3 and seq[a - 3:a] == ["百", "分", "之"]:
+        a -= 3
+    while b < len(seq) and _numeral(seq[b]):
+        b += 1
+    return a, b
+
+
 def repair(raw: str, out: str, allowed: set[str] | None = None, drop_max: int = DROP_MAX) -> tuple[str, list[str]]:
     """→ (out with the dropped spans and changed numbers of `raw` put back, the spans put back). Mechanical: a span goes
     back unless it was said twice, moved, or no longer than `drop_max` units."""
@@ -544,26 +582,20 @@ def repair(raw: str, out: str, allowed: set[str] | None = None, drop_max: int = 
         if tag in ("equal", "insert") or set(range(i1, i2)) & done_raw:
             continue
         lost, new = rv[i1:i2], ov[j1:j2]
-        # numerals left out of a number that is still there (三千五百 → 三千五, 四十二点五 → 四十二): a changed number
+        # numerals left out of a number that is still there (三千五百 → 三千五, 四十二点五 → 四十二, 百分之六 → 6%):
         touches = (j1 > 0 and _numeral(ov[j1 - 1])) or (j1 < len(ov) and _numeral(ov[j1]))
-        if all(map(_numeral, lost + new)) and lost and (new or touches):
+        if _is_num_span(lost) and _is_num_span(new) and lost and (new or touches):
             if not new:                                 # the number run in the output around where they went
                 j1, j2 = (j1 - 1, j1) if j1 > 0 and _numeral(ov[j1 - 1]) else (j1, j1 + 1)
             # a number said one way and written another: the whole number run on both sides
-            a, b = i1, i2
-            while a > 0 and _numeral(rv[a - 1]):
-                a -= 1
-            while b < len(rv) and _numeral(rv[b]):
-                b += 1
-            c, d = j1, j2
-            while c > 0 and _numeral(ov[c - 1]):
-                c -= 1
-            while d < len(ov) and _numeral(ov[d]):
-                d += 1
-            said, wrote = raw[r[a][1]:r[b - 1][2]], out[o[c][1]:o[d - 1][2]]
+            a, b = _expand_num_span(rv, i1, i2)
+            c, d = _expand_num_span(ov, j1, j2)
+            r_end = r[b - 1][2] + (1 if raw[r[b - 1][2]:r[b - 1][2] + 1] == "%" else 0)
+            o_end = o[d - 1][2] + (1 if out[o[d - 1][2]:o[d - 1][2] + 1] == "%" else 0)
+            said, wrote = raw[r[a][1]:r_end], out[o[c][1]:o_end]
             said_elsewhere = _seq_in(ov[c:d], rv[:a] + ["|"] + rv[b:])      # a value said elsewhere in the dictation
             if not same_number(said, wrote) and not said_elsewhere and not (set(range(c, d)) & done_out):
-                edits.append((o[c][1], o[d - 1][2], said, f"{wrote}→{said}"))
+                edits.append((o[c][1], o_end, said, f"{wrote}→{said}"))
                 done_out |= set(range(c, d))
                 done_raw |= set(range(a, b))
             continue

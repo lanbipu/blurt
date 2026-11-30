@@ -193,6 +193,10 @@ final class DictationStream {
         /// cloud polish failed and the local model (or nothing) polished instead: polish.py's code (auth, rate_limited,
         /// network …) — a key refused is said once a day (Dictation.afterPaste), not left to fall back unseen
         var polishCloudError: String?
+        /// which polish path ran: cloud_light | cloud_structure_light | cloud_structure | local | none
+        var polishPath: String?
+        /// terms or app/title names the unspoken-terms guard reverted because they were not said in raw
+        var unspoken: [String] = []
         /// each piece's language tag and how sure the model was (transcribe.py's `tag`; the history keeps them)
         var tags: [[String: Any]] = []
         /// the windows the pieces were heard again in (§Hearing again): pieces, start / end, what the pieces said and
@@ -972,11 +976,23 @@ final class DictationStream {
                                   vocab: opt.vocab, cloud: opt.cloud, localFallback: false)
             : Dictation.structure(r.text, timeout: opt.structureTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab, cloud: opt.cloud,
                                   light: light, context: light && !ctx.isEmpty ? ctx : nil, variant: light ? opt.variant : nil)
+        if let ce = s?["cloud_error"] as? String, !ce.isEmpty, r.polishCloudError == nil {
+            r.polishCloudError = ce
+        }
         if light, s?["fell_back"] as? Bool != false {
             // the one call failed: the text whose Light was skipped still gets it, as without the shortcut
             let l = Dictation.polish(r.text, timeout: opt.polishTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab,
                                      context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud)
-            if let t = l?["text"] as? String, !t.isEmpty, l?["fell_back"] as? Bool != true { r.text = t }
+            if let ce = l?["cloud_error"] as? String, !ce.isEmpty, r.polishCloudError == nil { r.polishCloudError = ce }
+            if let t = l?["text"] as? String, !t.isEmpty, l?["fell_back"] as? Bool != true {
+                r.text = t
+                if r.model == nil { r.model = l?["model"] as? String }
+                if l?["context"] as? Bool == true { r.contextUsed = true }
+                for term in (l?["terms"] as? [String] ?? []) where !r.terms.contains(term) { r.terms.append(term) }
+                r.repaired.append(contentsOf: l?["repaired"] as? [String] ?? [])
+                r.unspoken.append(contentsOf: l?["unspoken"] as? [String] ?? [])
+                r.polishPath = l?["cloud"] as? Bool == true ? "cloud_light" : (l?["model"] != nil ? "local" : "none")
+            }
         }
         let ms = Int((CACurrentMediaTime() - t0) * 1000)
         r.timing["structure_ms"] = ms
@@ -984,9 +1000,22 @@ final class DictationStream {
         r.structureReason = s?["fell_back"] as? Bool == true ? (s?["reason"] as? String ?? "error") : nil
         if let t = s?["text"] as? String, !t.isEmpty, s?["fell_back"] as? Bool != true {
             r.structured = t
+            // oneCall (`light == true`) skips window-level Light, so this single call IS the polish pass: propagate
+            // its model, terms, context, repaired/unspoken metadata so history doesn't log model: null.
+            if light || r.model == nil, let m = s?["model"] as? String { r.model = m }
+            if s?["context"] as? Bool == true { r.contextUsed = true }
+            for term in (s?["terms"] as? [String] ?? []) where !r.terms.contains(term) { r.terms.append(term) }
+            r.repaired.append(contentsOf: s?["repaired"] as? [String] ?? [])
+            r.unspoken.append(contentsOf: s?["unspoken"] as? [String] ?? [])
+            if s?["cloud"] as? Bool == true {
+                r.polishPath = light ? "cloud_structure_light" : "cloud_structure"
+            } else if s?["model"] != nil, r.polishPath == nil || r.polishPath == "none" {
+                r.polishPath = "local"
+            }
         }
         emit(["event": "dictation_structure", "id": id, "ms": ms, "list": s?["list"] as? Bool ?? false, "light": light,
-              "fell_back": s?["fell_back"] as? Bool ?? (s == nil), "reason": s?["reason"] ?? NSNull()])
+              "fell_back": s?["fell_back"] as? Bool ?? (s == nil), "reason": s?["reason"] ?? NSNull(),
+              "cloud_error": s?["cloud_error"] ?? NSNull()])
     }
     /// Translate: the text in its style (Structured's when it picked it) through polish.py's `translate`, into the other
     /// language of the one the speech model heard — or Settings' fixed target; nothing is sent when the take is
@@ -1075,6 +1104,14 @@ final class DictationStream {
         r.windows = ws.map(describeWindow)
         r.fellBackParts = parts
         r.polishCloudError = pol.lazy.compactMap { $0["cloud_error"] as? String }.first
+        r.unspoken = us.flatMap { ($0.polish?["unspoken"] as? [String]) ?? [] }
+        if pol.contains(where: { $0["cloud"] as? Bool == true }) {
+            r.polishPath = "cloud_light"
+        } else if pol.contains(where: { $0["model"] is String && ($0["fell_back"] as? Bool != true) }) {
+            r.polishPath = "local"
+        } else {
+            r.polishPath = "none"
+        }
         return r
     }
 
@@ -1112,6 +1149,7 @@ final class DictationStream {
                 "pieces_text": w.piecesText, "raw": w.raw, "asr_ms": ms, "heard_again": ms > 0,
                 "polish_in": w.polishInput, "text": w.text, "polish_ms": Int(max(0, w.polishSpan.1 - w.polishSpan.0) * 1000),
                 "fell_back": w.polish?["fell_back"] as? Bool ?? false, "reason": w.polish?["reason"] ?? NSNull(),
+                "cloud_error": w.polish?["cloud_error"] ?? NSNull(),
                 "second": lock.locked { w.second } ?? NSNull()]
     }
 
@@ -1123,6 +1161,7 @@ final class DictationStream {
                                 "asr_text": p.asrText, "raw": p.raw, "asr_ms": ms(p.asrSpan), "text": p.text,
                                 "polish_in": p.polishInput, "polished": p.polishedPart, "polish_ms": ms(p.polishSpan),
                                 "fell_back": p.polish?["fell_back"] as? Bool ?? false, "reason": p.polish?["reason"] ?? NSNull(),
+                                "cloud_error": p.polish?["cloud_error"] ?? NSNull(),
                                 "repaired": p.polish?["repaired"] as? [String] ?? [], "load_ms": p.loadMS,
                                 "tag": p.asr?["tag"] ?? NSNull(), "case": p.polish?["case"] ?? NSNull(), "covered": p.covered]
         let g: Double? = p.index < gaps.count ? gaps[p.index] : nil
@@ -1200,10 +1239,19 @@ final class DictationStream {
                                 "asr_text": r["asr_text"] as? String ?? raw, "raw": raw, "asr_ms": timing["asr_ms"] ?? 0,
                                 "text": text, "polish_in": raw, "polished": pol?["polished"] ?? NSNull(),
                                 "polish_ms": timing["polish_ms"] ?? 0, "fell_back": pol?["fell_back"] as? Bool ?? false,
-                                "reason": pol?["reason"] ?? NSNull(), "repaired": pol?["repaired"] as? [String] ?? [],
+                                "reason": pol?["reason"] ?? NSNull(), "cloud_error": pol?["cloud_error"] ?? NSNull(),
+                                "repaired": pol?["repaired"] as? [String] ?? [],
                                 "case": pol?["case"] ?? NSNull()]])
         if let t = r["tag"] as? [String: Any] { out.tags = [t] }
         out.polishCloudError = pol?["cloud_error"] as? String
+        out.unspoken = pol?["unspoken"] as? [String] ?? []
+        if pol?["cloud"] as? Bool == true {
+            out.polishPath = "cloud_light"
+        } else if pol?["model"] is String, pol?["fell_back"] as? Bool != true {
+            out.polishPath = "local"
+        } else {
+            out.polishPath = "none"
+        }
         return out
     }
 

@@ -86,6 +86,12 @@ public struct DictationEntry: Identifiable, Hashable {
     /// only my voice (docs/design/voiceprint.md): the spans of the take another speaker said, left out of the text —
     /// in seconds of the kept audio, which is the take as recorded (nil: nothing left out, or the switch off)
     public var voiceDropped: [[Double]]?
+    /// cloud polish failure code when cloud polish fell back (auth, rate_limited, timeout, network …); nil when ok
+    public var cloudError: String?
+    /// which polish path ran: cloud_light | cloud_structure_light | cloud_structure | local | none
+    public var polishPath: String?
+    /// terms or app/title names the unspoken-terms guard reverted because they were not said in raw
+    public var unspoken: [String]?
 
     public init(id: String, time: Date, app: String?, bundle: String?, duration: Double, raw: String, polished: String?,
                 text: String, model: String?, fellBack: Bool, reason: String?, insert: String, audio: String? = nil,
@@ -130,6 +136,9 @@ public struct DictationEntry: Identifiable, Hashable {
         if let p = pieces, !p.isEmpty { o["pieces"] = p.map(\.json) }
         if let w = windows, !w.isEmpty { o["windows"] = w.map(\.json) }
         if let v = voiceDropped, !v.isEmpty { o["voice_dropped"] = v }
+        if let e = cloudError, !e.isEmpty { o["cloud_error"] = e }
+        if let p = polishPath, !p.isEmpty { o["polish_path"] = p }
+        if let u = unspoken, !u.isEmpty { o["unspoken"] = u }
         style?.write(into: &o)
         if let t = translate { o["translate"] = t.json }
         return o
@@ -166,6 +175,9 @@ public struct DictationEntry: Identifiable, Hashable {
         pieces = (o["pieces"] as? [[String: Any]])?.compactMap(DictationPieceRecord.init(json:))
         windows = (o["windows"] as? [[String: Any]])?.compactMap(DictationWindowRecord.init(json:))
         voiceDropped = o["voice_dropped"] as? [[Double]]
+        cloudError = o["cloud_error"] as? String
+        polishPath = o["polish_path"] as? String
+        unspoken = o["unspoken"] as? [String]
         style = DictationStyleRecord(json: o)
         translate = (o["translate"] as? [String: Any]).flatMap(DictationTranslateRecord.init(json:))
     }
@@ -184,6 +196,7 @@ public struct DictationPieceRecord: Hashable {
     public var polished: String?
     public var fellBack: Bool
     public var reason: String?
+    public var cloudError: String?
     /// it began at a hard cut (overlapping the piece before: no pause to cut at for 20 s)
     public var hard = false
     /// heard only as part of its window (the last piece, when the take is heard again): no transcript of its own
@@ -202,6 +215,7 @@ public struct DictationPieceRecord: Hashable {
         polished = o["polished"] as? String
         fellBack = o["fell_back"] as? Bool ?? false
         reason = o["reason"] as? String
+        cloudError = o["cloud_error"] as? String
     }
 
     public var json: [String: Any] {
@@ -212,6 +226,7 @@ public struct DictationPieceRecord: Hashable {
         if let c = committed { o["text"] = c }
         if let p = polished { o["polished"] = p }
         if let w = reason { o["reason"] = w }
+        if let ce = cloudError { o["cloud_error"] = ce }
         if hard { o["hard"] = true }
         if covered { o["covered"] = true }
         return o
@@ -228,6 +243,8 @@ public struct DictationWindowRecord: Hashable {
     public var raw: String
     /// how long hearing it again took (0: one piece, not heard again)
     public var asrMS: Int
+    public var cloudError: String?
+    public var second: String?
 
     public init?(json o: [String: Any]) {
         guard let s = (o["start"] as? NSNumber)?.doubleValue, let e = (o["end"] as? NSNumber)?.doubleValue else { return nil }
@@ -236,11 +253,16 @@ public struct DictationWindowRecord: Hashable {
         piecesText = o["pieces_text"] as? String ?? ""
         raw = o["raw"] as? String ?? ""
         asrMS = o["asr_ms"] as? Int ?? 0
+        cloudError = o["cloud_error"] as? String
+        second = o["second"] as? String
     }
 
     public var json: [String: Any] {
         let r = { (x: Double) in (x * 100).rounded() / 100 }
-        return ["start": r(start), "end": r(end), "pieces": pieces, "pieces_text": piecesText, "raw": raw, "asr_ms": asrMS]
+        var o: [String: Any] = ["start": r(start), "end": r(end), "pieces": pieces, "pieces_text": piecesText, "raw": raw, "asr_ms": asrMS]
+        if let ce = cloudError { o["cloud_error"] = ce }
+        if let sec = second { o["second"] = sec }
+        return o
     }
 }
 

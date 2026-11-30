@@ -584,6 +584,9 @@ extension Dictation {
             entry.style = styleRecord
             entry.fellBackParts = r.fellBackParts
             entry.translate = r.translation
+            entry.cloudError = r.polishCloudError
+            entry.polishPath = r.polishPath
+            entry.unspoken = r.unspoken.isEmpty ? nil : r.unspoken
             entry.asrTags = r.tags.compactMap(DictationLanguageTag.init(json:))
             if keep {
                 entry.pieces = r.pieces.compactMap(DictationPieceRecord.init(json:))

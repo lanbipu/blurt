@@ -275,8 +275,33 @@ class Repair(unittest.TestCase):
         self.assertEqual(fixed, "我们这周新增了三千五百个用户，留存大概是百分之四十二点五。")
         for said, wrote, same in [("三十", "30", True), ("十七点二", "17.2", True), ("五零零", "500", True),
                                   ("二点三点一", "2.3.1", True), ("三万两千", "32000", True), ("一点二万", "12000", True),
-                                  ("一点二万", "一万二", False), ("两百五", "250", False), ("三千五百", "三千五", False)]:
+                                  ("一点二万", "一万二", False), ("两百五", "250", False), ("三千五百", "三千五", False),
+                                  ("百分之六", "6%", True), ("百分之九", "9%", True), ("百分之九十", "90%", True),
+                                  ("百分之四十五", "45%", True), ("百分之二点五", "2.5%", True),
+                                  ("百分之九", "6%", False), ("百分之九", "9", False), ("九", "9%", False)]:
             self.assertEqual(polish.same_number(said, wrote), same, (said, wrote))
+
+    def test_percent_in_digits_is_not_corrupted_by_repair(self):
+        # Stage 1a: 百分之N → N% must stay N% (never repaired into 百分之N%); wrong percent replaces the % too
+        for raw, out in [
+            ("现在放大到百分之六就可以了。", "现在放大到 6% 就可以了。"),
+            ("把头顶留白缩到百分之九。", "把头顶留白缩到 9%。"),
+            ("覆盖率要达到百分之九十以上。", "覆盖率要达到 90% 以上。"),
+            ("这个月的留存大概是百分之四十五。", "这个月的留存大概是 45%。"),
+            ("手续费降到了百分之二点五。", "手续费降到了 2.5%。"),
+        ]:
+            fixed, spans = polish.repair(raw, out)
+            self.assertEqual(fixed, out, (raw, fixed))
+            self.assertEqual(spans, [], (raw, spans))
+            self.assertTrue(polish.guard(raw, fixed)["pass"], raw)
+        # wrong percentage value replaces the whole N% (never leaves a stray %)
+        fixed, spans = polish.repair("把头顶留白缩到百分之九。", "把头顶留白缩到 6%。")
+        self.assertEqual(fixed, "把头顶留白缩到百分之九。")
+        self.assertNotIn("%", fixed)
+        self.assertEqual(spans, ["6%→百分之九"])
+        # dropped percent sign goes back
+        fixed, spans = polish.repair("留存大概是百分之四十五。", "留存大概是 45。")
+        self.assertEqual(fixed, "留存大概是百分之四十五。")
 
     def test_hesitations_and_stutters_may_go(self):
         for raw, out in [("嗯嗯那个我我我想说的是这个先放一放", "我想说的是，这个先放一放。"),

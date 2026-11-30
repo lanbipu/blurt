@@ -79,7 +79,83 @@ class QwenRedo(unittest.TestCase):
         out = b.decode([0.0] * (A.SR * 4))
         self.assertEqual(out[0][2], "我们周五之前要把它改好。")
         self.assertEqual(ctxs[1], "Notes about Gemini.")             # the words, not the text so far
+        self.assertEqual(b.tag_context, "")                          # echo retry drops prior from tag_context too
         self.assertTrue(b.last.get("echo"))
+
+    def test_echo_retry_that_dumps_the_word_list_retries_without_any_context(self):
+        # Long-pause silence (20261201-000345-2569): first decode echoes the prior, second decode with vocab alone
+        # dumps the whole word list (longer than the echo!), so third decode runs with empty context.
+        b = self.backend()
+        b.names = ["Ghostty", "Claude", "Codex", "Gemini", "DeepSeek"]
+        b.context = "Notes about Ghostty, Claude, Codex, Gemini and DeepSeek."
+        b.prior = EchoesPrior.PRIOR
+        ctxs = []
+
+        def dec(x, ctx, prefer):
+            ctxs.append(ctx)
+            if len(ctxs) == 1:
+                return (EchoesPrior.PRIOR, "zh")
+            if len(ctxs) == 2:
+                return (b.context, "zh")
+            return ("", "zh")
+        b._decode_tagged = dec
+        out = b.decode([0.0] * (A.SR * 4))
+        self.assertEqual(out[0][2], "")
+        self.assertEqual(ctxs[2], "")
+        self.assertTrue(b.last.get("echo"))
+        self.assertTrue(b.last.get("context_dump"))
+
+    def test_pure_echo_replaced_by_empty_redo(self):
+        b = self.backend()
+        b.prior = EchoesPrior.PRIOR
+        calls = 0
+
+        def dec(x, ctx, prefer):
+            nonlocal calls
+            calls += 1
+            return (EchoesPrior.PRIOR if calls == 1 else "", "zh")
+        b._decode_tagged = dec
+        out = b.decode([0.0] * (A.SR * 4))
+        self.assertEqual(out[0][2], "")
+        self.assertTrue(b.last.get("echo"))
+
+    def test_pure_echo_parroting_single_vocab_word_checked_without_context(self):
+        # Silence after a pause parroting the last vocab term: empty-context decode hears noise (≤ 1 char) → drop term.
+        b = self.backend()
+        b.names = ["Gemini", "口喷鸡"]
+        b.context = "Notes about Gemini and 口喷鸡."
+        b.prior = EchoesPrior.PRIOR
+        ctxs = []
+
+        def dec(x, ctx, prefer):
+            ctxs.append(ctx)
+            if len(ctxs) == 1:
+                return (EchoesPrior.PRIOR, "zh")
+            if len(ctxs) == 2:
+                return ("口喷鸡。", "zh")
+            return ("嗯。", "zh")
+        b._decode_tagged = dec
+        out = b.decode([0.0] * (A.SR * 4))
+        self.assertEqual(out[0][2], "嗯。")
+        self.assertTrue(b.last.get("echo"))
+        self.assertTrue(b.last.get("context_dump"))
+
+        # Real single-term speech: empty-context decode hears a multi-char phonetic match → keep vocab spelling.
+        ctxs.clear()
+        b.last = {}
+
+        def dec_real(x, ctx, prefer):
+            ctxs.append(ctx)
+            if len(ctxs) == 1:
+                return (EchoesPrior.PRIOR, "zh")
+            if len(ctxs) == 2:
+                return ("Gemini", "zh")
+            return ("杰米尼", "zh")
+        b._decode_tagged = dec_real
+        out2 = b.decode([0.0] * (A.SR * 4))
+        self.assertEqual(out2[0][2], "Gemini")
+        self.assertTrue(b.last.get("echo"))
+        self.assertFalse(b.last.get("context_dump"))
 
     def test_a_speaker_who_repeats_themself_keeps_their_words(self):
         # the run is shared because it was said again: without the prior the answer is the same, so it stays

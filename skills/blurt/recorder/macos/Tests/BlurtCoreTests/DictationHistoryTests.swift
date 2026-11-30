@@ -59,6 +59,30 @@ final class DictationHistoryTests: XCTestCase {
         XCTAssertNil(entry("d-old", "x", 1).pieces)                     // only kept takes carry them
     }
 
+    func testCloudErrorPolishPathAndUnspokenSurviveRoundTrip() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dh-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let h = DictationHistory(url: dir.appendingPathComponent("history.jsonl"))
+        var e = entry("d-c", "hello", Date().timeIntervalSince1970)
+        e.cloudError = "timeout"
+        e.polishPath = "cloud_structure_light"
+        e.unspoken = ["Claude"]
+        e.pieces = [["start": 0.0, "end": 1.0, "asr_text": "hello", "raw": "hello", "fell_back": false, "cloud_error": "timeout"]]
+            .compactMap(DictationPieceRecord.init(json:))
+        e.windows = [["start": 0.0, "end": 1.0, "pieces": [0], "pieces_text": "hello", "raw": "hello", "asr_ms": 0,
+                      "cloud_error": "timeout", "second": "hello there"]]
+            .compactMap(DictationWindowRecord.init(json:))
+        h.append(e)
+        XCTAssertEqual(h.prune(days: 30), 0)
+        let back = try XCTUnwrap(h.load().first)
+        XCTAssertEqual(back.cloudError, "timeout")
+        XCTAssertEqual(back.polishPath, "cloud_structure_light")
+        XCTAssertEqual(back.unspoken, ["Claude"])
+        XCTAssertEqual(back.pieces?.first?.cloudError, "timeout")
+        XCTAssertEqual(back.windows?.first?.cloudError, "timeout")
+        XCTAssertEqual(back.windows?.first?.second, "hello there")
+    }
+
     /// v0.9 dogfood: Undo of a delete brought back a row without its recording (Retry and Add to Lab gone). The
     /// recording now waits aside until Undo is unlikely.
     func testADeletedRecordingComesBackWithUndoAndGoesLater() throws {

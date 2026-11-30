@@ -1843,8 +1843,23 @@ class Qwen3Mlx(MlxBackend):
         # the same text.
         echo = False
         if said and echoes_prior(text, said, len(x) / SR):
-            redo, lang2 = self._decode(x, self.context, prior)
-            if redo.strip() and len(redo) < 0.8 * len(text):
+            bare = _bare(text)
+            pure = bool(bare) and longest_shared_run(text, said) >= 0.8 * len(bare)
+            redo, lang2 = self._decode(x, self.context, "")
+            # On silence / breath after a long pause, retrying with the word list alone can dump the word list (so
+            # len(redo) > len(text), keeping the echo) or parrot a single word from the list: check with no context.
+            if self.names and self.context:
+                if dictation_vocab.context_dump(redo, self.names):
+                    redo, lang2 = self._decode(x, "", "")
+                    dump = True
+                elif pure and _bare(redo) in {_bare(n) for n in self.names} and _bare(redo) not in bare:
+                    plain, lang3 = self._decode(x, "", "")
+                    if len(_bare(plain)) <= 1:
+                        redo, lang2, dump = plain, lang3, True
+            # nothing heard without the prior, and the first answer was the prior itself (≥ 80 % one run of `said`):
+            # there was no speech to write (same rule as DashScope.transcribe)
+            nothing = not redo.strip() and pure
+            if (redo.strip() or nothing) and len(redo) < 0.8 * len(text):
                 text, lang, echo = redo, lang2, True
         if dump:
             self.last["context_dump"] = True
@@ -2300,11 +2315,16 @@ class DashScope:
             text = self._ask(x, words=False)
             self.last["context_dump"] = True
         if field and echoes_prior(text, field, len(x) / SR):
+            bare = _bare(text)
+            pure = bool(bare) and longest_shared_run(text, field) >= 0.8 * len(bare)
             redo = self._ask(x, field=False)
+            if self.terms and not self.args.prompt and dictation_vocab.context_dump(redo, self.terms):
+                redo = self._ask(x, words=False, field=False)
+                self.last["context_dump"] = True
             # nothing heard without the field, and the answer was the field itself (≥ 80 % of it one run of the field):
             # there was no speech to write — a short piece of breath came back as the whole field (6 of the founder's
             # takes in the old piece path, re-measured 2026-10-31)
-            nothing = not redo.strip() and longest_shared_run(text, field) >= 0.8 * len(_bare(text))
+            nothing = not redo.strip() and pure
             if (redo.strip() or nothing) and len(redo) < 0.8 * len(text):
                 text = redo
                 self.last["echo"] = True

@@ -43,8 +43,14 @@ func runSelfTest(_ args: [String]) -> Never {
     let old = Date().addingTimeInterval(-40 * 86400)
     hist.append(DictationEntry(id: "d-old", time: old, app: "Notes", bundle: "com.apple.Notes", duration: 2, raw: "嗯 旧的", polished: nil,
                                text: "嗯 旧的", model: nil, fellBack: false, reason: nil, insert: "pasted"))
-    hist.append(DictationEntry(id: "d-a", time: Date(), app: "Notes", bundle: nil, duration: 3, raw: "um hello", polished: "Hello.",
-                               text: "Hello.", model: "qwen3.5-2b", fellBack: false, reason: nil, insert: "pasted"))
+    var entryA = DictationEntry(id: "d-a", time: Date(), app: "Notes", bundle: nil, duration: 3, raw: "um hello", polished: "Hello.",
+                                text: "Hello.", model: "qwen3.5-2b", fellBack: false, reason: nil, insert: "pasted")
+    entryA.cloudError = "timeout"
+    entryA.polishPath = "cloud_structure_light"
+    entryA.unspoken = ["Claude"]
+    entryA.windows = [["start": 0.0, "end": 3.0, "pieces": [0], "pieces_text": "um hello", "raw": "um hello", "asr_ms": 0,
+                       "cloud_error": "timeout", "second": "hello"]].compactMap(DictationWindowRecord.init(json:))
+    hist.append(entryA)
     hist.append(DictationEntry(id: "d-b", time: Date(), app: nil, bundle: nil, duration: 1, raw: "bye", polished: nil, text: "bye",
                                model: nil, fellBack: true, reason: "timeout", insert: "copied"))
     hist.delete(["d-b"])
@@ -53,7 +59,10 @@ func runSelfTest(_ args: [String]) -> Never {
     let pruned = hist.prune(days: 30)
     let after = hist.load()
     check("dictation_history", before.map(\.id) == ["d-a", "d-old"] && before.first?.item == "BA-1" && pruned == 1
-          && after.map(\.id) == ["d-a"] && after.first?.item == "BA-1" && after.first?.polished == "Hello.", after.map(\.id))
+          && after.map(\.id) == ["d-a"] && after.first?.item == "BA-1" && after.first?.polished == "Hello."
+          && after.first?.cloudError == "timeout" && after.first?.polishPath == "cloud_structure_light"
+          && after.first?.unspoken == ["Claude"] && after.first?.windows?.first?.cloudError == "timeout"
+          && after.first?.windows?.first?.second == "hello", after.map(\.id))
     try? FileManager.default.removeItem(at: hist.url.deletingLastPathComponent())
 
     // Dictation's listener: a tap made before Input Monitoring is made again once it is granted; Accessibility alone → monitor
