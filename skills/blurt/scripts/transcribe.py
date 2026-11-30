@@ -37,6 +37,8 @@ video, so any backend (even ones without timestamps) works.
                                                      built-in `say` samples) the error rate per language
                                                      → $BLURT_HOME/asr-bench.json
   transcribe.py backends                             backends and whether they are ready (legacy)
+  transcribe.py voiceprint prepare|enroll WAV|check WAV|status|clear   only my voice (docs/design/voiceprint.md):
+                                                     the speaker model, the user's voice profile, a piece's verdict
   transcribe.py check-cloud [--model-id qwen3-asr-flash|volcengine-seedasr|openai-compatible]   Settings' Test: one
                                                      small spoken clip (macOS `say`) to the cloud service →
                                                      {"ok","ms","text"} or {"ok": false, "code"}; a key / base_url /
@@ -53,6 +55,7 @@ Dependencies are pinned (here and in every `--with`, PACKAGE_PINS): a new releas
 Backends (models: asr_models.json; measured: docs/design/asr-benchmark.md)
   sensevoice      local CPU, sherpa-onnx + SenseVoice-Small int8 (~230 MB). zh/en/ja/ko/yue.
   qwen3-asr-onnx  local CPU (any OS), sherpa-onnx + Qwen3-ASR 0.6B int8, 30 languages. Hotwords per stream.
+  fun-asr-onnx    local CPU (any OS), sherpa-onnx + Fun-ASR-Nano int8, zh / en / ja. Hotwords; pieces ≤ 20 s.
   qwen3-asr-mlx   local, Apple Silicon (MLX), Qwen3-ASR 0.6B 8-bit, 30 languages, `context` biasing per request
                   (dictation's default: docs/design/dictation.md §Recognition model).  needs mlx-qwen3-asr
   fun-asr-mlx     local, Apple Silicon (MLX), Fun-ASR-Nano 0.8B, zh / en / ja, the Words as hotwords
@@ -72,6 +75,7 @@ import argparse
 import contextlib
 import base64
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -101,10 +105,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
 import dictation_vocab  # noqa: E402
-from _common import (BLURT_HOME, IS_MAC, IS_WIN, MODELS_DIR, SERVE_IDLE, die, ffmpeg_bin, fmt_ts, global_config,  # noqa: E402
+from _common import uv_bin  # noqa: E402
+from _common import (BLURT_HOME, CPU_SERVE_IDLE, IS_MAC, IS_WIN, MODELS_DIR, SERVE_IDLE, die, ffmpeg_bin, fmt_ts, global_config,  # noqa: E402
                      landed_in, load_json, probe_duration, progress_line, save_config_if_readable, save_json,
-                     server_exit, serve_exit_reason, serve_said, use_system_certs)
-from _common import (begin_download, download_lock, end_download, fetch, folder_complete,  # noqa: E402
+                     server_exit, serve_exit_reason, serve_said, use_system_certs, disk_full)
+from _common import (begin_download, download_lock, download_path, end_download, fetch, folder_complete,  # noqa: E402
                      safetensors_complete, watch_parent, write_text_atomic)
 
 use_system_certs()
@@ -201,7 +206,102 @@ def platform_key() -> str:
 
 def runs_here(m: dict, plat: str | None = None) -> bool:
     plats = m.get("platforms") or ["*"]
-    return "*" in plats or (plat or platform_key()) in plats
+    if not ("*" in plats or (plat or platform_key()) in plats):
+        return False
+    # this machine: Fun-ASR-Nano on the CPU only where it gives text (fun_cpu_state)
+    return plat is not None or m.get("id") != FUN_CPU or fun_cpu_state() != "no"
+
+
+# ------------------------------------------------------------------ Fun-ASR-Nano on the CPU: only where it hears
+# sherpa-onnx's int8 export (its LLM: int8_mode u8u8, reduce_range 0) gives no text at all on an x86 processor without
+# VNNI: 0 tokens for every piece, on an Intel Xeon and an AMD Zen 3 with AVX2 only (2026-11-26: a user's i7-8700, every
+# take "couldn't recognize", Retry too; sherpa-onnx 1.13.8 and 2.0.3 alike), and right on Ice Lake (AVX-512 VNNI) and
+# the Zen 4 it was measured on (docs/design/windows-models.md §Processors). The CPU's flags say which side a processor
+# is on where they can; where they can't (Windows has no flag for the AVX-VNNI of Intel's 12th gen and later), the
+# model hears a 2.7 s probe once when it loads and the answer is kept per model, runtime and processor.
+PROBE_WAV = HERE.parent / "assets" / "asr-probe.wav"     # 这个 feature 下周上线。 (tests/fixtures/dictation_audio/mix09)
+CPU_CHECK_FILE = BLURT_HOME / "asr-cpu-check.json"
+_cpu_checks: dict | None = None
+
+
+def x86_vnni() -> bool | None:
+    """True: this x86 processor has AVX-512 VNNI; False: it has neither that nor AVX-VNNI; None: can't tell, or not
+    x86 (the int8 kernels that fail are x86's)."""
+    if not platform_key().endswith("x86_64"):
+        return None
+    try:
+        if sys.platform.startswith("linux"):
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                if line.startswith("flags"):
+                    flags = set(line.split(":", 1)[1].split())
+                    return True if "avx512_vnni" in flags else None if "avx_vnni" in flags else False
+            return None
+        if IS_WIN:
+            import ctypes
+            # PF_AVX512F_INSTRUCTIONS_AVAILABLE (41). Without AVX-512 there is no AVX-512 VNNI, but there may be AVX-VNNI,
+            # which Windows has no flag for: then the probe decides
+            return True if ctypes.windll.kernel32.IsProcessorFeaturePresent(41) else None
+        if IS_MAC:
+            v = _sysctl("hw.optional.avx512vnni")
+            return True if v == "1" else False if v == "0" else None
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+
+def _cpu_name() -> str:
+    if sys.platform.startswith("linux"):
+        try:
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+        except OSError:
+            pass
+    return platform.processor() or platform.machine()
+
+
+def _cpu_key(mid: str) -> str:
+    try:
+        from importlib.metadata import version
+        runtime = version("sherpa-onnx")
+    except Exception:  # noqa: BLE001 — a script without sherpa-onnx (feedback.py) still reads the file
+        runtime = "?"
+    return f"{mid}|{runtime}|{_cpu_name()}"
+
+
+def cpu_check(mid: str) -> bool | None:
+    """What the probe said for this model on this processor (None: not heard yet)."""
+    global _cpu_checks
+    if _cpu_checks is None:
+        d = load_json(CPU_CHECK_FILE, {})
+        _cpu_checks = d if isinstance(d, dict) else {}
+    r = _cpu_checks.get(_cpu_key(mid))
+    return r.get("ok") if isinstance(r, dict) and isinstance(r.get("ok"), bool) else None
+
+
+def save_cpu_check(mid: str, ok: bool, heard: str) -> None:
+    global _cpu_checks
+    d = load_json(CPU_CHECK_FILE, {})
+    d = d if isinstance(d, dict) else {}
+    d[_cpu_key(mid)] = {"ok": ok, "heard": heard[:40], "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    try:
+        save_json(CPU_CHECK_FILE, d)
+    except OSError:
+        pass
+    _cpu_checks = d
+
+
+def fun_cpu_state() -> str:
+    """Fun-ASR-Nano on the CPU here: "ok" (it heard the probe, or the processor has AVX-512 VNNI, or isn't x86) — picked
+    and offered; "unknown" — never picked by itself, but it runs when it is here (its probe decides at load); "no" (the
+    probe got nothing, or the processor has no VNNI at all) — neither offered nor run."""
+    c = cpu_check(FUN_CPU)
+    if c is not None:
+        return "ok" if c else "no"
+    v = x86_vnni()
+    if v is True or not platform_key().endswith("x86_64"):
+        return "ok"
+    return "unknown" if v is None else "no"
 
 
 # ------------------------------------------------------------------ hardware probe and tiers
@@ -724,8 +824,8 @@ def qos_cpu_seconds() -> dict | None:
 
 # ------------------------------------------------------------------ downloads
 def _download_url(urls: list[str], dest: Path, label: str, aux: str | None = None) -> Path:
-    if os.environ.get("BLURT_HF_MIRROR"):  # the China-friendly mirror first
-        urls = sorted(urls, key=lambda u: "hf-mirror" not in u)
+    if os.environ.get("BLURT_HF_MIRROR"):  # the China-friendly mirrors first (GitHub releases don't load from there)
+        urls = sorted(urls, key=lambda u: not ("hf-mirror" in u or "modelscope.cn" in u))
     dest.parent.mkdir(parents=True, exist_ok=True)
     last = None
     for url in urls:
@@ -757,7 +857,7 @@ def download(rel: str, aux: str | None = None) -> Path:
         return dest
     if os.environ.get("BLURT_NO_DOWNLOAD"):  # live.py: never start a download in the middle of a recording
         raise Fail(f"{rel} is not downloaded", "model_missing")
-    urls = VAD_URLS if rel == "silero_vad.onnx" else next(
+    urls = VAD_URLS if rel == "silero_vad.onnx" else VP_URLS if rel == VP_FILE else VP_SEG_URLS if rel == VP_SEG_FILE else next(
         (u for m in entries() for f, u in ((m.get("install") or {}).get("files") or {}).items() if f == rel), None)
     if not urls:
         raise Fail(f"no download source for {rel}", "model_missing")
@@ -818,6 +918,8 @@ def model_path(m: dict) -> Path | None:
     if inst.get("archive"):
         d = MODELS_DIR / inst["dir"]
         need = [d / k.rstrip("/") for k in inst.get("keep", [])]
+        if inst.get("modelscope"):
+            return d if folder_complete(d, legacy=lambda _: all(p.exists() for p in need)) else None
         return d if d.is_dir() and all(p.exists() for p in need) else None
     if inst.get("hf"):
         own = MODELS_DIR / "asr" / inst["hf"].split("/")[-1]       # a ModelScope download (the mirror)
@@ -836,6 +938,83 @@ def model_path(m: dict) -> Path | None:
 def _own_legacy_complete(d: Path) -> bool:
     """A mirror download from before the manifest: its config, every weight shard, and no file still partial."""
     return (d / "config.json").exists() and safetensors_complete(d) and not any(d.glob("*.part"))
+
+
+def blurt_downloaded(m: dict) -> bool:
+    """The model's files are ones Blurt fetched: everything under MODELS_DIR (files, archives, a ModelScope copy, the
+    old faster-whisper folder), or a Hugging Face snapshot a Blurt `setup` saw finish (_hf_record). A model that is
+    only in the shared Hugging Face cache — put there by another tool (a Whisper for mlx-whisper) — is never chosen
+    automatically: dictation uses only models Blurt downloaded (the founder, 2026-11-21; dogfood 1.1.0: a cached
+    Whisper silently became the dictation engine while setup said macOS speech was ready). Downloading it from Blurt
+    is then quick (the files are already there) and makes it Blurt's. Cloud and built-in models count as Blurt's."""
+    if not m.get("local", True) or m.get("builtin"):
+        return True
+    inst = m.get("install") or {}
+    if not inst.get("hf"):
+        return True
+    if folder_complete(MODELS_DIR / "asr" / inst["hf"].split("/")[-1], legacy=_own_legacy_complete):
+        return True
+    p = model_path(m)
+    try:
+        # in the models folder, as found or as resolved (a models folder or model linked to another disk is still ours)
+        if p is not None and (p.is_relative_to(MODELS_DIR) or p.resolve().is_relative_to(MODELS_DIR.resolve())):
+            return True
+    except OSError:
+        pass
+    rec = load_json(_hf_record(inst["hf"]), None)
+    if isinstance(rec, dict) and rec.get("snapshot"):
+        return True
+    # dictated with through Blurt before: a download from before Blurt kept records (2026-10-25) stays the user's engine
+    if m.get("id") in _dictated_with():
+        return True
+    return m.get("backend") == "faster-whisper" and (MODELS_DIR / "faster-whisper").is_dir()
+
+
+_DICTATED: tuple = (None, frozenset())
+
+
+def _dictated_with() -> frozenset:
+    """The recognisers the dictation history says typed a take (its `asr_model`), read again only when the file changes."""
+    global _DICTATED
+    f = MODELS_DIR.parent / "dictation" / "history.jsonl"
+    try:
+        st = f.stat()
+    except OSError:
+        return frozenset()
+    key = (st.st_mtime_ns, st.st_size)
+    if _DICTATED[0] != key:
+        ids = set()
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"asr_model"' not in line:
+                    continue
+                try:
+                    v = json.loads(line).get("asr_model")
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(v, str):
+                    ids.add(v)
+        _DICTATED = (key, frozenset(ids))
+    return _DICTATED[1]
+
+
+def found_elsewhere(m: dict) -> bool:
+    """The model's files are here but not as Blurt's own (blurt_downloaded): never run by itself."""
+    inst = m.get("install") or {}
+    if not m.get("local", True) or m.get("builtin") or not inst.get("hf") or model_path(m) is None:
+        return False
+    return not blurt_downloaded(m)
+
+
+def adopt_snapshot(m: dict, snap: Path) -> None:
+    """A Download of a model whose files are already in the shared Hugging Face cache: that snapshot is Blurt's now
+    (the record setup writes when its own download finishes)."""
+    repo = ((m.get("install") or {}).get("hf")) or ""
+    if not repo or not snap.is_dir() or snap.resolve().is_relative_to(MODELS_DIR.resolve()):
+        return
+    write_text_atomic(_hf_record(repo), json.dumps(
+        {"snapshot": snap.name, "files": sorted(str(f.relative_to(snap)) for f in snap.rglob("*") if f.is_file()),
+         "adopted": True}))
 
 
 def installed(m: dict) -> bool:
@@ -928,6 +1107,8 @@ def install_model(m: dict) -> Path:
         return MODELS_DIR
     have = model_path(m)
     if have:
+        if found_elsewhere(m):
+            adopt_snapshot(m, have)          # asked for by name: the copy found here is this model's download
         return have
     if os.environ.get("BLURT_NO_DOWNLOAD"):
         raise Fail(f"{m['id']} is not downloaded", "model_missing")
@@ -946,7 +1127,11 @@ def _install_unlocked(m: dict) -> Path:
         for rel in inst["files"]:
             download(rel)
     elif inst.get("archive"):
-        _install_archive(m)
+        mirror = inst.get("modelscope")
+        if mirror and os.environ.get("BLURT_HF_MIRROR"):
+            _modelscope(mirror["repo"], float(m["size_mb"]), dest=MODELS_DIR / inst["dir"], files=mirror["files"])
+        else:
+            _install_archive(m)
     elif inst.get("hf"):
         ensure_package(m)
         os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")  # our "  N/M MB" lines are the progress
@@ -980,29 +1165,44 @@ def _install_unlocked(m: dict) -> Path:
     return path
 
 
-def _modelscope(repo: str, total_mb: float) -> Path:
-    """An mlx-community repo from ModelScope's mirror → MODELS_DIR/asr/<name>: the manifest and the download marker
-    first (the folder is a model only once every file is in: folder_complete), each file through <name>.part,
-    continued where a cut-short download left it."""
-    dest = MODELS_DIR / "asr" / repo.split("/")[-1]
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _modelscope(repo: str, total_mb: float, *, dest: Path | None = None,
+                files: dict[str, dict[str, str]] | None = None) -> Path:
+    """Download a ModelScope repo or a pinned subset, using the download marker and resumable .part files."""
+    dest = dest if dest is not None else MODELS_DIR / "asr" / repo.split("/")[-1]
     api = f"https://modelscope.cn/api/v1/models/{repo}/repo/files?Recursive=true"
     try:
         with urllib.request.urlopen(urllib.request.Request(api, headers={"User-Agent": "blurt"}), timeout=30) as r:
-            files = json.load(r)["Data"]["Files"]
+            listing = json.load(r)["Data"]["Files"]
     except Exception as e:  # noqa: BLE001
         raise Fail(f"could not download {repo} from ModelScope: {e}", "network")
-    want = [x for x in files if x.get("Type") == "blob" and not x["Path"].endswith((".md", ".gitattributes"))]
-    begin_download(dest, [{"path": x["Path"], "size": x.get("Size")} for x in want])
+    blobs = {x["Path"]: x for x in listing if x.get("Type") == "blob" and not x["Path"].endswith((".md", ".gitattributes"))}
+    want = {local: spec["path"] for local, spec in files.items()} if files is not None else {name: name for name in blobs}
+    if not want or any(name not in blobs for name in want.values()):
+        raise Fail(f"ModelScope is missing required files for {repo}", "network")
+    try:
+        begin_download(dest, [{"path": local, "size": blobs[remote].get("Size")} for local, remote in want.items()])
+    except ValueError as e:
+        raise Fail(f"invalid ModelScope manifest: {e}", "network") from None
     done = 0.0
     serve_said(f"downloading {repo} (ModelScope)")
-    for x in want:
-        p = dest / x["Path"]
-        if p.exists() and p.stat().st_size == x.get("Size"):
-            done += p.stat().st_size / 2**20
+    for local, remote in want.items():
+        p = download_path(dest, local)
+        size = blobs[remote].get("Size")
+        expected = files[local]["sha256"] if files is not None else None
+        if p.is_file() and p.stat().st_size == size and (expected is None or _sha256(p) == expected):
+            done += size / 2**20
             continue
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(p.name + ".part")
-        url = f"https://modelscope.cn/models/{repo}/resolve/master/{x['Path']}"
+        url = f"https://modelscope.cn/models/{repo}/resolve/master/{urllib.parse.quote(remote)}"
         t0 = [time.time()]
 
         def progress(have: int, _total: int) -> None:
@@ -1012,15 +1212,18 @@ def _modelscope(repo: str, total_mb: float) -> Path:
         got = 0
         for attempt in range(3):
             try:
-                got = fetch(url, tmp, x.get("Size"), progress)       # each try continues the last one's bytes
+                got = fetch(url, tmp, size, progress)       # each try continues the last one's bytes
             except Exception as e:  # noqa: BLE001
                 if attempt == 2:
                     raise Fail(f"could not download {repo} from ModelScope: {e}", "network")
                 continue
-            if not x.get("Size") or got == x["Size"]:          # a dropped connection can end the read quietly
+            if not size or got == size:          # a dropped connection can end the read quietly
                 break
             if attempt == 2:
-                raise Fail(f"could not download {repo} from ModelScope: {x['Path']} came short", "network")
+                raise Fail(f"could not download {repo} from ModelScope: {remote} came short", "network")
+        if expected is not None and _sha256(tmp) != expected:
+            tmp.unlink(missing_ok=True)
+            raise Fail(f"could not download {repo} from ModelScope: SHA-256 mismatch for {local}", "network")
         done += got / 2**20
         os.replace(tmp, p)
     end_download(dest)
@@ -1032,7 +1235,8 @@ def _install_archive(m: dict) -> None:
     inst = m["install"]
     dest = MODELS_DIR / inst["dir"]
     tmp = MODELS_DIR / f".{inst['dir']}.tar.bz2"
-    _download_url([inst["archive"]], tmp, m["id"])
+    urls = inst["archive"] if isinstance(inst["archive"], list) else [inst["archive"]]
+    _download_url(urls, tmp, m["id"])
     staging = MODELS_DIR / f".{inst['dir']}.extract"
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
@@ -1077,7 +1281,7 @@ def _has_package(pkg: str) -> bool:
 
 def _reexec_with(pkgs: list[str]) -> None:
     """Run this very command again under `uv run --with` these packages (and the ones already added)."""
-    uv = shutil.which("uv") or str(BLURT_HOME / "bin" / ("uv.exe" if IS_WIN else "uv"))
+    uv = uv_bin() or str(BLURT_HOME / "bin" / ("uv.exe" if IS_WIN else "uv"))
     tried = [p for p in os.environ.get("BLURT_ASR_REEXEC", "").split(",") if p]
     new = [p for p in dict.fromkeys(pkgs) if p not in tried]
     if not new or not Path(uv).exists() or not sys.argv[0].endswith(".py"):
@@ -1333,6 +1537,132 @@ class Qwen3Onnx:
         st.accept_waveform(SR, x)
         self.rec.decode_stream(st)
         return [(0.0, len(x) / SR, st.result.text.strip(), lang_code(getattr(st.result, "lang", None)))]
+
+
+class FunAsrOnnx:
+    """Fun-ASR-Nano int8 on the CPU through sherpa-onnx: Windows' and Linux's dictation model for zh / en / ja
+    (docs/design/windows-models.md: 3.69 % on the founder's takes, RTF 0.12 on 4 Zen 4 threads). The export caps prompt
+    + audio at 512 tokens — about 25 s without hotwords — so pieces stay ≤ 20 s and the hotwords short; a longer
+    piece comes back empty. Hotwords are fixed when the recognizer is built, so a new Words list rebuilds it."""
+    max_chunk = 20
+    whole_spans = True          # like FunAsrMlx: a piece is heard whole, never trimmed by the VAD
+    vad_gate = True             # …but a piece with no speech in it isn't decoded (transcribe_track)
+    max_terms = 24              # each term costs prompt tokens out of the 512
+    app_hint = False            # its hotwords are fixed when the recognizer is built (bias)
+
+    def __init__(self, args):
+        d = _model_dir(args, "fun-asr-nano-int8")
+        if not (d / "llm.int8.onnx").exists():
+            raise Fail("Fun-ASR-Nano (CPU) is not downloaded: transcribe.py setup --model-id fun-asr-nano-onnx",
+                       "model_missing")
+        if cpu_check(FUN_CPU) is False:
+            raise Fail(self.NO_TEXT, "cpu_unsupported")
+        self.model = "fun-asr-nano-int8"
+        self.dir, self.threads, self.hotwords = d, _threads(args), ""
+        self.rec = self._build("")
+        if cpu_check(FUN_CPU) is None:
+            self._probe()
+
+    NO_TEXT = "Fun-ASR-Nano (CPU) gives no text on this processor (no AVX-512 VNNI): another model hears instead"
+
+    def _probe(self):
+        """Hear the probe once on this processor (§Fun-ASR-Nano on the CPU). Nothing but punctuation back: it can't
+        hear here, and the server loads the next model in the same request (NoteEngine.note)."""
+        try:
+            x = read_wav(PROBE_WAV)
+        except (OSError, Fail, RuntimeError):
+            return              # no probe in this install: nothing to judge by
+        heard = self._decode(x)[0]
+        ok = len(re.sub(r"[\W_]+", "", heard)) >= 2
+        save_cpu_check(FUN_CPU, ok, heard)
+        print(f"funasr: probe {'heard ' + repr(heard) if ok else 'came back empty'} on {_cpu_name()}", file=sys.stderr,
+              flush=True)
+        if not ok:
+            raise Fail(self.NO_TEXT, "cpu_unsupported")
+
+    # The decoder's own cap is 512 new tokens. Speech is under ~8 tokens a second (the Mac's FunAsrMlx says the same),
+    # so a piece of at most 20 s needs ~160: a repetition loop (it happens: the dogfood's 6 s of English, replayed on
+    # the VM, came back as 2,123 characters of one clause after 14.2 s of decoding) stops at this instead of running on
+    # to 512. The Mac caps each decode at 32 + 20 × its seconds; here the cap is fixed when the recognizer is built.
+    MAX_NEW_TOKENS = 32 + 8 * max_chunk
+    looped = False              # the last transcribe cut a loop (the server's answer says so: the app won't send it)
+    # A transcript longer than this many characters a second of audio (+ LOOP_SLACK) is a loop, not speech: the
+    # fastest real dictation is ~5 CJK characters or ~18 Latin characters a second.
+    LOOP_CPS, LOOP_SLACK = 30, 40
+
+    def _build(self, hotwords: str):
+        import inspect
+        import sherpa_onnx
+        d = self.dir
+        kw = {}
+        if "max_new_tokens" in inspect.signature(sherpa_onnx.OfflineRecognizer.from_funasr_nano).parameters:
+            kw["max_new_tokens"] = self.MAX_NEW_TOKENS
+        return sherpa_onnx.OfflineRecognizer.from_funasr_nano(
+            encoder_adaptor=str(d / "encoder_adaptor.int8.onnx"), llm=str(d / "llm.int8.onnx"),
+            embedding=str(d / "embedding.int8.onnx"), tokenizer=str(d / "Qwen3-0.6B"), num_threads=self.threads,
+            hotwords=hotwords, **kw)
+
+    def set_vocab(self, terms: list[dict]) -> bool:
+        hw = dictation_vocab.hotwords(terms[: self.max_terms])
+        if hw != self.hotwords:
+            self.rec, self.hotwords = self._build(hw), hw
+        return bool(hw)
+
+    def _decode(self, x) -> tuple[str, str | None]:
+        st = self.rec.create_stream()
+        st.accept_waveform(SR, x)
+        self.rec.decode_stream(st)
+        return st.result.text.strip(), lang_code(getattr(st.result, "lang", None))
+
+    def transcribe(self, x):
+        dur = len(x) / SR
+        text, lang = self._decode(x)
+        cap = self.LOOP_CPS * dur + self.LOOP_SLACK
+        if len(text) > cap:
+            # a loop: the run repeated over and over is kept once; still too long → the piece heard again in two halves
+            # cut at a pause (a loop rarely starts again on a shorter piece), each half kept once in the same way
+            text = collapse_repeats(text)
+            if len(text) > cap and dur >= 2:
+                halves = pause_spans(x, max(1.0, dur / 2 + 0.5))
+                if len(halves) > 1:
+                    parts = [collapse_repeats(self._decode(x[int(s * SR):int(e * SR)])[0]) for s, e in halves]
+                    joined = ("" if lang in ("zh", "ja", "yue") else " ").join(p for p in parts if p).strip()
+                    if len(joined) < len(text):
+                        text = joined
+            self.looped = True
+            print(f"funasr: a repetition loop in {dur:.1f} s cut to {len(text)} characters", file=sys.stderr, flush=True)
+        return [(0.0, dur, text, lang)]
+
+
+def collapse_repeats(text: str, min_unit: int = 4, times: int = 4, max_unit: int = 200) -> str:
+    """A decoder's repetition loop kept once: any run of the same span (≥ `min_unit` characters) said `times` or more
+    times in a row becomes one span; a cut-off copy at the very end goes too. Structural — it compares characters, it
+    reads no meaning — and only asked of a transcript already too long for its audio (FunAsrOnnx.transcribe)."""
+    n = len(text)
+    i = 0
+    out = []
+    while i < n:
+        best = None
+        for u in range(min_unit, min(max_unit, (n - i) // times) + 1):
+            unit = text[i:i + u]
+            k = 1
+            while text.startswith(unit, i + k * u):
+                k += 1
+            if k >= times:
+                best = (u, k)
+                break
+        if best:
+            u, k = best
+            out.append(text[i:i + u])
+            j = i + k * u
+            # the loop's last copy cut off by the token cap: a prefix of the span, at the end
+            if j < n and text[i:i + u].startswith(text[j:]):
+                j = n
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out).strip()
 
 
 class MlxBackend:
@@ -1846,11 +2176,14 @@ class OpenAICompat:
     retries, timeout = 4, 120.0
 
     def __init__(self, args):
-        self.key = api_key("BLURT_ASR_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY")
-        if not self.key:
+        for name, default_base in (("BLURT_ASR_API_KEY", "https://api.openai.com/v1"),
+                                   ("OPENAI_API_KEY", "https://api.openai.com/v1"),
+                                   ("GROQ_API_KEY", "https://api.groq.com/openai/v1")):
+            self.key = api_key(name)
+            if self.key:
+                break
+        else:
             raise Fail("no API key: set BLURT_ASR_API_KEY (or OPENAI_API_KEY / GROQ_API_KEY)", "auth")
-        default_base = "https://api.groq.com/openai/v1" if (os.environ.get("GROQ_API_KEY") and not os.environ.get(
-            "BLURT_ASR_API_KEY")) else "https://api.openai.com/v1"
         self.base = (os.environ.get("BLURT_ASR_BASE_URL") or default_base).rstrip("/")
         self.model = args.model or os.environ.get("BLURT_ASR_MODEL") or (
             "whisper-large-v3-turbo" if "groq" in self.base else "whisper-1")
@@ -1889,6 +2222,32 @@ class OpenAICompat:
             k = self.speed
             return [(s["start"] * k, min(s["end"] * k, len(x) / SR), s["text"].strip(), lang) for s in data["segments"]]
         return [(0.0, len(x) / SR, (data.get("text") or "").strip(), lang)]
+
+
+# Model Studio (阿里云百炼) speech models take one of two HTTP APIs, and Blurt learns which from the service's answers,
+# not from the id (measured 2026-11-11 with a spoken clip: docs/design/dictation.md §Cloud recognition). Qwen3-ASR Flash
+# takes the OpenAI-compatible chat/completions; qwen-audio 3.x ASR Flash and Fun-ASR Flash answer 404
+# model_not_supported or 400 there and work on Model Studio's own API. A model that only streams (…-realtime) or reads a
+# file from a URL (…-filetrans, Paraformer, Fun-ASR) gives text on neither: a `model` failure, with both answers.
+# The words as hot words: weight 1–5, or 50 — a "super" hot word, at most 50 of them. On the founder's 95 takes
+# (2026-11-11, qwen-audio-3.1-asr-flash, words + field) 4 or 5 changed almost nothing (Blurt 1 of 9 right, 1.89 %); 50
+# got Blurt 8 of 9 and 1.60 % (Qwen3-ASR Flash the same day: 2.15 %). The words past the 50th go at 5.
+DASHSCOPE_HOTWORD_WEIGHT = 50
+DASHSCOPE_SUPER_WORDS = 50
+# models known to take only the own API — measured, so the first request of a server doesn't go to the compatible API
+# for its 404 (2.5–31 s that day); any other model the server learns once (_ask)
+_DASHSCOPE_OWN_API: set[str] = {"qwen-audio-3.1-asr-flash"}
+
+
+def dashscope_native_url(base: str) -> str:
+    """The OpenAI-compatible base (…/compatible-mode/v1, the one Settings keeps) → the same host's own API."""
+    b = base.rstrip("/")
+    if b.endswith("/compatible-mode/v1"):
+        b = b[: -len("/compatible-mode/v1")]
+    else:
+        u = urllib.parse.urlsplit(b)
+        b = f"{u.scheme}://{u.netloc}"
+    return b + "/api/v1/services/aigc/multimodal-generation/generation"
 
 
 class DashScope:
@@ -1936,12 +2295,12 @@ class DashScope:
         request only when a net fires (`last`: echo / context_dump, the answer's `tag`; NoteEngine empties it per note,
         not per part: a long take's parts run side by side)."""
         field = getattr(self, "field", "")
-        text = self._request(x, self.context_text())
+        text = self._ask(x)
         if self.terms and not self.args.prompt and dictation_vocab.context_dump(text, self.terms):
-            text = self._request(x, self.context_text(words=False))
+            text = self._ask(x, words=False)
             self.last["context_dump"] = True
         if field and echoes_prior(text, field, len(x) / SR):
-            redo = self._request(x, self.context_text(field=False))
+            redo = self._ask(x, field=False)
             # nothing heard without the field, and the answer was the field itself (≥ 80 % of it one run of the field):
             # there was no speech to write — a short piece of breath came back as the whole field (6 of the founder's
             # takes in the old piece path, re-measured 2026-10-31)
@@ -1950,6 +2309,50 @@ class DashScope:
                 text = redo
                 self.last["echo"] = True
         return [(0.0, len(x) / SR, text)]
+
+    def _ask(self, x, words: bool = True, field: bool = True) -> str:
+        """The compatible API first; a refusal there (4xx) or a broken answer (5xx: the realtime models answer 500) is
+        asked once more on the own API, which then serves this model from here on. Neither giving text: `model`."""
+        model = getattr(self, "model", "")
+        if model in _DASHSCOPE_OWN_API:
+            return self._request_native(x, words, field)
+        try:
+            return self._request(x, self.context_text(words, field))
+        except Fail as first:
+            if first.code not in ("bad_response", "network") or not model:
+                raise                               # a key or quota answer is the same on both APIs
+            try:
+                text = self._request_native(x, words, field)
+            except Fail as second:
+                if second.code == "bad_response":
+                    raise Fail(f"Model Studio gave no text for a recording from {model}: compatible API: {first}; "
+                               f"own API: {second}", "model")
+                raise first if first.code == "network" else second
+            _DASHSCOPE_OWN_API.add(model)
+            return text
+
+    def _request_native(self, x, words: bool, field: bool) -> str:
+        """Model Studio's own HTTP API (qwen-audio-…-asr-flash takes no other). The words go as its
+        hot words (`vocabulary`: DASHSCOPE_HOTWORD_WEIGHT) instead of context text; a typed prompt and the field's text go as one
+        context turn, which the service keeps to 400 characters (the field's end kept: it is next to the cursor)."""
+        audio = "data:audio/wav;base64," + base64.b64encode(wav_bytes(speed_up(x, self.speed))).decode()
+        turn = "\n".join(t for t in (self.args.prompt or "", getattr(self, "field", "") if field else "") if t)[-400:]
+        messages = [{"role": "user", "content": [{"type": "input_text", "text": turn}]}] if turn else []
+        messages.append({"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": audio}}]})
+        params: dict = {"format": "wav", "sample_rate": str(SR)}
+        if self.args.language:
+            params["language_hints"] = [self.args.language]
+        if words and self.terms and not self.args.prompt:
+            params["vocabulary"] = {t: DASHSCOPE_HOTWORD_WEIGHT if i < DASHSCOPE_SUPER_WORDS else 5
+                                    for i, t in enumerate(self.terms[:2000])}
+        data = _post(dashscope_native_url(self.base), json.dumps({"model": self.model, "input": {"messages": messages},
+                                                                   "parameters": params}).encode(),
+                     {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"},
+                     retries=self.retries, timeout=self.timeout)
+        text = (data.get("output") or {}).get("text") if isinstance(data, dict) else None
+        if text is None:
+            raise Fail(f"ASR API answered without a transcript: {json.dumps(data)[:300]}", "bad_response")
+        return text.strip()
 
     def _request(self, x, context: str) -> str:
         audio = "data:audio/wav;base64," + base64.b64encode(wav_bytes(speed_up(x, self.speed))).decode()
@@ -2164,6 +2567,7 @@ class VolcStream:
         self.pending = b""
         self.sent = 0                       # bytes of PCM sent
         self.text: str | None = None
+        self.utterances: list | None = None     # with show_utterances: [{"text", "start_time", "end_time"} (ms)]
         self.error: Fail | None = None
         self.final = threading.Event()
         self.t_final: float | None = None
@@ -2196,6 +2600,8 @@ class VolcStream:
                     r = r[0] if r else {}
                 if r.get("text") is not None:
                     self.text = r.get("text")
+                if isinstance(r.get("utterances"), list):
+                    self.utterances = r["utterances"]
                 if last:
                     break
         except (OSError, ConnectionError, ValueError, struct.error) as e:
@@ -2280,6 +2686,7 @@ class Volcengine:
         self.terms: list[str] = []
         self.field = ""
         self.last: dict = {}
+        self.utterances = False      # only my voice on a stream: each sentence's time, to drop another speaker's
 
     def set_vocab(self, terms: list[dict]) -> bool:
         self.terms = [str(t["term"]).strip() for t in terms if str(t.get("term") or "").strip()][:self.max_terms]
@@ -2290,7 +2697,7 @@ class Volcengine:
 
     def request(self) -> dict:
         req = {"model_name": "bigmodel", "enable_itn": True, "enable_punc": True, "enable_ddc": False,
-               "show_utterances": False, "result_type": "full"}
+               "show_utterances": self.utterances, "result_type": "full"}
         ctx: dict = {}
         if self.terms:
             ctx["hotwords"] = [{"word": w} for w in self.terms]
@@ -2344,7 +2751,10 @@ def _post(url: str, body: bytes, headers: dict, retries: int = 4, timeout: float
             if e.code in (429, 500, 502, 503) and attempt < retries - 1:
                 time.sleep(2 ** attempt * 2)
                 continue
-            raise Fail(f"ASR API error {e.code}: {msg}", "auth" if e.code in (401, 403) else "quota" if e.code == 429 else "network")
+            # 4xx: the service answered and refused the request (a model it doesn't serve this way, a wrong address):
+            # not a connection problem (2026-11-11: qwen-audio-3.1-asr-flash on chat/completions read "can't connect")
+            raise Fail(f"ASR API error {e.code}: {msg}", "auth" if e.code in (401, 403) else "quota" if e.code == 429
+                       else "network" if e.code >= 500 or e.code == 408 else "bad_response")
         except UnicodeEncodeError:
             # a header (the key) with a character HTTP can't carry: api_key catches it first; this is the safety net
             raise Fail("the API key has characters a key can't have: paste the key again", "auth")
@@ -2355,10 +2765,10 @@ def _post(url: str, body: bytes, headers: dict, retries: int = 4, timeout: float
             raise Fail(f"ASR API unreachable: {e}", "network")
 
 
-BACKENDS = {"sensevoice": SenseVoice, "qwen3-asr-onnx": Qwen3Onnx, "mlx-whisper": MlxWhisper,
+BACKENDS = {"sensevoice": SenseVoice, "qwen3-asr-onnx": Qwen3Onnx, "fun-asr-onnx": FunAsrOnnx, "mlx-whisper": MlxWhisper,
             "qwen3-asr-mlx": Qwen3Mlx, "fun-asr-mlx": FunAsrMlx, "faster-whisper": FasterWhisper, "apple": AppleSpeech,
             "openai": OpenAICompat, "dashscope": DashScope, "volcengine": Volcengine}
-LOCAL = {"sensevoice", "qwen3-asr-onnx", "mlx-whisper", "qwen3-asr-mlx", "fun-asr-mlx", "faster-whisper", "apple"}
+LOCAL = {"sensevoice", "qwen3-asr-onnx", "fun-asr-onnx", "mlx-whisper", "qwen3-asr-mlx", "fun-asr-mlx", "faster-whisper", "apple"}
 EXTRA_PACKAGES = {"mlx-whisper": "mlx-whisper", "faster-whisper": "faster-whisper",
                   "qwen3-asr-mlx": "mlx-qwen3-asr", "fun-asr-mlx": "mlx-audio"}  # backend → `uv run --with` package
 # The exact version each `--with` installs (arch101: no release is picked up by itself; bumped on purpose, per Blurt
@@ -2538,13 +2948,16 @@ def select(purpose: str, a=None) -> dict:
                                                                      if c["fits"] and len(c["speaks"]) == len(rec["languages"])]
     apple = entry(APPLE)
     apple_ok = bool(apple and runs_here(apple) and installed(apple) and all(speaks(apple, x) for x in rec["languages"]))
-    # a local model hears through the VAD (0.6 MB) too: one whose own files are already here from elsewhere (a Whisper
-    # in a shared Hugging Face cache) doesn't beat macOS's recogniser, which needs nothing, until the VAD is in
+    # only a model Blurt downloaded: one whose files are here from elsewhere (a Whisper in a shared Hugging Face cache,
+    # found_elsewhere) is never picked by itself — it cold-started a 1.6 GB model while setup said macOS's recogniser
+    # was ready (dogfood 2026-11-21). And a local model hears through the VAD (0.6 MB, shipped with the skill:
+    # bundled_vad): an install that lost it keeps macOS's recogniser, which needs nothing, until it is back.
     bundled_vad()
     vad = (MODELS_DIR / "silero_vad.onnx").is_file()
     for mid in dict.fromkeys(order):
         m = entry(mid)
-        if m and m.get("local", True) and runs_here(m) and installed(m) and (vad or m.get("builtin") or not apple_ok):
+        if m and m.get("local", True) and runs_here(m) and installed(m) and (mid == chosen or blurt_downloaded(m)) \
+                and (vad or m.get("builtin") or not apple_ok):
             return m
         if m and not m.get("local", True) and not local_only() and installed(m) and mid == chosen:
             return m
@@ -2698,6 +3111,26 @@ def print_summary(data: dict, files: list[str], **extra) -> None:
                      ensure_ascii=False, indent=2))
 
 
+LEVEL_QUIET = 0.08      # a take whose loudest moments stay under this (≈ −22 dBFS) is quiet: an ordinary take's are ~0.18
+LEVEL_PEAK = 0.25       # where a quiet take's loudest moments are brought to (≈ −12 dBFS)
+LEVEL_MAX_GAIN = 32.0   # +30 dB at most: below that it is a muted or dead input, not a quiet voice
+
+
+def level_up(samples: np.ndarray) -> np.ndarray:
+    """Quiet audio brought up to a speaking level before the VAD and the model hear it. Someone speaking softly, or
+    further from the microphone, records 10–30 dB under a normal take, and the VAD and the models hear that worse than
+    the same words at a normal level: whole sentences go missing (docs/design/dictation.md §Quiet speech). Only a take
+    that is quiet is touched — audio at a usual level is returned as it is, and nothing is ever turned down. The
+    loudest moments set the gain (the 99.9th percentile, so one click doesn't), and only where the VAD then decides
+    whether there is speech at all — a room's hiss made louder is still not handed to a model as words."""
+    if len(samples) == 0:
+        return samples
+    peak = float(np.percentile(np.abs(samples), 99.9))
+    if peak <= 0 or peak >= LEVEL_QUIET:
+        return samples
+    return (samples * min(LEVEL_MAX_GAIN, LEVEL_PEAK / peak)).astype(samples.dtype, copy=False)
+
+
 def transcribe_track(samples: np.ndarray, backend, name: str, workers: int, label: str | None = None,
                      quiet: bool = False):
     """VAD → chunks → backend. Returns ([(start, end, text, label[, language])], speech s, s that decoded to nothing).
@@ -2712,8 +3145,19 @@ def transcribe_track(samples: np.ndarray, backend, name: str, workers: int, labe
     if getattr(backend, "whole_spans", False):
         # a model that hears utterances whole (Fun-ASR-Nano): a piece or window as it is, a longer one cut in pauses
         dur = len(samples) / SR
-        chunks = [(0.0, dur)] if 0 < dur <= backend.max_chunk else pause_spans(samples, backend.max_chunk)
+        # …but only with speech in it: a quiet room's hiss handed whole to an LLM-decoder model comes back as an invented
+        # sentence (Windows dogfood 2026-11-02: −55 dBFS noise typed 我感觉我这个头发有点长。). The VAD says no speech →
+        # nothing to decode, and the app says "No speech detected".
+        # Only the ONNX build (Windows / Linux) is gated: the Mac's MLX model keeps its measured path, with no VAD pass
+        if 0 < dur <= backend.max_chunk:
+            gate = getattr(backend, "vad_gate", False)
+            if gate:
+                samples = level_up(samples)     # with the VAD deciding: a quiet voice at a usual level for both
+            chunks = [(0.0, dur)] if not gate or vad_segments(samples, max_speech=min(25, backend.max_chunk)) else []
+        else:
+            chunks = pause_spans(samples, backend.max_chunk)
     else:
+        samples = level_up(samples)
         segs = vad_segments(samples, max_speech=min(25, backend.max_chunk))
         chunks = group_chunks(segs, backend.max_chunk)
     sp = sum(e - s for s, e in chunks)
@@ -2981,6 +3425,336 @@ def note_text(results: list) -> tuple[str, str | None]:
     return sep.join(texts).strip(), (max(set(langs), key=langs.count) if langs else None)
 
 
+# --- voiceprint: only my voice (issue #26; docs/design/voiceprint.md) -----------------------------------------
+# A speaker-embedding gate in front of a dictation's recognition. With record.dictation.only_my_voice on (Settings →
+# Dictation) and a voice enrolled, each piece is cut where silero hears pauses (cuts ≤ 10 s, gaps ≤ 0.6 s), each cut is
+# embedded (3D-Speaker CAM++ zh-en, ~3.5 ms per second of audio on the CPU, in this process) and compared with the
+# user's voice (cosine with the mean of the enrolled and learned embeddings). A cut under VP_THRESHOLD is someone
+# else: silenced out of what recognition hears; a piece that is all someone else answers an empty text before the
+# model is even loaded. The verdict comes back as `speaker` (with `drop`, the silenced spans) so the app can mask the
+# same audio for whatever else hears it (a rehear window, macOS's second transcript). Interim requests (the live
+# words) are gated too, but only cuts long enough to judge (VP_INTERIM_MIN). Only dictation is gated: a voice note or
+# a recording is meant to keep everyone. Without an enrolled voice, or without the model, a piece goes through as it
+# is (fail-open). Measured on the founder's real takes against AISHELL / ASCEND / LibriSpeech / Common Voice speakers
+# (docs/design/voiceprint.md): the old ERes2Net + 0.5 dropped 17 % of the user's own speech; CAM++ at 0.28 with
+# learning drops none of it and lets ~0.6 % of other people's through.
+VP_FILE = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+VP_URLS = [
+    f"https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/{VP_FILE}",
+    f"https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main/{VP_FILE}",
+    f"https://hf-mirror.com/csukuangfj/speaker-embedding-models/resolve/main/{VP_FILE}",
+]
+VP_MB = 30                      # both models' download
+# speaker turns inside a piece (pyannote segmentation 3.0, MIT, as sherpa-onnx publishes it; int8, 1.5 MB): in a
+# conversation the next person starts within a fraction of a second, too soon for a pause to cut at — on the founder's
+# own tests every reply of a friend sat in one cut with his own words and was typed with them
+VP_SEG_FILE = "pyannote-segmentation-3-0.int8.onnx"
+VP_SEG_URLS = [
+    "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.int8.onnx",
+    "https://hf-mirror.com/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.int8.onnx",
+]
+# under this cosine a cut is someone else (record.dictation.voiceprint_threshold overrides). The founder's own cuts:
+# 0.16 % dropped at 0.275 / 0.57 % at 0.30 with a 20 s enrollment, none once learning has a few takes; other people's
+# speech: the highest of 1,150 cuts scored 0.38
+VP_THRESHOLD = 0.28
+# learning: a cut of ≥ 3 s that scores ≥ 0.5 (far above anyone else measured) joins the profile, the latest 40 —
+# the user's other microphones, rooms and moods, which one enrollment take can't hold
+VP_LEARN = 0.5
+VP_LEARN_MIN = 3.0
+VP_LEARNED_MAX = 40
+VP_LEARN_EVERY = 20.0           # s between two learned cuts (one take doesn't fill the profile)
+# with two voices in a piece, the one far below the user's is someone else even above VP_THRESHOLD (a voice close to
+# the user's — the founder's friend scored 0.24–0.27 against his 0.68–0.84): dropped when it is VP_MARGIN below the
+# best, unless it scores VP_SURE or more
+VP_MARGIN = 0.3
+VP_SURE = 0.45
+VP_MARGIN_MIN = 1.5             # …a shorter stretch scores too unevenly for that (the founder's own 0.8 s "丫头": 0.36)
+VP_CLUSTER = 0.5                # sherpa-onnx's clustering threshold: turns closer than this are one speaker
+# an interim request judges only cuts with this much speech: a shorter one is too little to tell (the final piece
+# decides it)
+VP_INTERIM_MIN = 1.5
+
+
+def voiceprint_settings(flag: bool | None) -> tuple[bool, float]:
+    """(on, threshold): the request's "voiceprint" wins; else record.dictation.only_my_voice / .voiceprint_threshold."""
+    d = (global_config().get("record") or {}).get("dictation") or {}
+    on = bool(d.get("only_my_voice", False)) if flag is None else bool(flag)
+    try:
+        threshold = float(d.get("voiceprint_threshold", VP_THRESHOLD))
+    except (TypeError, ValueError):
+        threshold = VP_THRESHOLD
+    return on, threshold
+
+
+class Voiceprint:
+    """The speaker-embedding extractor, loaded once per process; the user's voice in $BLURT_HOME/voiceprint.json:
+    {"model", "embeddings" (enrollment windows, the latest 4 takes'), "learned" (cuts from dictation), "updated"}."""
+
+    PROFILE = BLURT_HOME / "voiceprint.json"
+    TAKES = 4
+    _ext = None
+    _lock = threading.Lock()
+    _cache: dict = {}               # sha1 of a cut's samples → its embedding (interim requests repeat the same cuts)
+    _target: tuple | None = None    # (profile mtime, target, the enrollment's own)
+    _diar = None
+    _learned_at = 0.0
+
+    @classmethod
+    def extractor(cls):
+        with cls._lock:
+            if cls._ext is None:
+                import sherpa_onnx
+                cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(download(VP_FILE)), num_threads=2,
+                                                                  provider="cpu")
+                cls._ext = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+            return cls._ext
+
+    @classmethod
+    def diarizer(cls):
+        """Speaker turns (pyannote segmentation + this same embedding model, clustered), loaded once."""
+        with cls._lock:
+            if cls._diar is None:
+                import sherpa_onnx
+                seg = sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
+                    pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(download(VP_SEG_FILE))),
+                    num_threads=2)
+                emb = sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(download(VP_FILE)), num_threads=2)
+                cls._diar = sherpa_onnx.OfflineSpeakerDiarization(sherpa_onnx.OfflineSpeakerDiarizationConfig(
+                    segmentation=seg, embedding=emb,
+                    clustering=sherpa_onnx.FastClusteringConfig(num_clusters=-1, threshold=VP_CLUSTER),
+                    min_duration_on=0.2, min_duration_off=0.3))
+            return cls._diar
+
+    @classmethod
+    def speakers(cls, x: np.ndarray, t: np.ndarray) -> list[dict]:
+        """Who spoke when: the audio in ≤ 10 s spans cut at pauses (segmentation's window; a longer take is judged
+        span by span — each speaker is compared with the user, not with the others), each span's speaker turns, and
+        each speaker's similarity to the user (their turns' audio together, up to 10 s). [{"turns": [(s, e)], "sim",
+        "seconds"}]."""
+        out = []
+        for a, b in pause_spans(x, 10.0) or [(0.0, len(x) / SR)]:
+            part = x[int(a * SR):int(b * SR)]
+            spk: dict[int, list] = {}
+            for s in cls.diarizer().process(part).sort_by_start_time():
+                spk.setdefault(s.speaker, []).append((a + s.start, a + s.end))
+            for turns in spk.values():
+                audio = np.concatenate([x[int(s * SR):int(e * SR)] for s, e in turns])
+                secs = len(audio) / SR
+                sim = float(np.dot(cls.embed(audio[:10 * SR]), t)) if secs >= 0.5 else None
+                out.append({"turns": turns, "sim": sim, "seconds": secs, "audio": audio})
+        # speech the turns leave out (segmentation hears a quiet voice — a phone's video across the room — as
+        # nothing, silero as speech): each stretch of it judged on its own, as one more speaker
+        covered = [tr for s in out for tr in s["turns"]]
+        for s, e in vad_segments(x):
+            rest = [(s, e)]
+            for a, b in covered:
+                rest = [p for r in rest for p in ((r[0], min(r[1], a)), (max(r[0], b), r[1])) if p[1] - p[0] > 0.05]
+            for a, b in rest:
+                if b - a >= 0.5:
+                    audio = x[int(a * SR):int(b * SR)]
+                    out.append({"turns": [(a, b)], "sim": float(np.dot(cls.embed(audio[:10 * SR]), t)),
+                                "seconds": b - a, "audio": audio})
+        return out
+
+    @classmethod
+    def embed(cls, x: np.ndarray) -> np.ndarray:
+        key = hashlib.sha1(np.ascontiguousarray(x, dtype=np.float32).tobytes()).digest()
+        if (e := cls._cache.get(key)) is not None:
+            return e
+        ext = cls.extractor()
+        stream = ext.create_stream()
+        stream.accept_waveform(SR, x)
+        stream.input_finished()
+        e = np.asarray(ext.compute(stream), dtype=np.float32)
+        e = e / (np.linalg.norm(e) + 1e-9)
+        if len(cls._cache) > 256:
+            cls._cache.clear()
+        cls._cache[key] = e
+        return e
+
+    @staticmethod
+    def speech_seconds(x: np.ndarray) -> float:
+        """Loud-frame seconds (20 ms frames, above −45 dBFS: speech is far louder, a quiet room far quieter). An
+        enrollment of room tone is refused, never learned; an all-speech clip counts in full (no adaptive floor:
+        one made of speech alone would call nothing loud)."""
+        f = SR // 50
+        n = len(x) // f
+        if n == 0:
+            return 0.0
+        rms = np.sqrt((x[: n * f].reshape(n, f) ** 2).mean(axis=1))
+        loud = 20 * np.log10(rms + 1e-9) > -45
+        return float(loud.sum() * f / SR)
+
+    @classmethod
+    def embed_windows(cls, x: np.ndarray, win: float = 5.0) -> list[np.ndarray]:
+        """One embedding per 5 s window that is mostly speech: a long enrollment is several looks at the voice."""
+        w = int(win * SR)
+        return [cls.embed(part) for off in range(0, len(x), w)
+                if len(part := x[off:off + w]) >= SR and cls.speech_seconds(part) >= 0.4 * len(part) / SR]
+
+    @classmethod
+    def profile(cls) -> dict:
+        """The profile when it was made with this model ({} without one; `stale` when another model made it: its
+        embeddings can't be compared with this one's)."""
+        p = load_json(cls.PROFILE, None)
+        if not isinstance(p, dict) or not isinstance(p.get("embeddings"), list) or not p["embeddings"]:
+            return {}
+        if p.get("model") != VP_FILE:
+            return {"stale": True}
+        if p.get("version") != 2:     # v1 learned whole cuts, a friend's reply inside the user's cut included
+            p["learned"] = []
+        return p
+
+    @classmethod
+    def target(cls) -> np.ndarray | None:
+        """The user's voice: the mean of the enrolled and learned embeddings (re-read when the file changes — the CLI
+        enrolls beside a running server)."""
+        try:
+            mtime = cls.PROFILE.stat().st_mtime_ns
+        except OSError:
+            cls._target = None
+            return None
+        if cls._target and cls._target[0] == mtime:
+            return cls._target[1]
+        p = cls.profile()
+        if not p.get("embeddings"):
+            cls._target = (mtime, None, None)
+            return None
+
+        def unit(v):
+            e = np.asarray(v, dtype=np.float32).mean(axis=0)
+            return e / (np.linalg.norm(e) + 1e-9)
+        cls._target = (mtime, unit(p["embeddings"] + (p.get("learned") or [])), unit(p["embeddings"]))
+        return cls._target[1]
+
+    @classmethod
+    def enrolled(cls) -> np.ndarray | None:
+        """The enrollment take alone: what learning is measured against, so it can't drift toward whoever it once
+        let through."""
+        return cls._target[2] if cls.target() is not None and cls._target else None
+
+    @classmethod
+    def similarity(cls, x: np.ndarray) -> float | None:
+        """Cosine of this audio against the user's voice; None without one."""
+        t = cls.target()
+        return None if t is None else float(np.dot(cls.embed(x), t))
+
+    @classmethod
+    def gate(cls, x: np.ndarray, threshold: float, interim: bool = False) -> tuple[dict, np.ndarray]:
+        """The gate, per piece: who spoke when (`speakers`: speaker turns, not pauses — a reply right after the user
+        is found too), each speaker compared with the user's voice, and another speaker's turns silenced out of what
+        recognition hears (10 ms ramps: a hard zero is a click; where two talk at once, the user's turn wins). A
+        speaker is someone else under `threshold`, or VP_MARGIN below the best speaker of the piece unless they score
+        VP_SURE. ({"match", "similarity", "threshold", "dropped", "drop": [[s, e], …], "speakers"}, the audio to
+        recognise). match false: nobody in it is the user — the caller answers blank without recognising. Fail
+        "not_enrolled" / "model_missing": the caller lets the piece through. Interim requests judge only speakers
+        with VP_INTERIM_MIN s or more."""
+        t = cls.target()
+        if t is None:
+            raise Fail("no voice enrolled", "not_enrolled")
+        if not vad_segments(x):       # no speech heard: as ungated (recognition answers blank as ever)
+            return {"match": True, "similarity": None, "threshold": threshold, "dropped": 0, "drop": []}, x
+        spk = cls.speakers(x, t)
+        judged = [s["sim"] for s in spk if s["sim"] is not None and (not interim or s["seconds"] >= VP_INTERIM_MIN)]
+        best = max(judged, default=None)
+        # a short stretch scores unevenly (a sub-second clip of anyone can land above the threshold): it is kept only
+        # beside a long stretch that is surely the user — a piece of someone else alone can't slip through on it
+        long_mine = any(s["sim"] is not None and s["seconds"] >= VP_MARGIN_MIN and s["sim"] >= threshold for s in spk)
+        any_long = any(s["seconds"] >= VP_MARGIN_MIN for s in spk)
+        for s in spk:
+            v = s["sim"]
+            short = s["seconds"] < VP_MARGIN_MIN
+            s["keep"] = (interim and s["seconds"] < VP_INTERIM_MIN) or (v is None and (long_mine or not judged)) or (v is not None and 
+                v >= threshold and (v >= best - VP_MARGIN or v >= VP_SURE or short)
+                and (not short or long_mine or not any_long))
+        # a fragment too short to score (< 0.5 s) goes with the piece: kept beside the user, dropped beside others
+        kept = [s for s in spk if s["keep"]]
+        dropped = [s for s in spk if not s["keep"]]
+        # learning: a piece of one voice only, long and surely the user's against the enrollment itself
+        e0 = cls.enrolled()
+        if not interim and len(spk) == 1 and spk[0]["seconds"] >= VP_LEARN_MIN and e0 is not None:
+            e_ = cls.embed(spk[0]["audio"][:10 * SR])
+            if float(np.dot(e_, e0)) >= VP_LEARN:
+                cls.learn(e_)
+        sims = [s["sim"] for s in kept if s["sim"] is not None]
+        out = {"match": bool(kept) or not spk, "threshold": threshold, "dropped": len(dropped),
+               "similarity": round(min(sims), 3) if sims else round(best, 3) if best is not None else None,
+               "speakers": [round(s["sim"], 3) if s["sim"] is not None else None for s in spk],
+               "drop": [[round(a, 3), round(b, 3)] for s in dropped for a, b in s["turns"]]}
+        if not dropped or not kept:
+            return out, x
+        mask = np.ones(len(x), dtype=np.float32)
+        r = int(0.01 * SR)
+        for s in dropped:
+            for a_, b_ in s["turns"]:
+                a, b = int(a_ * SR), min(len(x), int(b_ * SR))
+                mask[a:b] = 0
+                n = min(r, a)
+                mask[a - n:a] = np.minimum(mask[a - n:a], np.linspace(1, 0, n, dtype=np.float32))
+                n = min(r, len(x) - b)
+                mask[b:b + n] = np.minimum(mask[b:b + n], np.linspace(0, 1, n, dtype=np.float32))
+        for s in kept:                # two at once: the user's turn wins
+            for a_, b_ in s["turns"]:
+                mask[int(a_ * SR):int(b_ * SR)] = 1
+        return out, x * mask
+
+    @classmethod
+    def learn(cls, e: np.ndarray) -> None:
+        """A cut that is surely the user's joins the profile (at most one per VP_LEARN_EVERY s, the latest
+        VP_LEARNED_MAX kept)."""
+        now = time.time()
+        if now - cls._learned_at < VP_LEARN_EVERY:
+            return
+        p = cls.profile()
+        if not p.get("embeddings"):
+            return
+        cls._learned_at = now
+        p["version"] = 2
+        p["learned"] = ((p.get("learned") or []) + [[round(float(v), 5) for v in e]])[-VP_LEARNED_MAX:]
+        p["updated"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        save_json(cls.PROFILE, p)
+
+    @classmethod
+    def enroll(cls, wav: Path) -> dict:
+        """One enrollment take (Settings' "Only my voice": a passage read aloud): its windows join the profile (the
+        latest TAKES takes; what dictation taught it stays). Refused when there is too little speech in it — room tone
+        is never learned. A profile another model made is replaced."""
+        t0 = time.perf_counter()
+        if not wav.is_file():
+            return {"ok": False, "code": "not_found", "error": f"{wav} not found"}
+        x = read_wav(wav)
+        es = cls.embed_windows(x)
+        if len(es) < 2:               # under ~8 s of speech
+            return {"ok": False, "code": "too_short", "audio_seconds": round(len(x) / SR, 2),
+                    "error": "too little speech — read the passage aloud"}
+        p = cls.profile()
+        takes = [t for t in (p.get("takes") or []) if isinstance(t, list)][-(cls.TAKES - 1):] + [
+            [[round(float(v), 5) for v in e] for e in es]]
+        save_json(cls.PROFILE, {"model": VP_FILE, "version": 2, "takes": takes, "embeddings": [e for t in takes for e in t],
+                                "learned": p.get("learned") or [],
+                                "updated": datetime.now().astimezone().isoformat(timespec="seconds")})
+        return {**cls.status(), "audio_seconds": round(len(x) / SR, 2), "ms": int((time.perf_counter() - t0) * 1000)}
+
+    @classmethod
+    def prepare(cls) -> dict:
+        """The model on this Mac (downloaded when missing: GitHub, then Hugging Face and its mirror), then the status."""
+        download(VP_FILE)
+        download(VP_SEG_FILE)
+        return cls.status()
+
+    @classmethod
+    def status(cls) -> dict:
+        p = cls.profile()
+        return {"ok": True, "enrolled": bool(p.get("embeddings")), "stale": bool(p.get("stale")),
+                "takes": len(p.get("takes") or []), "learned": len(p.get("learned") or []), "model": VP_FILE,
+                "model_ready": (MODELS_DIR / VP_FILE).is_file() and (MODELS_DIR / VP_SEG_FILE).is_file(), "model_mb": VP_MB, "updated": p.get("updated")}
+
+    @classmethod
+    def clear(cls) -> dict:
+        cls.PROFILE.unlink(missing_ok=True)
+        cls._target = None
+        return cls.status()
+
 class NoteEngine:
     """The voice-note model, loaded once (in-process `note`, or kept warm by `serve`)."""
 
@@ -2996,13 +3770,24 @@ class NoteEngine:
                 self.backend.close()     # its model goes before the next one loads (a language change keeps it)
             elif self.backend is not None and hasattr(self.backend, "_ex"):
                 self.backend._ex.shutdown(wait=False)   # the same model: only its thread goes
-            self.backend = make_backend(name, a, "note")
+            loading = SERVING and (self.backend is None or a.model_id != self.model_id)
+            if loading:
+                serve_loading(True)
+            try:
+                self.backend = make_backend(name, a, "note")
+            except BaseException:
+                if a.model_id != self.model_id:
+                    self.backend = self.name = self.model_id = None     # the old model was closed above
+                raise
+            finally:
+                if loading:
+                    serve_loading(False)
             self.name, self.model_id, self.language = name, a.model_id, language or None
         return self
 
     def note(self, wav: Path, language: str | None = None, model_id: str | None = None, vocab=None,
              purpose: str | None = None, prior: str | None = None, hint: str | None = None, stop=None,
-             app: str | None = None, before: str | None = None) -> dict:
+             app: str | None = None, before: str | None = None, voiceprint: bool | None = None) -> dict:
         """vocab: None = no words; True = the file's; a list = these (strings or term dicts). The model is biased toward
         them where it can be (Whisper's prompt, Qwen3-ASR's context / hotwords); they are hints, so `text` (and
         `asr_text`, the same) is what the model wrote. A misheard name is polish's to fix: it gets the words and sees
@@ -3024,9 +3809,32 @@ class NoteEngine:
         language = None if language in (None, "", "auto") else language
         if purpose == "dictation" and not model_id:
             model_id = dictation_models()["selected"]
+        x = read_wav(wav)
+        speaker = None
+        vp_on, vp_threshold = voiceprint_settings(voiceprint)
+        if vp_on and purpose == "dictation":
+            # only my voice (issue #26): someone else's speech is silenced out of what recognition hears, a piece that
+            # is all someone else answers blank right here, before the model is even loaded. An interim request (stop
+            # set) judges only cuts long enough to tell. No profile, no model, the gate failing: as if it were off.
+            with no_download(True):      # a dictation never waits for the voiceprint model either
+                try:
+                    speaker, x = Voiceprint.gate(x, vp_threshold, interim=stop is not None)
+                except (Fail, ImportError, RuntimeError, ValueError):
+                    speaker = None
+            if speaker is not None and not speaker["match"]:
+                return {"ok": True, "text": "", "language": language, "ms": int((time.perf_counter() - t0) * 1000),
+                        "model": model_id or self.model_id, "audio_seconds": round(len(x) / SR, 2), "load_ms": 0,
+                        "speaker": speaker}
         was = self.backend
         t_load = time.perf_counter()
-        self.load(language, model_id)
+        try:
+            self.load(language, model_id)
+        except Fail as e:
+            if e.code != "cpu_unsupported":
+                raise
+            # its probe just came back empty (FunAsrOnnx._probe): the next model hears this very request
+            model_id = dictation_models()["selected"] if purpose == "dictation" else None
+            self.load(language, model_id)
         load_ms = int((time.perf_counter() - t_load) * 1000) if self.backend is not was else 0
         if stop is not None and not getattr(self.backend, "interruptible", False):
             if not getattr(self.backend, "quick_decode", False):
@@ -3035,7 +3843,6 @@ class NoteEngine:
                 raise Interrupted("another request is waiting")
             stop = None     # one short pass: nothing to look at halfway
 
-        x = read_wav(wav)
         biased = bias(self.backend, vocab, prior, hint, app)
         if prior and hasattr(self.backend, "set_prior"):
             self.backend.set_prior(prior_tail(prior))
@@ -3051,6 +3858,8 @@ class NoteEngine:
         workers = CLOUD_WORKERS if self.name in API_KEYS else 1
         if self.name in API_KEYS:
             self.backend.last = {}
+        if hasattr(self.backend, "looped"):
+            self.backend.looped = False
         try:
             results, _speech, _blank = transcribe_track(x, self.backend, self.name, workers, quiet=True)
             # Qwen3-ASR now and then answers nothing for a short piece that follows a whole sentence of context (a
@@ -3075,8 +3884,12 @@ class NoteEngine:
         text, lang = note_text(results)
         out = {"ok": True, "text": text, "language": lang or language, "ms": int((time.perf_counter() - t0) * 1000),
                "model": self.model_id, "audio_seconds": round(len(x) / SR, 2), "load_ms": load_ms}
+        if speaker:
+            out["speaker"] = speaker
         if retried:
             out["retried"] = True
+        if getattr(self.backend, "looped", False):
+            out["looped"] = True        # a repetition loop was cut out of it: words may be missing (never sent)
         if field:
             out["field_context"] = len(field)      # how much of it was heard (never the text)
         tag = getattr(self.backend, "last", None)
@@ -3099,7 +3912,9 @@ def bias(backend, vocab, prior: str | None = None, hint: str | None = None, app:
     cap = getattr(backend, "max_terms", dictation_vocab.QWEN_MAX_TERMS)
     limit = min(PRIOR_TERMS, cap) if prior else cap
     use = dictation_vocab.ranked(terms, prior or "", hint or "", limit)
-    name = " ".join(str(app or "").split())[:40]
+    # the app's name goes first — not to a model whose words are built into it (FunAsrOnnx: a new word list is a new
+    # recognizer, ~3 s on a CPU; an app switch must not cost that)
+    name = " ".join(str(app or "").split())[:40] if getattr(backend, "app_hint", True) else ""
     if name and not any(t["term"] == name for t in use):
         use = [{"term": name, "sounds_like": [], "source": "app", "hits": 0}] + use[:max(0, limit - 1)]
     return backend.set_vocab(use)
@@ -3119,6 +3934,27 @@ STREAM_FINAL_WAIT = 10.0         # s after key-up for the final text (measured p
 # …plus this much per second of audio that came faster than it is spoken (a server that came up late gets the take so
 # far at once): the service works through a backlog at ~4× real time (the eval's unpaced takes: ~0.23 s per second)
 STREAM_BACKLOG_WAIT = 0.4
+
+
+def voiceprint_utterances(text: str, utterances: list | None, speaker: dict) -> str:
+    """A stream's text without another speaker's sentences: those whose time lies mostly in the gate's dropped spans.
+    All someone else → ""; nothing dropped, or no sentence times to go by → the text as it came."""
+    if not speaker.get("match"):
+        return ""
+    drop = speaker.get("drop") or []
+    if not drop or not utterances:
+        return text
+    kept = []
+    for u in utterances:
+        s, e = (u.get("start_time") or 0) / 1000, (u.get("end_time") or 0) / 1000
+        gone = sum(max(0.0, min(e, b) - max(s, a)) for a, b in drop)
+        if e <= s or gone < 0.5 * (e - s):
+            kept.append(str(u.get("text") or "").strip())
+    out = ""
+    for k in filter(None, kept):
+        cjk = re.match(f"[{_CJK}，。？！、]", out[-1:] or " ") or re.match(f"[{_CJK}]", k[0])
+        out += k if not out or cjk else " " + k
+    return out
 
 
 def final_wait(audio_s: float, streamed_s: float) -> float:
@@ -3145,6 +3981,9 @@ def serve_stream(conn: socket.socket, req: dict, extra: bytes) -> None:
     model_id = req.get("model_id")
     biased = False
     field = ""
+    gate = False
+    pcm = bytearray()
+    speaker = None
     try:
         conn.settimeout(120)        # a take sends a packet every ~0.1 s: two minutes of nothing is an app gone
         try:
@@ -3159,6 +3998,12 @@ def serve_stream(conn: socket.socket, req: dict, extra: bytes) -> None:
             a = argparse.Namespace(model=None, model_id=model_id, prompt=None,
                                    language=None if lang in (None, "", "auto") else lang)
             backend = cls(a)
+            # only my voice: the PCM is kept, judged at key-up while the service finishes, and another speaker's
+            # sentences are left out of the text by their times (the audio itself has gone out as it was said)
+            vp_on, vp_threshold = voiceprint_settings(req.get("voiceprint"))
+            gate = vp_on and req.get("purpose", "dictation") == "dictation" and Voiceprint.target() is not None \
+                and (MODELS_DIR / VP_FILE).is_file() and (MODELS_DIR / VP_SEG_FILE).is_file()
+            backend.utterances = gate
             biased = bias(backend, req.get("vocab"), None, req.get("hint"), req.get("app"))
             if req.get("before") and (n := field_context_chars(model_id)):
                 field = prior_tail(req["before"], n)
@@ -3176,14 +4021,31 @@ def serve_stream(conn: socket.socket, req: dict, extra: bytes) -> None:
                 odd = data[len(data) & ~1:]             # whole samples only
                 if sess is not None:
                     sess.feed(data[:len(data) & ~1])
+                if gate:
+                    pcm += data[:len(data) & ~1]
             data = conn.recv(65536)
             if not data:
                 break
         t_up = time.perf_counter()
         text = ""
         if fail is None and sess is not None:
+            judged: dict = {}
+            judge = None
+            if gate and pcm:
+                def run_gate():
+                    with contextlib.suppress(Fail, ImportError, RuntimeError, ValueError):
+                        x = np.frombuffer(bytes(pcm), dtype="<i2").astype(np.float32) / 32768
+                        judged["speaker"] = Voiceprint.gate(x, vp_threshold)[0]
+                judge = threading.Thread(target=run_gate, daemon=True)
+                judge.start()
             try:
-                text = to_user_script(sess.finish(wait=final_wait(got / 2 / SR, t_up - (t_first or t_up))), None)
+                text = sess.finish(wait=final_wait(got / 2 / SR, t_up - (t_first or t_up)))
+                if judge is not None:
+                    judge.join(timeout=5)
+                    speaker = judged.get("speaker")
+                    if speaker is not None:
+                        text = voiceprint_utterances(text, sess.utterances, speaker)
+                text = to_user_script(text, None)
             except Fail as e:
                 fail = e
         if fail is not None:
@@ -3195,6 +4057,8 @@ def serve_stream(conn: socket.socket, req: dict, extra: bytes) -> None:
                     "streamed": True, "stream_s": round(t_up - t0, 2)}
             if field:
                 resp["field_context"] = len(field)
+            if speaker is not None:
+                resp["speaker"] = speaker
         with contextlib.suppress(OSError):
             conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode())
     except (OSError, ValueError) as e:
@@ -3210,6 +4074,23 @@ def serve_stream(conn: socket.socket, req: dict, extra: bytes) -> None:
 
 
 SERVE_FILE = RUN_DIR / "asr-serve.json"
+
+
+def serve_loading(on: bool) -> None:
+    """The server's run file says while its model loads (`loading_since`): a load answers nothing until it is done
+    (the preload runs before the loop; a cold `load` or `note` inside it), and a load waiting on the disk or the GPU
+    can show no CPU for seconds — the app took that for a hang, ended the server mid-load and loaded the same model
+    again in the CLI beside a fresh one (first dictation after setup: 31 s, dogfood 2026-11-21). Only this server's
+    own file is touched."""
+    info = load_json(SERVE_FILE, None)
+    if not isinstance(info, dict) or info.get("pid") != os.getpid():
+        return
+    if on:
+        info["loading_since"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    else:
+        info.pop("loading_since", None)
+    with contextlib.suppress(OSError):
+        save_json(SERVE_FILE, info)
 
 
 def _server_call(req: dict, timeout: float = 120) -> dict | None:
@@ -3262,6 +4143,38 @@ def cmd_note(a):
             return emit({**r, "server": True})
     throttle("note")
     emit(NoteEngine().note(wav, a.language, a.model_id, vocab, purpose))
+
+
+def voiceprint_verdict(wav: Path) -> dict:
+    """The gate's verdict on a dictation piece without recognising it (serve "vp_gate", `voiceprint check`): {"ok",
+    "speaker"}; "speaker" is null when the gate can't judge (no voice enrolled, no model: as if it were off)."""
+    x = read_wav(wav)
+    _, threshold = voiceprint_settings(None)
+    with no_download(True):
+        try:
+            speaker, _ = Voiceprint.gate(x, threshold)
+        except (Fail, ImportError, RuntimeError, ValueError) as e:
+            return {"ok": True, "speaker": None, "why": getattr(e, "code", type(e).__name__)}
+    return {"ok": True, "speaker": speaker, "audio_seconds": round(len(x) / SR, 2)}
+
+
+def cmd_voiceprint(a):
+    """`voiceprint prepare` (the model on this Mac, downloaded when missing), `enroll <wav>` (learn the user's voice
+    from a passage read aloud), `check <wav>` (the gate's verdict on it), `status`, `clear`. The warm server answers
+    vp_gate / vp_status / vp_clear; enrolling is only here, so the server never waits for a download."""
+    if a.vp_cmd in ("enroll", "check") and not a.wav:
+        raise Fail(f"voiceprint {a.vp_cmd} needs a wav", "usage")
+    if a.vp_cmd == "prepare":
+        emit(Voiceprint.prepare())
+    elif a.vp_cmd == "enroll":
+        Voiceprint.prepare()
+        emit(Voiceprint.enroll(Path(a.wav).resolve()))
+    elif a.vp_cmd == "check":
+        emit(voiceprint_verdict(Path(a.wav).resolve()))
+    elif a.vp_cmd == "status":
+        emit(Voiceprint.status())
+    elif a.vp_cmd == "clear":
+        emit(Voiceprint.clear())
 
 
 def cmd_serve(a):
@@ -3317,15 +4230,24 @@ def cmd_serve(a):
                 serve_said(f"serve: preload skipped ({e})")
             except NeedsRestart as e:
                 restart, why = e.pkg, "restart"
+        if voiceprint_settings(None)[0] and Voiceprint.target() is not None and (MODELS_DIR / VP_FILE).is_file():
+            # only my voice: its models too (~0.3 s), so the first piece doesn't wait for them
+            def warm_voiceprint():
+                with contextlib.suppress(Exception):
+                    Voiceprint.extractor()
+                    Voiceprint.diarizer()
+            threading.Thread(target=warm_voiceprint, daemon=True).start()
         emit({"ok": True, "pid": os.getpid(), "port": port, "model": eng.model_id})
         last = time.time()
         uses: list[float] = []          # dictation requests: kept warm longer while dictation is used often
         tier = probe()["tier"]
+        # a CPU model left at the default idle: an hour where memory allows (_common.CPU_SERVE_IDLE)
+        idle = CPU_SERVE_IDLE if not IS_MAC and a.idle == SERVE_IDLE and tier in ("pro", "standard") else a.idle
         while not why:
             now = time.time()
             if streams_open():
                 last = now          # a take is streaming: never idle
-            why = serve_exit_reason(eng.backend is not None, now - eng.last, now - last, uses, tier, a.idle,
+            why = serve_exit_reason(eng.backend is not None, now - eng.last, now - last, uses, tier, idle,
                                     a.exit_after, a.parent)
             if why:
                 break
@@ -3368,9 +4290,19 @@ def cmd_serve(a):
                         with no_download(bool(req.get("no_download")) or req.get("purpose") == "dictation"):
                             resp = eng.note(Path(req["wav"]), req.get("language"), req.get("model_id"), req.get("vocab"),
                                             req.get("purpose"), req.get("prior"), req.get("hint"), stop=stop,
-                                            app=req.get("app"), before=req.get("before"))
+                                            app=req.get("app"), before=req.get("before"),
+                                            voiceprint=req.get("voiceprint"))
                         if interim:
                             resp["interim"] = True
+                    elif req.get("cmd") == "vp_gate":
+                        # only my voice for a piece macOS's recogniser hears (dictation on Apple Speech, or a cloud
+                        # recogniser's live text): the verdict alone, the app silences the dropped spans itself
+                        last = time.time()
+                        resp = voiceprint_verdict(Path(req["wav"]))
+                    elif req.get("cmd") == "vp_status":      # enrolling (it may download) is the CLI's: never here
+                        resp = Voiceprint.status()
+                    elif req.get("cmd") == "vp_clear":
+                        resp = Voiceprint.clear()
                     elif req.get("cmd") == "load":       # warm a model now (dictation's key went down)
                         last = time.time()
                         mid = req.get("model_id") or (dictation_models()["selected"] if req.get("purpose") == "dictation" else None)
@@ -3464,7 +4396,8 @@ def cmd_auto(a):
 QWEN_MLX = "qwen3-asr-0.6b-mlx"
 QWEN_MLX_17 = "qwen3-asr-1.7b-mlx"
 FUN_MLX = "fun-asr-nano-mlx"      # Chinese, English and Japanese only: offered and picked only for those (speaks_all)
-DICTATION_MODELS = (QWEN_MLX, QWEN_MLX_17, FUN_MLX, SV, TURBO, TURBO_Q4, QWEN_CPU, CT2, APPLE)   # the local ones dictation offers, best
+FUN_CPU = "fun-asr-nano-onnx"     # the same model on the CPU (sherpa-onnx int8): Windows and Linux
+DICTATION_MODELS = (QWEN_MLX, QWEN_MLX_17, FUN_MLX, FUN_CPU, SV, TURBO, TURBO_Q4, QWEN_CPU, CT2, APPLE)   # the local ones dictation offers, best
 #                                                                                   first; macOS's own last (nothing to download)
 # offered once their key is set (first-minute-speech.md §2.4; Volcengine: dictation-eval-2026-10-31.md §6.3 B′)
 DICTATION_CLOUD = ("qwen3-asr-flash", "volcengine-seedasr", "openai-compatible")
@@ -3523,6 +4456,18 @@ def small_recognizer(langs: list[str] | None) -> str:
     return FUN_MLX if speaks_all(entry(FUN_MLX), langs) else QWEN_MLX
 
 
+def cpu_recognizer(hw: dict, langs: list[str] | None, fun_ok: bool | None = None) -> str:
+    """Dictation's recogniser on a PC without Apple Silicon (docs/design/windows-models.md): Fun-ASR-Nano int8 for
+    Chinese / English / Japanese speakers (3.69 % on the founder's takes, ~1 s after key-up for a 10 s piece on 4 Zen 4
+    threads), else Qwen3-ASR 0.6B int8 (30 languages, 3.51 %); SenseVoice on a minimal PC (< 8 GB or ≤ 2 cores:
+    0.2 s, 5.2 %). Fun-ASR-Nano only where it is known to give text (fun_cpu_state "ok": most PCs without AVX-512 get
+    the 0.6B)."""
+    if hw.get("ram_gb", 16) < 7.5 or (hw.get("perf_cores") or 4) + (hw.get("eff_cores") or 0) <= 2:
+        return SV
+    fun_ok = fun_cpu_state() == "ok" if fun_ok is None else fun_ok
+    return FUN_CPU if fun_ok and speaks_all(entry(FUN_CPU), langs) else QWEN_CPU
+
+
 def slow_chip(chip: str | None) -> bool:
     """A base M1 / M2 (not Pro, Max or Ultra): the chips the 1.7B is too slow on when nothing was measured."""
     return " ".join(str(chip or "").split()) in SLOW_CHIPS
@@ -3575,12 +4520,16 @@ def dictation_models(hw: dict | None = None) -> dict:
                           languages=langs)
     rec = next((mid for mid in ((plan["recognizer"], small, QWEN_MLX) if plan["recognizer"] else ())
                 if apple and fits(mid)), note_rec)
+    if not apple:
+        rec = cpu_recognizer(hw, langs)
     # what runs: the configured one (the user's choice, as it is), else the recommended one, else any of the 1.7B,
     # Fun-ASR-Nano (for its languages) or the 0.6B already here that runs next to polish, best first for this Mac (the
     # 1.7B last where it is too slow or too big) — they take the Words list; the voice-note model doesn't — a 1.7B
     # brought from a bigger Mac, or a 0.6B until Fun-ASR-Nano is in — all only when installed; else the voice-note model
     order = (QWEN_MLX_17, small, QWEN_MLX) if plan["recognizer"] == QWEN_MLX_17 else (small, QWEN_MLX, QWEN_MLX_17)
     usable = [mid for mid in dict.fromkeys(order) if mid != rec and apple and fits(mid)]
+    if not apple:       # any CPU model already here, best first: Fun-ASR-Nano (its languages), the 0.6B, SenseVoice
+        usable = [mid for mid in ((FUN_CPU,) if speaks_all(entry(FUN_CPU), langs) else ()) + (QWEN_CPU, SV) if mid != rec]
     # every local model hears through the VAD (silero_vad.onnx, 0.6 MB, which `setup` fetches first): without it a
     # dictation can't run ("model_missing" under BLURT_NO_DOWNLOAD), so a model counts as installed only with it;
     # `files` = the model's own files are in (then `setup` of it only fetches the VAD)
@@ -3589,8 +4538,9 @@ def dictation_models(hw: dict | None = None) -> dict:
     # without the VAD, macOS's recogniser (the voice-note pick then) runs before a model whose files only are here —
     # unless the user chose that model
     pick = (configured,) if not vad and note_pick["id"] == APPLE else (configured, rec, *usable)
+    # only what Blurt downloaded runs unasked (blurt_downloaded); the model the user configured is their choice
     selected = next((mid for mid in pick if mid and entry(mid) and runs_here(entry(mid))
-                     and installed(entry(mid))), note_pick["id"])
+                     and installed(entry(mid)) and (mid == configured or blurt_downloaded(entry(mid)))), note_pick["id"])
     rows = []
     for mid in DICTATION_MODELS + DICTATION_CLOUD:
         m = entry(mid)
@@ -3598,9 +4548,10 @@ def dictation_models(hw: dict | None = None) -> dict:
             continue
         if not m.get("local", True) and (local_only() or not installed(m)):
             continue        # a cloud service: only with its key, never when recognition stays on this Mac
-        if mid == FUN_MLX and not speaks_all(m, langs) and mid not in (configured, selected):
+        if mid in (FUN_MLX, FUN_CPU) and not speaks_all(m, langs) and mid not in (configured, selected):
             continue        # three languages: not offered to someone who speaks another (unless already chosen)
-        have = installed(m)
+        # files only in the shared Hugging Face cache: not counted as installed (a Download makes them Blurt's at once)
+        have = installed(m) and (mid == configured or blurt_downloaded(m))
         rows.append({"id": mid, "name": m.get("name"), "backend": m["backend"], "size_mb": m["size_mb"],
                      "ram_mb": m.get("ram_mb"), "installed": have and (vad or not m.get("local", True) or bool(m.get("builtin"))),
                      "files": have,
@@ -3622,6 +4573,11 @@ def dictation_models(hw: dict | None = None) -> dict:
             # the dictation goes to a cloud service: the app shows live text from macOS's recogniser and doesn't hear it
             # again (each pass is billed)
             "selected_cloud": bool(sel and not sel.get("local", True)),
+            # a PC the CPU rules give the fast, less accurate model (SenseVoice: < 8 GB or ≤ 2 cores): the app offers
+            # cloud recognition there first (windows-models.md §Cloud recognition on a weak PC) — never switches to it
+            "weak": not apple and rec == SV,
+            # cloud recognition may be offered at all (privacy.local_asr off)
+            "cloud_allowed": not local_only(),
             "ready": not missing, "missing": missing, "vad": vad, "models": rows, "plan": plan}
 
 
@@ -3650,8 +4606,9 @@ def cmd_models(_a):
         r = {k: v for k, v in m.items() if k not in ("install", "rtf_ref", "error_ref")}
         r["local"] = m.get("local", True)
         r["role"] = "asr"
-        r["installed"] = installed(m)
-        p = model_path(m) if r["local"] else None
+        # a copy Blurt didn't download (the shared Hugging Face cache) isn't installed, nor its size Blurt's
+        r["installed"] = installed(m) and (m["id"] in sel.values() or not found_elsewhere(m))
+        p = model_path(m) if r["local"] and r["installed"] else None
         if p:
             r["path"] = str(p)
             r["size_mb"], r["approx"] = _du_mb(p), False
@@ -4030,6 +4987,9 @@ def main():
     cc.add_argument("--model-id", dest="model_id", metavar="ID", default="qwen3-asr-flash")
     sub.add_parser("models")
     sub.add_parser("dictation-models")
+    vp = sub.add_parser("voiceprint", help="only my voice: prepare the model, enroll / check a voice, status, clear")
+    vp.add_argument("vp_cmd", choices=["prepare", "enroll", "check", "status", "clear"])
+    vp.add_argument("wav", nargs="?", help="enroll / check: the wav")
     b = sub.add_parser("bench")
     b.add_argument("input", nargs="?", help="audio / video file (default: spoken samples made with `say`)")
     model_opts(b)
@@ -4047,14 +5007,18 @@ def main():
     try:
         {"run": cmd_run, "note": cmd_note, "serve": cmd_serve, "probe": cmd_probe, "recommend": cmd_recommend,
          "auto": cmd_auto, "setup": cmd_setup, "backends": cmd_backends, "models": cmd_models, "bench": cmd_bench,
-         "dictation-models": cmd_dictation_models, "check-cloud": cmd_check_cloud}[a.cmd](a)
+         "dictation-models": cmd_dictation_models, "check-cloud": cmd_check_cloud, "voiceprint": cmd_voiceprint}[a.cmd](a)
     except Fail as e:
         print(f"ERROR: {e}", file=sys.stderr)
-        emit({"ok": False, "error": str(e), "code": e.code})
+        emit({"ok": False, "error": str(e), "code": "disk_full" if disk_full(e) else e.code})
         if a.cmd == "serve":
             server_exit(e.exit_code)
         sys.exit(e.exit_code)
     except Exception as e:  # noqa: BLE001 — a server never goes through the interpreter's teardown (server_exit)
+        if a.cmd == "setup" and disk_full(e):
+            print(f"ERROR: {e}", file=sys.stderr)
+            emit({"ok": False, "error": str(e)[:300], "code": "disk_full"})
+            sys.exit(1)
         if a.cmd in ("note", "check-cloud"):
             # the app reads the last JSON line: a crash still says what it was (it read a bare "error" before)
             import traceback

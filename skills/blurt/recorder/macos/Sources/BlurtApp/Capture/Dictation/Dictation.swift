@@ -72,6 +72,7 @@
 // DictationTestHooks.swift (`dictation …` on the test channel).
 import AppKit
 import BlurtCore
+import BlurtRemoteKit
 import Carbon.HIToolbox
 
 final class Dictation {
@@ -81,8 +82,10 @@ final class Dictation {
     /// What the island shows: listening while a take listens, else the stage of the oldest take still on its way.
     private(set) var phase: Phase = .idle {
         didSet {
-            if phase != oldValue { island.dictationChanged() }
-            updateShiftFilter()
+            if phase != oldValue {
+                island.dictationChanged()
+                RemoteServer.shared.dictationChanged(remotePhase)
+            }
         }
     }
     private(set) var levels: [Float] = []
@@ -140,7 +143,6 @@ final class Dictation {
         let first = queue.ids.first { $0 != queue.delivering }.flatMap { takes[$0]?.stage }
         phase = listening ? .listening : first ?? .idle
         trigger.pending = !queue.isEmpty || inserting
-        updateShiftFilter()
     }
     /// pieces transcribed and polished while the user talks (DictationStream)
     private var stream: DictationStream?
@@ -189,9 +191,9 @@ final class Dictation {
     }
 
     // the style of this take (DictationStyles.swift; docs/design/dictation-styles.md)
-    /// the router's decision so far: the app's style at the key-down, then ⇧ / the island / Fn+⇧
+    /// the router's decision so far: the app's style at the key-down, then ⇧ / the island
     var styleDecision: DictationStyleRouter.Decision?
-    /// ⇧ / the island / Fn+⇧ this take (the last choice wins), and how often it was switched
+    /// ⇧ / the island this take (the last choice wins), and how often it was switched
     var explicitStyle: (style: DictationStyle, source: DictationStyleSource)?
     var styleToggles = 0
     /// this take translated (⌘ / the island's left half / the app's setting: DictationTranslating.swift)
@@ -276,6 +278,11 @@ final class Dictation {
     static var keepAudio: Bool { settings["keep_audio"] as? Bool ?? true }
     /// the Dictation Lab: keep the audio of this many more dictations (collecting cases from real use)
     static var labKeepNext: Int { (settings["lab_keep_next"] as? NSNumber)?.intValue ?? 0 }
+    /// only the user's voice is typed (issue #26, docs/design/voiceprint.md). Settings turns it on only once a voice is
+    /// enrolled (VoiceprintModel). The speech server (transcribe.py, per request from this same config) silences
+    /// another speaker's cuts before the recogniser hears them; DictationStream reuses each piece's verdict for
+    /// whatever else hears that audio. Voice notes and recordings are never gated: they are meant to keep everyone.
+    static var onlyMyVoice: Bool { settings["only_my_voice"] as? Bool ?? false }
     /// read the text around the cursor for polish (Accessibility, read-only)
     static var contextOn: Bool { settings["context"] as? Bool ?? true }
     /// watch the field after typing and learn the user's fixes
@@ -291,6 +298,27 @@ final class Dictation {
     static var suggestLists: Bool { settings["suggest_lists"] as? Bool ?? true }
     /// suggest an app's style from how the user switches there (never switches by itself)
     static var learnStyles: Bool { settings["learn_styles"] as? Bool ?? true }
+
+    // MARK: modifier tap (structured / translate)
+
+    /// How ⇧ alone while dictating asks for Structured, ⌘ alone for Translate: a double tap (the default) or a single
+    /// tap (record.dictation.modifier_tap; per-key modifier_tap_shift / modifier_tap_command override it).
+    /// A lone modifier was too easy to hit by accident. ⇧ still reaches the app in front while dictating, so the
+    /// input method's own ⇧ (Chinese / English, full / half width) keeps working; a double ⇧ switches it twice, back
+    /// where it was. Set either key back to "single" to keep the old feel.
+    static var modifierTap: DictationTrigger.ModifierTap {
+        (settings["modifier_tap"] as? String).flatMap(DictationTrigger.ModifierTap.init) ?? DictationTrigger.shippedModifierTap
+    }
+    static var modifierTapShift: DictationTrigger.ModifierTap {
+        (settings["modifier_tap_shift"] as? String).flatMap(DictationTrigger.ModifierTap.init) ?? modifierTap
+    }
+    static var modifierTapCommand: DictationTrigger.ModifierTap {
+        (settings["modifier_tap_command"] as? String).flatMap(DictationTrigger.ModifierTap.init) ?? modifierTap
+    }
+    /// the double-tap window (record.dictation.modifier_double_tap_window_s, unset = 0.35 s)
+    static var modifierDoubleTapWindow: Double { (settings["modifier_double_tap_window_s"] as? NSNumber)?.doubleValue ?? 0.35 }
+    /// the cooldown after a fire (record.dictation.modifier_cooldown_s, unset = 0.5 s)
+    static var modifierCooldown: Double { (settings["modifier_cooldown_s"] as? NSNumber)?.doubleValue ?? 0.5 }
 
     // MARK: launch / settings changed
 
@@ -312,6 +340,7 @@ final class Dictation {
         watchHistoryClear()
         watchFnApps()
         DictationWatch.shared.onLearned = { term in Dictation.toastLearned(term) }
+        DictationWatch.shared.onSuggested = { terms in Dictation.toastSuggested(terms) }
         // a fix to an ordinary word (a contraction, an inflection the word list lacks) is grammar, not a term
         DictationLearn.spelledRight = { w in
             var count = 0
@@ -421,14 +450,30 @@ final class Dictation {
         }
     }
 
-    /// "Learned “Claude” · Undo" — the first time a fix became a word.
-    static func toastLearned(_ term: String) {
-        island.toast(Loc.t("dictation.toast.learned", table: "Dictation", term), key: "dictation.learned", icon: .check,
+    /// "Added “Claude” to Words · Undo" — a fix became a word (the same fix seen twice, or Add on the line below).
+    static func toastLearned(_ term: String) { toastLearned([term]) }
+
+    static func toastLearned(_ terms: [String]) {
+        let list = terms.joined(separator: Loc.t("main.dictation.correct.sep", table: "Main"))
+        island.toast(Loc.t("dictation.toast.learned", table: "Dictation", list), key: "dictation.learned", icon: .check,
                      actionTitle: Loc.t("dictation.toast.undo", table: "Dictation"), action: {
-            DictationVocabulary.shared.forget(term)
-            emit(["event": "dictation_vocab_undo", "term": term])
+            for t in terms { DictationVocabulary.shared.forget(t) }
+            emit(["event": "dictation_vocab_undo", "terms": terms])
         })
-        emit(["event": "dictation_learned_toast", "term": term])
+        emit(["event": "dictation_learned_toast", "terms": terms])
+    }
+
+    /// "New word from your edit: Claude · Add to Words" — every time an edit names a word Words doesn't have yet. Left
+    /// alone, it stays a suggestion (the Words tab lists it), and the same fix a second time adds it by itself.
+    static func toastSuggested(_ terms: [String]) {
+        let list = terms.joined(separator: Loc.t("main.dictation.correct.sep", table: "Main"))
+        island.toast(Loc.t("dictation.toast.suggested", table: "Dictation", list), key: "dictation.learned", seconds: 8,
+                     actionTitle: Loc.t("main.dictation.correct.add", table: "Main"), action: {
+            for t in terms { DictationVocabulary.shared.accept(t) }
+            emit(["event": "dictation_vocab_accept", "terms": terms, "via": "island"])
+            toastLearned(terms)
+        })
+        emit(["event": "dictation_suggested_toast", "terms": terms])
     }
 
     // MARK: retention
@@ -519,7 +564,8 @@ final class Dictation {
     private var applied: NSDictionary?
     private static var applySettings: NSDictionary {
         let s = settings
-        return ["enabled", "key", "mode", "double_tap_send", "fn_capture"].reduce(into: [String: Any]()) { $0[$1] = s[$1] } as NSDictionary
+        return ["enabled", "key", "mode", "double_tap_send", "retention_days", "fn_capture", "modifier_tap", "modifier_tap_shift", "modifier_tap_command",
+                "modifier_double_tap_window_s", "modifier_cooldown_s"].reduce(into: [String: Any]()) { $0[$1] = s[$1] } as NSDictionary
     }
 
     /// BA-49: record.dictation's key, mode or switch changed outside Settings (~/.blurt/config.json by hand or by an
@@ -535,12 +581,18 @@ final class Dictation {
 
     /// Re-reads the settings: the tap on or off, the key and the mode.
     func apply() {
+        DictationFrontApp.watch()
         applied = Dictation.applySettings
+        DictationHistory.shared.keepNothing = Dictation.retentionDays == 0
         let keyBefore = trigger.key
         trigger.key = Dictation.key
         trigger.mode = Dictation.mode
         trigger.doubleTap = Dictation.doubleTapSend
-        trigger.doubleTapWindow = DictationTrigger.window(doubleClickInterval: NSEvent.doubleClickInterval)
+        trigger.doubleTapWindow = DictationTrigger.sendWindow
+        trigger.modifierTapShift = Dictation.modifierTapShift
+        trigger.modifierTapCommand = Dictation.modifierTapCommand
+        trigger.modifierDoubleTapWindow = Dictation.modifierDoubleTapWindow
+        trigger.modifierCooldown = Dictation.modifierCooldown
         keys.watchedKeyCodes = trigger.key.keyCodes
         keys.wantsFilter = Dictation.enabled && trigger.key == .fn && Dictation.fnCapture
         // another running Blurt (a release next to a dev build) already listens to this key: it keeps it — two
@@ -844,7 +896,6 @@ final class Dictation {
         if precaptured, !listening, !trigger.armedDown { dropPrecapture() }
         // a press this mode doesn't use (a tap in hold mode, a long press in tap mode): say how it starts
         if let m = trigger.takeMiss() { missedPress(m) }
-        updateShiftFilter()
         scheduleHoldTick()
     }
 
@@ -876,13 +927,6 @@ final class Dictation {
         if let l = lastTraced { o["dt_ms"] = Int((t - l) * 1000) }
         lastTraced = t
         emit(o)
-    }
-
-    /// While a take listens (or its key is down), a lone ⇧ is the style toggle: the Fn filter keeps it from the app
-    /// in front too (an input method would switch between Chinese and English on it).
-    func updateShiftFilter() {
-        // a voice note too: its lone ⇧ is Structured, never the input method's Chinese / English switch
-        keys.swallowShift = trigger.active || trigger.armedDown || listening || VoiceInput.shared.active
     }
 
     private func scheduleHoldTick() {
@@ -943,31 +987,60 @@ final class Dictation {
                 case .answers, .working:
                     _ = WarmServer.call("polish-serve", ["cmd": "load"], timeout: 30)
                 case .gone, .notAServer, .stuck:
-                    var result = "forgot"
-                    var oursStuck = false
-                    if case .stuck = h, let p = pid {
-                        // our `uv` only when the stuck process is its child (VoiceInput.replaceIfStuck); read on main
-                        let ours = VoiceInput.onMain { self?.polishServer?.isRunning == true ? self?.polishServer?.processIdentifier : nil }
-                        oursStuck = ours.map { VoiceInput.descends(p, from: $0) } ?? false
-                        if oursStuck, let u = ours { WarmSpawn.retire(u) }
-                        result = WarmServer.end("polish-serve", pid: p) ? "ended" : "not_ended"
-                    } else {
-                        WarmServer.forget("polish-serve", pid: pid)
-                    }
-                    emit(["event": "polish_server_replaced", "health": "\(h)", "pid": pid ?? NSNull(), "result": result, "ours": oursStuck])
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        if oursStuck, let s = self.polishServer, s.isRunning { kill(s.processIdentifier, SIGKILL) }
-                        // a server of ours still starting stays (it writes the run file in a moment)
-                        guard oursStuck || self.polishServer?.isRunning != true else { return }
-                        self.polishServer = WarmSpawn.start("polish.py", ["serve", "--preload"], server: "polish-serve")
-                    }
+                    self?.replacePolishServer(h, pid: pid)
                 }
             }
         } else if polishServer?.isRunning != true {
             polishServer = WarmSpawn.start("polish.py", ["serve", "--preload"], server: "polish-serve")
         }
     }
+
+    /// A polish server that is gone or stuck (`h`, from WarmServer.health) is replaced: a stuck one ended (its `uv` too
+    /// when it is ours), a stale file forgotten, and a fresh server preloaded. At key-down (warmPolish) and as soon as a
+    /// take's polish finds it stuck (Dictation.polishWait). Blocking (WarmServer.end): off the main thread.
+    func replacePolishServer(_ h: WarmServer.Health, pid: Int32?) {
+        var result = "forgot"
+        var oursStuck = false
+        if case .stuck = h, let p = pid {
+            // our `uv` only when the stuck process is its child (VoiceInput.replaceIfStuck); read on main
+            let ours = VoiceInput.onMain { self.polishServer?.isRunning == true ? self.polishServer?.processIdentifier : nil }
+            oursStuck = ours.map { VoiceInput.descends(p, from: $0) } ?? false
+            if oursStuck, let u = ours { WarmSpawn.retire(u) }
+            result = WarmServer.end("polish-serve", pid: p) ? "ended" : "not_ended"
+        } else {
+            WarmServer.forget("polish-serve", pid: pid)
+        }
+        emit(["event": "polish_server_replaced", "health": "\(h)", "pid": pid ?? NSNull(), "result": result, "ours": oursStuck])
+        DispatchQueue.main.async {
+            if oursStuck, let s = self.polishServer, s.isRunning { kill(s.processIdentifier, SIGKILL) }
+            // a server of ours still starting stays (it writes the run file in a moment)
+            guard oursStuck || self.polishServer?.isRunning != true else { return }
+            guard self.polishModel != nil || DictationCloud.ready else { return }
+            self.polishServer = WarmSpawn.start("polish.py", ["serve", "--preload"], server: "polish-serve")
+        }
+    }
+
+    // MARK: the iPhone remote
+
+    /// The phone's talk key: this Mac's dictation key, with the same rules (tap, hold, double tap), by the same trigger.
+    /// The take listens with the phone's mic if the phone asked for that.
+    func remoteKey(down: Bool) {
+        if down { remotePress = true }
+        handle(Dictation.key.event(down: down, time: CACurrentMediaTime()))
+        if !down { remotePress = false }
+    }
+    /// the press in hand came from the phone: a take it starts listens through the phone
+    private var remotePress = false
+    /// the take in hand listens through this phone's microphone (its name; "" unknown): "nothing heard" names it, not the Mac's
+    private var phoneMic: String?
+    var remotePhase: RemoteDictationPhase {
+        // the permissions `needsSetup` is about are for hearing the Mac's own key: a press from the phone needs none of them
+        if !Dictation.enabled { return .unavailable }
+        return RemoteDictationPhase(rawValue: phase.rawValue) ?? .idle
+    }
+    func remoteToggleStyle() { if listening { toggleStyle(via: .island) } }
+    func remoteToggleTranslate() { if listening { toggleTranslate(via: "remote") } }
+    func remoteSend() { if listening { cancel(quietly: true) }; send(after: "remote") }
 
     // MARK: start / stop / cancel
 
@@ -995,7 +1068,7 @@ final class Dictation {
 
     /// The mic (or the test wav) → the wav file and the stream. On the key-down (pre-capture) or at the start.
     private func beginCapture() {
-        front = NSWorkspace.shared.frontmostApplication
+        front = DictationFrontApp.current          // never a background agent (UserNotificationCenter): DictationFrontApp
         frontKey = currentFrontKey
         runaway = DictationRunaway()
         startedAt = Date()
@@ -1004,6 +1077,8 @@ final class Dictation {
         let v = NoteVoice(url: url)
         let env = ProcessInfo.processInfo.environment
         v.inject = testWav ?? env["BLURT_TEST_MIC_WAV"] ?? env["BLURT_NOTE_WAV"]
+        if remotePress, RemoteMicFeed.shared.pressed { v.phoneFeed = RemoteMicFeed.shared }
+        phoneMic = v.phoneFeed == nil ? nil : (RemoteServer.shared.phoneName ?? "")
         // tests: the wav is the world's sound since the key went down — what the "mic" missed while starting is lost
         if DictationInsert.testMode, env["BLURT_TEST_MIC_CLOCK"] == "keydown" { v.injectClock = armedAt }
         v.builtInMic = Dictation.useBuiltInMic
@@ -1014,6 +1089,7 @@ final class Dictation {
             guard let self = self else { return }
             self.levels.append(l)
             if self.levels.count > 120 { self.levels.removeFirst(self.levels.count - 120) }
+            RemoteServer.shared.level(l)
         }
         v.onSpeech = { [weak self] in self?.heardSpeech = true }
         v.onFirstAudio = { [weak self] in self?.micStarted(v) }
@@ -1023,7 +1099,7 @@ final class Dictation {
             if e == .maxed {
                 // the 5-minute limit: said, and the user's next tap (meant as the stop) doesn't start a new take
                 self.trigger.endedByItself(at: CACurrentMediaTime())
-                self.toast("dictation.toast.limit", key: Dictation.listeningToastKey, seconds: DictationTrigger.limitGrace)      // in place of "still listening"
+                self.toast("dictation.toast.limit", key: Dictation.listeningToastKey, seconds: DictationTrigger.limitGrace, icon: .mic)      // in place of "still listening"
                 emit(["event": "dictation_limit", "id": self.entryID, "seconds": DictationRunaway.limit])
             } else {
                 self.trigger.reset(active: false)
@@ -1065,6 +1141,7 @@ final class Dictation {
             if !live { opt.streaming = false }
         }
         opt.second = opt.polish && opt.cloud != nil && appleBeside
+        opt.voiceGate = Dictation.onlyMyVoice
         if opt.polish, opt.cloud != nil, !AppleSpeech.forDictation, !appleBeside, AppleSpeech.available {
             AppleSpeech.prepare(via: "second")      // its language's files: the next take has the second transcript
         }
@@ -1093,6 +1170,7 @@ final class Dictation {
         // mode): its words would flash and vanish (v0.9 dogfood); they show as soon as it starts
         s.onLive = { [weak self] committed, pending in
             guard let self = self, self.liveSession == live else { return }
+            RemoteServer.shared.live(committed: committed, pending: pending)
             if self.listening { LiveTranscript.shared.update(committed, pending: pending, session: live) } else { self.heldLive = (committed, pending) }
         }
         voice = v
@@ -1119,10 +1197,10 @@ final class Dictation {
         micLive = true
         let ms = Int((CACurrentMediaTime() - armedAt) * 1000)
         emit(["event": "dictation_mic_live", "id": entryID, "from_key_ms": ms, "from_open_ms": Int((v.firstAudioAfter ?? 0) * 1000),
-              "precaptured": precaptured, "builtin_mic": v.builtInMic])
+              "precaptured": precaptured, "builtin_mic": v.builtInMic, "phone_mic": v.phoneFeed != nil])
         if listening {
             island.dictationChanged()
-            DictationSound.start.play()
+            if DictationSound.start.play() { v.cueStarted() }
         }
     }
 
@@ -1182,7 +1260,6 @@ final class Dictation {
         precaptured = false
         if !adopted { beginCapture() }
         voice?.noSpeechTimeout = trigger.pushToTalk ? .infinity : 30     // push-to-talk ends when the key comes up
-        if trigger.startShift { explicitStyle = (.structured, .chord); routeStyle() }      // Fn+⇧: start in Structured
         listening = true
         if let h = heldLive { LiveTranscript.shared.update(h.committed, pending: h.pending, session: liveSession) }
         heldLive = nil
@@ -1212,7 +1289,7 @@ final class Dictation {
               "key": trigger.key.rawValue, "mode": trigger.mode.rawValue, "push_to_talk": trigger.pushToTalk,
               "precaptured": adopted, "mic_live": micLive, "pending": queue.count, "style": styleDecision?.style.rawValue ?? "light",
               "style_source": styleDecision?.source.rawValue ?? "default", "category": styleDecision?.category.rawValue ?? "other"])
-        if micLive { DictationSound.start.play() }
+        if micLive, DictationSound.start.play() { voice?.cueStarted() }
     }
 
     /// The text around the cursor, read while the user talks (Accessibility calls can take a moment). Test builds read
@@ -1252,9 +1329,10 @@ final class Dictation {
         finish(ended: false)
     }
 
-    /// Esc, a double tap's second tap, the menu: ends a take that is listening (nothing kept) — or, when none
-    /// listens, throws away the takes still on their way (never pasted, a queued Return dropped). A paste already
-    /// under way (the 0.6 s of ⌘V) can't be taken back.
+    /// Esc, a double tap's second tap, the menu: ends a take that is listening — or, when none listens, throws away
+    /// the takes still on their way (never pasted, a queued Return dropped). A paste already under way (the 0.6 s of
+    /// ⌘V) can't be taken back. A listening take that heard speech keeps its recording in the history, with Retry,
+    /// while the history keeps recordings (`DictationHistory.keepsCancelled`); otherwise nothing is kept.
     /// `quietly`: the double tap's own cancel (it sends right after); otherwise the island says "Cancelled".
     func cancel(quietly: Bool = false) {
         guard listening else {
@@ -1264,10 +1342,40 @@ final class Dictation {
             return
         }
         trigger.reset(active: false)
-        emit(["event": "dictation_cancel", "id": entryID, "phase": phase.rawValue])
+        var kept = false
+        // one Esc still discards what was said, but for `undoSeconds` Undo brings it back: the take as it would have
+        // been, typed where the user is (the founder, 2026-11-21). Its recording waits that long — then goes, unless
+        // the history keeps it (with Retry)
+        var undo: DictationTake?
+        if heardSpeech, !quietly, let v = voice, let url = wav, let s = stream {
+            let duration = v.elapsed
+            v.stop(keep: true)
+            voice = nil         // discard() below ends the rest: the live text — not this recording, nor its stream
+            stream = nil
+            s.cancel()
+            let t = take(duration: duration, wav: url, stream: s, keyUp: CACurrentMediaTime(), switches: nil)
+            t.cancelled = true
+            cancelledTakes[t.id] = t
+            undo = t
+            if DictationHistory.keepsCancelled(heardSpeech: heardSpeech, quietly: quietly, keepAudio: Dictation.keepAudio,
+                                               retentionDays: Dictation.retentionDays) {
+                appendAwaitingRetry(id: entryID, started: startedAt, front: front, bundle: styleBundle, duration: duration,
+                                    reason: DictationHistory.cancelledReason, wav: url)
+                kept = true
+            }
+            let keep = kept
+            DispatchQueue.main.asyncAfter(deadline: .now() + Dictation.undoSeconds + 1) { [weak self] in
+                guard let self = self, self.cancelledTakes[t.id] === t else { return }
+                self.cancelledTakes[t.id] = nil
+                if !keep { try? FileManager.default.removeItem(at: url) }
+            }
+        }
+        emit(["event": "dictation_cancel", "id": entryID, "phase": phase.rawValue, "kept": kept, "undo": undo != nil])
         discard(quietly: true)
         if !quietly { DictationSound.cancel.play() }
-        if !quietly { toast("dictation.toast.cancelled", key: Dictation.cancelToastKey, seconds: 1.2) }
+        if let t = undo { toastCancelled([t.id]) } else if !quietly {
+            toast("dictation.toast.cancelled", key: Dictation.cancelToastKey, seconds: 1.2)
+        }
     }
 
     /// A double tap: Return in the app in front ("send"). After the takes still on their way, once the last one has
@@ -1354,19 +1462,23 @@ final class Dictation {
         switch n {
         case .stillListening:
             emit(["event": "dictation_runaway", "notice": "still_listening", "id": entryID, "elapsed": Int(v.elapsed)])
-            toast("dictation.toast.still_listening", Dictation.keyShort, Dictation.cancelKey.label, key: Dictation.listeningToastKey, seconds: 4, passive: true)
+            // a reply to the take in progress, not a tip: shown while it listens (a passive line waits until it ends,
+            // and these two only matter while it listens — dogfood 1.1.0: neither ever showed)
+            toast("dictation.toast.still_listening", Dictation.keyShort, Dictation.cancelKey.label, key: Dictation.listeningToastKey,
+                  seconds: 4, icon: .mic)
         case .endsSoon:
             emit(["event": "dictation_runaway", "notice": "ends_soon", "id": entryID, "elapsed": Int(v.elapsed)])
             island.dictationChanged()
             // one quiet line with the clock turning to the attention colour: the limit is coming
-            toast("dictation.toast.ends_soon", key: Dictation.listeningToastKey, seconds: 3, passive: true)
+            toast("dictation.toast.ends_soon", key: Dictation.listeningToastKey, seconds: 3, icon: .mic)
         }
     }
 
     /// One quiet line on the island from this table (`name`), about `key` (Island.toast: a newer one with the same key
     /// replaces it at once). `passive`: not a reply to what the user just did (a reminder, a tip) — it waits behind
-    /// replies. Every toast stays at least ToastQueue.minSeconds, whatever `seconds` asks.
-    func toast(_ name: String, _ args: CVarArg..., key: String?, seconds: Double = 2.4, icon: BlurtIcon? = nil,
+    /// replies. Every toast stays at least ToastQueue.minSeconds, whatever `seconds` asks. `icon`: its mark — dictation's
+    /// own glyph (the keyboard) unless the line is done (✓) or needs the user (⚠).
+    func toast(_ name: String, _ args: CVarArg..., key: String?, seconds: Double = 2.4, icon: BlurtIcon = .keyboard,
                passive: Bool = false) {
         let fmt = Loc.string(name, table: "Dictation")
         var t = Island.Toast(text: args.isEmpty ? fmt : String(format: fmt, locale: Loc.locale, arguments: args),
@@ -1380,22 +1492,23 @@ final class Dictation {
 
     /// "Didn't catch anything (AirPods) · Change Mic…" / "No sound from AirPods" (BlurtCore NothingHeard): the mic it
     /// listened with, and the way to another — Settings → Dictation's microphone.
-    func toastNothing(levels: [Float]? = nil) {
+    func toastNothing(levels: [Float]? = nil, mic: String?? = nil) {
         let levels = levels ?? self.levels
         let why = NothingHeard.why(levels: levels)
-        let name = micName
+        let name = mic ?? micName
         emit(["event": "dictation_nothing", "why": why.rawValue, "mic": name ?? NSNull(),
               "peak": Double(levels.max() ?? 0)])
         // about the last take (Dictation.toastKey): the next take's start drops it
         island.toast(Loc.t(NothingHeard.key(why, hasName: name != nil), table: "Dictation", name ?? ""), key: Dictation.toastKey,
-                     actionTitle: Loc.t("dictation.toast.nothing.change", table: "Dictation")) {
+                     icon: .warning, actionTitle: Loc.t("dictation.toast.nothing.change", table: "Dictation")) {
             AppEnvironment.settings?.show(pane: "dictation/mic")
         }
     }
 
-    /// The microphone dictation listens with: the Mac's own (when it uses it) or the default input; a test build's
-    /// stand-in wav by its file name. nil = not known.
+    /// The microphone dictation listens with: the phone's (the take listens through it), the Mac's own (when it uses
+    /// it) or the default input; a test build's stand-in wav by its file name. nil = not known.
     var micName: String? {
+        if let p = phoneMic { return p.isEmpty ? nil : p }
         if DictationInsert.testMode {
             let env = ProcessInfo.processInfo.environment
             return (testWav ?? env["BLURT_TEST_MIC_WAV"] ?? env["BLURT_NOTE_WAV"]).map { URL(fileURLWithPath: $0).lastPathComponent }
@@ -1413,21 +1526,36 @@ final class Dictation {
         guard let v = voice, let url = wav, let s = stream else { return }
         let keyUp = CACurrentMediaTime()
         let duration = v.elapsed
-        if !ended { v.stop(keep: heardSpeech) }
+        // quiet speech the endpointer missed still goes to the speech model (BlurtCore DictationHeard)
+        let heard = DictationHeard.worthHearing(heardSpeech: heardSpeech, seconds: duration, soundSeconds: v.soundSeconds)
+        if heard, !heardSpeech {
+            emit(["event": "dictation_quiet_take", "id": entryID, "seconds": (duration * 100).rounded() / 100,
+                  "sound": (v.soundSeconds * 100).rounded() / 100, "peak_db": Double((v.peakDB * 10).rounded() / 10)])
+        }
+        if !ended { v.stop(keep: heard) }
         DictationSound.stop.play()      // after the mic closed: the peck isn't in the take
         voice = nil
         stream = nil
         micLive = false
         listening = false
         releaseEsc()
-        guard heardSpeech else {
+        guard heard else {
             s.cancel()
             try? FileManager.default.removeItem(at: url)
             LiveTranscript.shared.end(session: liveSession)
             updatePhase()
             return toastNothing()
         }
-        let switches = switchesAtStop()     // a ⇧ / ⌘ switch stays on in this app once typed (DictationRemembering)
+        let take = self.take(duration: duration, wav: url, stream: s, keyUp: keyUp,
+                             switches: switchesAtStop())    // a ⇧ / ⌘ switch stays on in this app once typed (DictationRemembering)
+        emit(["event": "dictation_stop", "id": take.id, "duration": (duration * 100).rounded() / 100, "segments": s.segments,
+              "pending": queue.count])
+        enqueue(take)
+    }
+
+    /// The take that is listening now, as it goes on its way once stopped (or waits for Esc's Undo).
+    private func take(duration: Double, wav url: URL, stream s: DictationStream, keyUp: CFTimeInterval,
+                      switches: DictationSwitches?) -> DictationTake {
         let polish = Dictation.polishOn && polishModel != nil
         // Structured / Auto (the style as the take ends: ⇧ and the island may have changed it): one structuring pass
         let structure = (styleDecision?.style == .structured || styleDecision?.style == .auto) && polish
@@ -1436,11 +1564,10 @@ final class Dictation {
                                  style: styleDecision, explicit: explicitStyle, toggles: styleToggles,
                                  bundle: styleBundle, liveSession: liveSession, stream: s, structure: structure)
         take.levels = levels
+        take.mic = micName
         take.switches = switches
         take.translate = translateJob(style: styleDecision?.style ?? .light)
-        emit(["event": "dictation_stop", "id": take.id, "duration": (duration * 100).rounded() / 100, "segments": s.segments,
-              "pending": queue.count])
-        enqueue(take)
+        return take
     }
 
     /// The warm server (no process start; waiting up to `budget` for one starting), else `transcribe.py note
@@ -1458,25 +1585,34 @@ final class Dictation {
     /// `--no-download`). The server gets `DictationASRFailure.serverTimeout` for this much audio, not a flat minute;
     /// a server that doesn't answer in that time is given up on (ended when it is ours) and the CLI is used — which
     /// no longer asks that same server first (`--no-server`).
+    /// `voiceprint`: false = the audio was judged already (a window of judged pieces: only my voice doesn't judge it
+    /// again); nil = the setting decides.
     static func transcribe(_ wav: URL, vocab: [[String: Any]], language: String, prior: String, budget: Double,
-                           hint: String = "", app: String = "", before: String = "", audioSeconds: Double) -> [String: Any] {
+                           hint: String = "", app: String = "", before: String = "", audioSeconds: Double,
+                           voiceprint: Bool? = nil) -> [String: Any] {
         if AppleSpeech.forDictation { return AppleSpeech.transcribe(wav, language: language, vocab: vocab, purpose: "dictation") }
         var req: [String: Any] = ["cmd": "note", "wav": wav.path, "language": language, "purpose": "dictation", "vocab": vocab,
                                   "no_download": true]
+        if let v = voiceprint { req["voiceprint"] = v }
         if !prior.isEmpty { req["prior"] = prior }
         if !hint.isEmpty { req["hint"] = hint }
         if !app.isEmpty { req["app"] = app }
         if !before.isEmpty { req["before"] = before }
         let until = Date().addingTimeInterval(budget)
         while !WarmServer.running("asr-serve") && Date() < until && VoiceInput.serverStarting { usleep(50_000) }
-        var restarted = false
+        var restarted = false, replaced = false
         while WarmServer.running("asr-serve"), !serverGivenUp {
             let t0 = Date()
-            let limit = DictationASRFailure.serverTimeout(audioSeconds: audioSeconds)
-            // a hang is told by the server's behaviour: no answer and no CPU (DictationASRFailure.hung), not the limit
-            let watch = WarmServer.pid("asr-serve").map { CPUWatch(pid: $0) }
+            // a model still loading (the server's run file says so) gets the time a cold load takes on top
+            let limit = DictationASRFailure.serverTimeout(audioSeconds: audioSeconds,
+                                                          loading: WarmServer.loading("asr-serve"))
+            // a hang is told by the server's behaviour: no answer and no CPU (DictationASRFailure.hung), not the limit;
+            // never while its model loads (a load waiting on the disk shows no CPU): the CPU is watched from its end
+            let pid = WarmServer.pid("asr-serve")
+            var watch = pid.map { CPUWatch(pid: $0) }
             let (answer, hung) = WarmServer.call("asr-serve", req, timeout: limit) { waited in
-                watch.map { DictationASRFailure.hung(waited: waited, cpuIdle: $0.idle()) } ?? false
+                if WarmServer.loading("asr-serve") { watch = pid.map { CPUWatch(pid: $0) }; return false }
+                return watch.map { DictationASRFailure.hung(waited: waited, cpuIdle: $0.idle()) } ?? false
             }
             if let r = answer {
                 if r["ok"] as? Bool == true { return r }
@@ -1496,6 +1632,16 @@ final class Dictation {
                 }
             } else if hung || Date().timeIntervalSince(t0) >= limit - 0.5 {
                 giveUpOnServer(hung: hung, waited: Date().timeIntervalSince(t0))
+                // a hung server is replaced by a fresh one that loads the model now: this request waits for it rather
+                // than loading the same model in the CLI beside it (two cold loads at once), once
+                if hung, !replaced {
+                    replaced = true
+                    let back = Date().addingTimeInterval(10)
+                    func up() -> Bool { WarmServer.running("asr-serve") && WarmServer.pid("asr-serve") != pid }
+                    while !up() && Date() < back && VoiceInput.serverStarting { usleep(100_000) }
+                    emit(["event": "dictation_asr_server", "state": "replaced", "back": up()])
+                    if up() { continue }
+                }
             }
             break
         }
@@ -1568,6 +1714,15 @@ final class Dictation {
         return WarmServer.call("asr-serve", req, timeout: 15)
     }
 
+    /// Only my voice for a piece macOS's recogniser will hear: the speech server's verdict (`speaker`: match, dropped,
+    /// drop [[s, e]]), nil when it can't judge (no server, no voice enrolled, no model) — the piece is heard as it is.
+    /// Blocking: off the main thread.
+    static func voiceVerdict(_ wav: URL) -> [String: Any]? {
+        guard WarmServer.running("asr-serve"),
+              let r = WarmServer.call("asr-serve", ["cmd": "vp_gate", "wav": wav.path], timeout: 5) else { return nil }
+        return r["speaker"] as? [String: Any]
+    }
+
     /// The warm polish server. A model still coming up (the server starting, the weights loading) gets `loadBudget`
     /// — that time never counts against `timeout`, which the server applies to the generation alone once the model is
     /// loaded. nil = no polish (raw text, not a fall-back). Blocking: off the main thread.
@@ -1589,6 +1744,9 @@ final class Dictation {
             return r
         }
         let t0 = Date()
+        // tests: BLURT_TEST_POLISH_DELAY=<s> makes polish that slow (a busy GPU), to see "Still polishing… Type Now"
+        if ProcessInfo.processInfo.environment["BLURT_TEST_COMMANDS"] == "1",
+           let d = ProcessInfo.processInfo.environment["BLURT_TEST_POLISH_DELAY"].flatMap(Double.init) { Thread.sleep(forTimeInterval: d) }
         let until = t0.addingTimeInterval(loadBudget)
         while !WarmServer.running("polish-serve") && Date() < until { usleep(50_000) }
         guard WarmServer.running("polish-serve") else {
@@ -1600,7 +1758,8 @@ final class Dictation {
         // the user's cloud model (DictationCloud), the local one when it fails: its time comes on top
         if let c = cloud { req["cloud"] = c }
         let extra = cloud == nil ? 0 : DictationCloud.requestBudget(chars: raw.count)
-        guard var r = WarmServer.call("polish-serve", req, timeout: timeout + loadBudget + 1 + extra) else {
+        guard let limit = polishWait(timeout: timeout, loadBudget: loadBudget, extra: extra, cmd: "polish"),
+              var r = polishCall(req, limit: limit, cmd: "polish") else {
             return ["ok": true, "text": raw, "fell_back": true, "reason": "timeout", "load_ms": waited]
         }
         guard r["ok"] as? Bool == true else { return nil }
@@ -1611,7 +1770,8 @@ final class Dictation {
     /// The warm polish server's structuring pass (Structured): the whole take, its self-corrections resolved and what
     /// was enumerated laid out — or nil (no server: Light's text is typed). Blocking: off the main thread.
     static func structure(_ text: String, timeout: Double, loadBudget: Double, vocab: [[String: Any]],
-                          cloud: [String: Any]? = nil, localFallback: Bool = true) -> [String: Any]? {
+                          cloud: [String: Any]? = nil, localFallback: Bool = true, light: Bool = false,
+                          context: [String: Any]? = nil, variant: String? = nil) -> [String: Any]? {
         if DictationStitch.nothingToPolish(text) {
             return ["ok": true, "raw": text, "text": text, "fell_back": false, "reason": "short", "list": false, "ms": 0]
         }
@@ -1621,9 +1781,48 @@ final class Dictation {
         var req: [String: Any] = ["cmd": "structure", "text": text, "timeout": timeout, "vocab": vocab]
         if let c = cloud { req["cloud"] = c }
         if !localFallback { req["local_fallback"] = false }
+        if light { req["light"] = true }      // the take's end skipped Light: this call does its job too
+        if let c = context { req["context"] = c }
+        if let v = variant { req["variant"] = v }
         let extra = cloud == nil ? 0 : timeout + DictationCloud.requestBudget(chars: text.count)
-        guard let r = WarmServer.call("polish-serve", req, timeout: timeout + loadBudget + 1 + extra), r["ok"] as? Bool == true else { return nil }
+        guard let limit = polishWait(timeout: timeout, loadBudget: loadBudget, extra: extra, cmd: "structure"),
+              let r = polishCall(req, limit: limit, cmd: "structure"), r["ok"] as? Bool == true else { return nil }
         return r
+    }
+
+    /// How long a request to the polish server may wait (PolishWait): a ping — answered at once, also while the model
+    /// preloads — says whether its model is loaded; with no answer its health decides. The Polish time limit holds once
+    /// the model is loaded; a stuck server is not asked and is replaced now, not at the next key-down. nil: don't ask.
+    /// Blocking: off the main thread.
+    private static func polishWait(timeout: Double, loadBudget: Double, extra: Double, cmd: String) -> Double? {
+        let pid = WarmServer.pid("polish-serve")
+        let ping = WarmServer.call("polish-serve", ["cmd": "ping"], timeout: 0.3)
+        let loaded = ping?["ok"] as? Bool == true ? ping?["loaded"] as? Bool ?? false : nil
+        let h = loaded == nil ? WarmServer.health("polish-serve", script: "polish.py") : nil
+        switch PolishWait.decide(loaded: loaded, health: h, timeout: timeout, loadBudget: loadBudget, extra: extra) {
+        case .wait(let s):
+            return s
+        case .giveUp:
+            emit(["event": "polish_wait", "cmd": cmd, "state": "given_up", "health": h.map { "\($0)" } ?? NSNull(), "pid": pid ?? NSNull()])
+            DispatchQueue.global(qos: .utility).async { shared.replacePolishServer(h ?? .gone, pid: pid) }
+            return nil
+        }
+    }
+
+    /// The request, waiting `limit` s at most. No answer: a server stuck since the ping is replaced (looked at off this
+    /// thread, so the text goes in now).
+    private static func polishCall(_ req: [String: Any], limit: Double, cmd: String) -> [String: Any]? {
+        let pid = WarmServer.pid("polish-serve")
+        let t0 = Date()
+        if let r = WarmServer.call("polish-serve", req, timeout: limit) { return r }
+        let waited = Int(Date().timeIntervalSince(t0) * 1000)
+        DispatchQueue.global(qos: .utility).async {
+            let h = WarmServer.health("polish-serve", script: "polish.py")
+            emit(["event": "polish_wait", "cmd": cmd, "state": "no_answer", "limit_ms": Int(limit * 1000), "waited_ms": waited,
+                  "health": "\(h)", "pid": pid ?? NSNull()])
+            if case .stuck = h, WarmServer.pid("polish-serve") == pid { shared.replacePolishServer(h, pid: pid) }
+        }
+        return nil
     }
 }
 

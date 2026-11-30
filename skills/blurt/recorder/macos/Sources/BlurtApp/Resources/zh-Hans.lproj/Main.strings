@@ -2,20 +2,23 @@
    键和占位符与另一种语言一致（tests/test_l10n.py）。 */
 
 "app.agent.fallback_notice" = "%1$@，改用 %2$@ 整理";
+"app.agent.fallback_settings" = "Agent 设置…";
 "app.agent.list_sep" = "、";
 "app.agent.can_be_used" = " 无法使用";
 "app.agent.checking" = "检查中…";
-"app.agent.configured_can_verify_advance" = "已设置（首次使用时确认）";
+"app.agent.configured_can_verify_advance" = "已设置";
 "app.agent.failed" = "失败";
 "app.agent.isn_installed" = " 未安装";
 "app.agent.isn_logged" = " 未登录";
 "app.agent.logged" = "已登录";
-"app.agent.login_unknown_will_just" = "未确认登录，会直接尝试";
+"app.agent.login_unknown_will_just" = "无法确认登录";
 "app.agent.none_short" = "没有可用的 Agent";
 "app.agent.not_installed" = "未安装";
 "app.agent.not_logged" = "未登录";
 "app.agent.unfinished" = "%@ 未完成整理就停止了";
 "app.agent.couldnt_start" = "%@ 无法启动。请确认它能在终端中正常运行，然后重试。";
+"app.agent.no_transcript" = "无法整理此录屏。请查看日志后重试。";
+"app.agent.missing_tool" = "整理需要 %@。请在终端中运行“%@”，然后重试。";
 
 "app.menu.after.keep" = "只保存视频";
 "app.menu.after.organize" = "整理成事项";
@@ -28,10 +31,10 @@
 "app.menu.open" = "打开口喷鸡";
 "app.menu.pause" = "暂停";
 "app.menu.project" = "当前项目：%@";
-"app.menu.project.none_tip" = "未设置当前项目：录屏存入未归类，截图和语音备注以卡片形式留在刘海下方";
+"app.menu.project.none_tip" = "未设置当前项目，录屏将存入未归类。";
 "app.menu.quit" = "退出口喷鸡";
 "app.menu.record" = "开始录屏";
-"app.menu.record_last" = "录制上次的区域";
+"app.menu.record_last" = "按上次的区域录屏";
 "app.menu.restart" = "重新录屏";
 "app.menu.resume" = "继续";
 "app.menu.selecting" = "正在选择区域…";
@@ -43,33 +46,32 @@
 "app.update.ready" = "口喷鸡 %@ 已下载 · 退出时安装";
 "app.update.ready.action" = "立即重启";
 
-"app.migrate.ask" = "截图和语音备注继续默认存入 %@（沿用之前的设置），还是先放进未归类，之后再选项目？";
+"app.migrate.ask" = "截图和语音备注继续归入 %@ 吗？";
 "app.migrate.keep" = "继续放进 %@";
 "app.name" = "口喷鸡";
 
-
 "app.record.failed" = "录屏未保存";
-"app.record.failed.disk_full" = "磁盘已满，录屏未保存。请释放空间后重新录制。";
+"app.record.failed.disk_full" = "磁盘已满，录屏未保存。请释放空间后重新录屏。";
 "app.record.failed.permission" = "口喷鸡没有屏幕录制权限。请在「系统设置」中为口喷鸡打开「屏幕录制」。";
-"app.record.failed.stopped" = "macOS 在录制中途停止了录屏，录屏未保存。";
-"app.record.failed.no_frames" = "未收到屏幕画面，没有录到内容。";
+"app.record.failed.stopped" = "macOS 在中途停止了录屏，录屏未保存。";
+"app.record.failed.no_frames" = "未录到内容，请重新录屏。";
 "app.record.failed.unknown" = "无法完成视频写入，录屏未保存。";
 "app.record.reason.disk_full" = "磁盘已满";
 "app.record.reason.permission" = "没有屏幕录制权限";
-"app.record.reason.stopped" = "macOS 中途停止了录制";
+"app.record.reason.stopped" = "macOS 中途停止了录屏";
 "app.record.reason.no_frames" = "未收到屏幕画面";
 "app.record.reason.unknown" = "发生错误";
-"app.record.failed.display_gone" = "录制的显示器中途断开，录屏未保存。请重新连接显示器后再录制。";
-"app.record.failed.interrupted" = "录制中途 Mac 进入了睡眠、锁屏或屏幕保护程序，录屏未保存。录制时请保持 Mac 唤醒。";
-"app.record.failed.writer" = "写入视频文件时出错，录屏未保存。请重新录制，详细错误见日志。";
-"app.record.reason.display_gone" = "录制的显示器已断开";
-"app.record.reason.interrupted" = "录制因睡眠或锁屏中断";
+"app.record.failed.display_gone" = "录屏的显示器中途断开，录屏未保存。请重新连接显示器后再录屏。";
+"app.record.failed.interrupted" = "录屏中途 Mac 进入了睡眠、锁屏或屏幕保护程序，录屏未保存。录屏时请保持 Mac 唤醒。";
+"app.record.failed.writer" = "写入视频文件时出错，录屏未保存。请重新录屏，详细错误见日志。";
+"app.record.reason.display_gone" = "录屏的显示器已断开";
+"app.record.reason.interrupted" = "录屏因睡眠或锁屏中断";
 "app.record.reason.writer" = "无法写入视频文件";
-"app.record.recovered" = "录屏已保存 · 中途写入出错，已继续录制";
+"app.record.recovered" = "录屏已保存";
 "app.record.recovered_lost" = "录屏已保存 · 中途写入出错，缺少约 %@ 秒";
 "app.record.recovered_parts" = "录屏已分段保存 · 中途写入出错";
 "app.record.partial" = "%1$@，前 %2$@ 已保留";
-"app.record.low_space" = "磁盘可用空间仅剩 %@，可能不够长时间录屏";
+"app.record.low_space" = "磁盘可用空间仅剩 %@，可能不足以长时间录屏";
 "app.record.organize" = "整理";
 "app.record.video_only_saved" = "视频已保存 · %@";
 "app.record.video_only_detail" = "未整理 · 已在访达中显示";
@@ -78,19 +80,23 @@
 "app.status.ax_count" = "口喷鸡 · %@";
 
 "app.toast.saved" = "录屏已保存 · %@";
-"app.toast.welcome" = "口喷鸡在菜单栏里 · 按%1$@ 听写 · %2$@ 截图";
+"app.toast.welcome" = "口喷鸡在菜单栏中 · 按%1$@ 听写 · %2$@ 截图";
 
 "main.project.removed_name" = "已移除的项目";
 "app.url.no_item" = "找不到该事项，它可能已被删除或移动。";
 "app.url.no_session" = "找不到该录屏或截图，它可能已被删除或移动。";
 
-"main.action.record" = "录制";
+"main.action.record" = "开始录屏";
 "main.action.snap" = "截图";
 
+"main.undo.kept" = "%@ 之后已有改动，未撤销。";
 "main.banner.agent" = "Agent";
-"main.banner.ended" = "会话已结束，Agent 未报告结果";
-"main.banner.external" = "已复制给你的 Agent。完成后请在这里标为完成。";
-"main.banner.open_session" = "打开会话";
+"main.banner.ended" = "未返回结果";
+"main.banner.external" = "已交给你的 Agent。处理完后请在这里标为完成。";
+"main.banner.quiet" = "%@交给你的 Agent · 尚无回报";
+"main.banner.working" = "%@ 正在处理 · %@开始";
+"main.banner.working_now" = "%@ 正在处理";
+"main.banner.your_agent" = "你的 Agent";
 "main.banner.organizing" = "正在整理 · %@";
 "main.banner.show_progress" = "查看进度";
 "main.banner.with_agent" = "已交给 %@ · %@";
@@ -104,16 +110,16 @@
 "main.col.project" = "项目";
 "main.col.state" = "状态";
 "main.col.title" = "标题";
-"main.col.updated" = "更新";
+"main.col.updated" = "更新时间";
 
 "main.detail.gone" = "找不到该事项的文件";
 "main.detail.label" = "事项详情";
-"main.detail.legacy" = "尚未转换";
+"main.detail.legacy" = "正在更新此事项";
 "main.detail.legacy.detail" = "该事项来自旧版本的录屏，正在后台转换，完成后可在此打开。";
 "main.detail.none" = "没有选中事项";
 "main.detail.none.detail" = "在左侧选择一个事项。";
 "main.detail.parse_error" = "无法读取该事项的文件";
-"main.detail.parse_error.detail" = "文件格式无法识别，口喷鸡不会覆盖它。请在编辑器中修正并保存，之后会在这里显示。";
+"main.detail.parse_error.detail" = "请在编辑器中修正该文件。";
 "main.unreadable.fix_first" = "无法读取该事项的文件，请先在编辑器中修正。";
 "main.unreadable.open" = "在编辑器中打开";
 "main.unreadable.show" = "显示";
@@ -123,12 +129,7 @@
 "main.skipped.found.many" = "%d 个文件无法加入列表，详情见日志。";
 "main.scan.failed" = "无法刷新列表。";
 
-"main.dispatch.needs_project" = "先把这些事项移到一个项目里";
-"main.dispatch.one_project" = "请选择同一项目中的事项";
 "main.dispatch.discarded" = "已丢弃的事项不能交给 Agent。";
-"main.dispatch.reopen_first" = "该事项已是「%@」，请先重新打开再交给 Agent。";
-"main.dispatch.with_session" = "%@ 已在一个会话中。";
-"main.dispatch.open_session" = "打开会话";
 
 "main.empty.all_filed" = "全部已归类";
 "main.empty.all_filed.detail" = "未归类的事项会显示在这里。";
@@ -137,68 +138,68 @@
 "main.empty.discarded" = "没有丢弃的事项";
 "main.empty.discarded.detail" = "用 ⌫ 丢弃的事项会保留在这里，可随时恢复。";
 "main.empty.filters_on" = "已开启筛选：%@。";
-"main.empty.first" = "边用边说";
-"main.empty.first.detail" = "打开项目文件夹，边说边录屏或截图，口喷鸡会将其整理成 Agent 可处理的事项。";
+"main.empty.first" = "还没有事项";
+"main.empty.first.detail" = "打开项目文件夹，然后录屏或截图，即可添加事项。";
 "main.empty.inbox_zero" = "没有待处理的事项";
 "main.empty.inbox_zero.detail" = "新事项和 Agent 完成的事项会显示在这里。";
-"main.empty.no_index" = "尚未列出事项";
+"main.empty.no_index" = "尚未加载事项";
 "main.empty.no_index.detail" = "口喷鸡读取本机的项目文件夹，不会上传任何内容。";
 "main.empty.no_match" = "没有符合筛选的事项";
 "main.empty.no_results" = "没有找到「%@」";
-"main.empty.no_scripts" = "找不到 blurt skill 的脚本";
-"main.empty.no_scripts.detail" = "口喷鸡的脚本缺失。请从 blurt.work 重新安装，然后重新打开此窗口。";
+"main.empty.no_scripts" = "口喷鸡的安装不完整";
+"main.empty.no_scripts.detail" = "请从 blurt.work 重新安装，然后重新打开此窗口。";
 "main.empty.nothing_in_progress" = "没有进行中的事项";
-"main.empty.nothing_in_progress.detail" = "交给 Agent 的事项会显示在这里，直到你验证。";
+"main.empty.nothing_in_progress.detail" = "标为要做和已交给 Agent 的事项显示在此处，直到完成。";
 "main.empty.outdated" = "正在更新你的事项…";
-"main.empty.outdated.detail" = "更新后需要片刻，事项不会丢失。";
+"main.empty.outdated.detail" = "可能需要一些时间。";
 "main.empty.project" = "这个项目里还没有事项";
-"main.empty.project.detail" = "边说边录屏，或截几张图。";
-"main.empty.rebuild" = "更新事项";
-"main.empty.scan" = "列出事项";
+"main.empty.project.detail" = "录屏或截图以添加事项。";
+"main.empty.rebuild" = "刷新事项";
+"main.empty.scan" = "加载事项";
 "main.empty.scan_failed" = "无法读取事项";
 "main.empty.scan_failed.detail" = "无法读取此文件夹中的事项，请稍后重试。";
 "main.empty.scanning" = "正在读取你的事项…";
-"main.empty.try_shorter" = "试试更短的词，或换个说法。";
+"main.empty.try_shorter" = "请尝试其他关键词。";
 "main.empty.show_item" = "显示 %@";
 "main.empty.id_in" = "%1$@ 在「%2$@」里。";
-"main.empty.id_filtered" = "%@ 在这里，但被筛选隐藏了。";
+"main.empty.id_filtered" = "%@ 已被筛选隐藏。";
 
 "main.error.bad_transition" = "当前状态下无法进行此更改。";
 "main.error.deleted" = "该事项已丢弃，请先恢复。";
 "main.error.cant_edit" = "目前无法编辑";
-"main.error.generic" = "发生错误，详情见日志。";
+"main.error.generic" = "发生错误。请重试，或查看日志。";
 "main.error.io" = "无法在此处写入文件，请选择其他文件夹。";
 "main.error.bad_key" = "2–5 个字母或数字，以字母开头（IN 已被占用）。";
 "main.error.key_in_use" = "项目中已有事项，前缀无法更改。";
 "main.error.key_taken" = "此前缀已被其他项目使用。";
-"main.error.needs_project" = "先把事项移到一个项目里。";
-"main.error.no_scripts" = "缺少口喷鸡的脚本或 uv。请从 blurt.work 重新安装后重试。";
-"main.error.no_uv" = "未安装 uv，可通过口喷鸡的设置助手安装。";
+"main.error.needs_project" = "请先将事项移到项目中。";
+"main.error.no_scripts" = "口喷鸡的安装不完整。请从 blurt.work 重新安装。";
+"main.error.no_uv" = "缺少所需组件。请在设置助手中安装。";
 "main.error.not_found" = "找不到该项。";
 "main.error.no_project" = "该项目已从口喷鸡中移除。";
 "main.error.exists" = "该文件夹已添加到口喷鸡。";
 "main.error.folder_missing" = "找不到该项目的文件夹，请先定位它。";
 "main.error.not_a_folder" = "这不是文件夹。";
-"main.error.reserved" = "这是口喷鸡自己的文件夹。";
+"main.error.reserved" = "口喷鸡正在使用此文件夹，请选择其他文件夹。";
 "main.error.save_title" = "无法保存";
 "main.error.timeout" = "操作超时，请稍后重试。";
-"main.error.unparseable" = "事项文件的格式无法识别，因此不会覆盖它。";
-"main.list.move" = "移过去";
+"main.error.unparseable" = "事项文件的格式无法识别，请先修正该文件。";
+"main.list.move" = "移动";
 "main.list.move.tip" = "移到 %@（⌘Z 可以移回来）";
-"main.list.suggested" = "可能属于 %@";
+"main.list.suggested" = "建议：%@";
 "main.move.here" = "当前所在";
 "main.move.list" = "项目";
 "main.move.placeholder" = "移到…";
 "main.move.placeholder.one" = "把 %@ 移到…";
-"main.move.current" = "当前位置";
+"main.move.current" = "当前项目";
 "main.palette.move_pick" = "移到项目…";
 "main.palette.switch_project" = "切换项目…";
-"main.palette.use_none" = "不设当前项目（新的截图和录屏存入未归类）";
+"main.palette.use_none" = "不设当前项目";
 "main.palette.use_project" = "把 %@ 设为当前项目";
 "main.project.use_none" = "不再作为当前项目";
 "main.state.toast" = "%1$@ · %2$@";
 "main.state.not_here" = "「%@」状态下无法执行此操作，按 S 查看可用操作。";
-"main.state.restore_first" = "它在已丢弃里，先按 R 恢复。";
+"main.state.restore_first" = "该事项已丢弃，请先按 R 恢复。";
 "main.state.these" = "这些状态";
 
 "main.filter.kind" = "按种类筛选";
@@ -207,39 +208,37 @@
 "main.filter.only_kind" = "只看%@（%ld）";
 
 "main.filter.state" = "按状态筛选";
-"main.handoff.copied" = "指令已复制，粘贴到 Claude Code、Codex 或其他 Agent 里";
-"main.handoff.copied_full" = "全文已复制，截图用路径引用";
-"main.handoff.failed" = "无法准备交接内容";
+"main.handoff.copied" = "指令已复制，可粘贴到 Claude Code、Codex 或其他 Agent 中";
+"main.handoff.copied_full" = "全文已复制";
+"main.handoff.failed" = "无法复制指令";
 
-"main.inbox.new" = "%ld 个新的";
-"main.inbox.verify" = "%ld 个待验证";
+"main.inbox.new" = "%ld 条新的";
+"main.inbox.verify" = "%ld 条待验证";
 "main.item.untitled" = "无标题";
 
+"main.job.sign_in" = "登录…";
 "main.job.error.auth" = "Agent 未登录。";
 "main.job.error.auth.named" = "%@ 未登录。";
-"main.job.error.conflict" = "改动与你的改动冲突。";
+"main.job.error.conflict" = "Agent 的更改与你的更改冲突。请查看后重试。";
 "main.job.error.git" = "git 操作未完成。";
 "main.job.error.model" = "模型不可用。";
 "main.job.error.network" = "网络连接已断开。";
 "main.job.error.quota" = "Agent 的额度已用完。";
 "main.job.error.quota.named" = "%@ 的额度已用完。";
-"main.job.error.tmux" = "未安装 tmux，可用 Homebrew 安装（brew install tmux）。";
-"main.job.hint.no_agent" = "没有可用的 Agent。请在设置的「Agent」中安装或登录。";
-"main.job.capture" = "一次采集";
-"main.job.no_agent" = "没有可用的 Agent：%@。";
+"main.job.hint.no_agent" = "若要自动整理，请在「设置 > Agent」中安装或登录 Agent。";
+"main.job.capture" = "录屏";
+"main.job.no_agent" = "未找到可用的 Agent：%@。请在「设置 > Agent」中安装或登录。";
 "main.job.no_agent.sep" = "；";
 "main.job.organized_by" = "由 %1$@ 整理（%2$@）";
 "main.job.error.agent_exit" = "Agent 未完成就停止了。";
 "main.job.error.agent_exit.named" = "%@ 未完成就停止了。";
-"main.job.error.io" = "无法读写所需的文件。请重试；如果问题持续，详情见日志。";
+"main.job.error.io" = "无法读写所需的文件。请重试，如仍然失败，请查看日志。";
 "main.job.error.model.named" = "%@ 使用的模型当前不可用。";
 "main.job.error.network.named" = "无法连接 %@ 的服务，请检查网络或代理后重试。";
-"main.job.error.skill" = "口喷鸡 skill 不可用，请更新 skill 后重试。";
+"main.job.error.skill" = "口喷鸡技能不可用，请重新打开口喷鸡后重试。";
 "main.job.error.unknown" = "整理未完成就停止了。请重试；如果问题持续，详情见日志。";
 "main.job.error.unknown.named" = "%@ 未完成整理就停止了。请重试；如果问题持续，详情见日志。";
 "main.job.hint.interrupted" = "口喷鸡在整理完成前退出了。请重试。";
-"main.job.no_terminal" = "终端不可用";
-"main.job.no_terminal.detail" = "可在你的终端 App 中打开此会话。";
 "main.job.show_log" = "查看日志";
 "main.job.skipped" = "跳过";
 "main.job.step_state.done" = "完成";
@@ -264,7 +263,8 @@
 "main.keys.back" = "退回或重新打开";
 "main.keys.back.note" = "已交给 Agent 的会收回，丢弃的会恢复";
 "main.keys.kind" = "种类：问题、想法、笔记、待办";
-"main.keys.copy_instruction" = "复制指令";
+"main.keys.copy_full" = "复制全文";
+"main.keys.new_item" = "新建事项";
 "main.keys.move" = "移到项目";
 "main.keys.space" = "空格";
 "main.keys.copy_path" = "复制路径";
@@ -286,29 +286,28 @@
 "main.menu.change_state" = "更改状态…";
 "main.menu.copy_link" = "复制事项链接";
 "main.menu.enrich" = "用 AI 补全详情";
-"main.menu.export_bundle" = "导出交接包…";
+"main.menu.export_bundle" = "导出事项…";
 "main.bundle.save" = "导出";
 "main.bundle.message" = "一个 .zip 文件，包含概要、每个事项的详情和截图，可在其他电脑上打开。";
-"main.bundle.saved" = "交接包已保存：%@";
-"main.bundle.failed" = "无法导出交接包";
-"main.bundle.error.io" = "无法写入此位置，请选择其他文件夹。";
+"main.bundle.saved" = "已导出：%@";
+"main.bundle.failed" = "无法导出";
+"main.bundle.error.io" = "无法写入「%@」，请选择其他文件夹。";
 "main.bundle.error.unreadable" = "无法读取某张截图或片段，未能打包。";
 "main.bundle.error.no_items" = "没有可打包的事项。";
-"main.bundle.packing" = "正在打包交接包（%@）…";
+"main.bundle.packing" = "正在导出（%@）…";
 "main.menu.kind" = "种类";
 "main.suggest.label" = "建议的项目";
-"main.suggest.looks_like" = "可能属于 %@";
+"main.suggest.looks_like" = "建议：%@";
 "main.suggest.more" = "下面还有 %ld 个项目的建议";
-"main.suggest.move_all" = "全部移过去（%ld）";
+"main.suggest.move_all" = "全部移动（%ld）";
 "main.suggest.move_all.tip" = "将这 %1$ld 个事项移到 %2$@，⌘Z 可全部撤销";
-"main.undo.kind" = "改种类";
+"main.undo.kind" = "更改种类";
 "main.menu.move_to" = "移到项目";
 "main.menu.open_in" = "在 %@ 中打开";
 "main.menu.quick_look" = "快速查看";
 "main.menu.rename" = "改标题";
-"main.menu.review_batch" = "审核整个批次";
-"main.menu.start_session" = "交给 Agent";
-"main.menu.open_session" = "打开会话";
+"main.menu.review_batch" = "查看同一录屏的事项";
+"main.menu.start_session" = "复制指令给 Agent";
 
 "main.misc.by_codex" = "由 Codex 修复";
 "main.misc.drag_finder_terminal" = "拖到访达或终端";
@@ -322,7 +321,7 @@
 "main.move.undo_name" = "移到「%@」";
 
 "main.open.failed" = "无法打开「%@」";
-"main.open.message" = "选择一个文件夹：代码仓库或任何笔记文件夹。事项保存在其中的 .blurt 文件夹，不会加入 git。";
+"main.open.message" = "选择文件夹，事项会保存在其中。";
 "main.open.prompt" = "打开";
 
 "main.palette.field" = "命令";
@@ -330,16 +329,15 @@
 "main.palette.only_kind" = "只看%@";
 "main.palette.placeholder" = "输入命令、项目或事项…";
 "main.palette.project" = "项目 · %@";
+"main.palette.settings_pane" = "设置 · %@";
 
 "main.place.all" = "全部事项";
 "main.place.inbox" = "待处理";
 "main.place.progress" = "进行中";
 "main.place.project" = "项目";
-"main.place.session" = "批次";
+"main.place.session" = "录屏";
 
 /* 「Agent」是中文界面的固定用词（设置里的「Agent」、交给 Agent），不翻译；见 tests/test_ui_copy.py */
-"main.project.agent" = "Agent";
-"main.project.agent.default" = "默认";
 "main.project.description" = "描述";
 "main.project.description.note" = "整理未归类的截图和录屏时，会参考此描述归入该项目。";
 "main.project.description.placeholder" = "例如：官网和注册流程";
@@ -360,13 +358,8 @@
 "main.project.settings" = "项目设置…";
 "main.project.use" = "设为当前项目";
 "main.project.use.tip" = "新的录屏、截图和语音备注存入当前项目";
-"main.project.worktree" = "每次交给 Agent 都用单独的分支";
-"main.project.worktree.no_git" = "不是 git 仓库，Agent 会直接改文件夹里的文件。";
-"main.project.worktree.note" = "改动保存在单独的 git worktree 中，由你合并、创建 PR 或丢弃。";
-"main.project.agent.default_named" = "默认（%@）";
 "main.project.description.keys" = "↩ 换行，⌘↩ 保存。";
 "main.project.key.taken" = "IN 已用于未归类。";
-"main.project.section.handoff" = "交给 Agent";
 "main.project.section.project" = "项目";
 "main.project.settings.subtitle" = "项目设置";
 
@@ -384,31 +377,32 @@
 "main.sidebar.label" = "侧栏";
 "main.sidebar.missing" = "找不到文件夹";
 "main.missing.title" = "找不到这个文件夹";
-"main.missing.detail" = "它可能已被移动或重命名。以下是之前的事项。";
-"main.missing.detail_empty" = "它可能已被移动或重命名。定位文件夹后，事项会重新显示。";
+"main.missing.detail" = "文件夹可能已移动或重命名，其中的事项仍列在下方。";
+"main.missing.detail_empty" = "文件夹可能已移动或重命名。请定位此文件夹。";
 "main.missing.locate" = "定位…";
 "main.missing.locate.message" = "选择「%@」现在所在的文件夹。";
-"main.missing.other" = "那是「%1$@」的文件夹，不是「%2$@」";
+"main.missing.other" = "此文件夹属于「%1$@」。请选择「%2$@」的文件夹。";
 "main.sidebar.not_opened" = "未作为项目打开";
 "main.sidebar.open_folder.tip" = "把一个文件夹作为项目打开（⌘O），也可以把文件夹拖到这里";
-"main.sidebar.progress.ax" = "进行中：交给 Agent 的事项和正在运行的整理";
+"main.sidebar.progress.ax" = "进行中：要做的事项、Agent 在做的事项和正在运行的整理";
 "main.sidebar.projects" = "项目";
-"main.sidebar.unassigned.ax" = "未归类：还没归到项目的事项";
+"main.sidebar.items" = "事项";
+"main.sidebar.unassigned.ax" = "未归类：未归入项目的事项";
 
 "main.state.ax" = "状态：%@。点按可更改。";
 "main.toast.download_failed" = "无法存储到「下载」文件夹。";
 "main.toast.downloaded" = "已存到「下载」：%@";
-"main.toast.session_gone" = "这个会话已结束，记录已清理。";
+"main.toast.session_gone" = "找不到此记录，可能已被删除。";
 "main.speech.recommended" = "推荐的语音识别模型 · %@";
 "main.speech.recommended.action" = "查看";
 
-"main.toolbar.handoff" = "交给 Agent";
-"main.toolbar.handoff.own" = "给你自己的 Agent";
-"main.toolbar.handoff.tip" = "在口喷鸡里交给 Agent，或复制指令给你自己的 Agent";
+"main.toolbar.handoff" = "复制指令给 Agent";
+"main.toolbar.handoff.own" = "复制指令给 Agent";
+"main.toolbar.handoff.tip" = "复制指令，让 Agent 处理这些事项";
 "main.toolbar.move" = "移动";
 "main.toolbar.move.tip" = "把选中的事项移到某个项目";
 "main.toolbar.record.tip" = "录屏，同时录下你的讲解 %@";
-"main.toolbar.snap.tip" = "截一块区域，加一句备注 %@";
+"main.toolbar.snap.tip" = "截图并添加备注 %@";
 
 "main.window.label" = "口喷鸡";
 
@@ -447,7 +441,7 @@
 
 "menu.redo" = "重做";
 
-"menu.rescan" = "重新扫描全部";
+"menu.rescan" = "刷新所有事项";
 
 "menu.select_all" = "全选";
 
@@ -473,11 +467,11 @@
 
 "menu.zoom" = "缩放";
 
-
 "notify.done.generic" = "整理完成";
 "notify.done.recording" = "录屏已整理";
 "notify.done.snaps" = "截图已整理";
 "notify.done.recording_in" = "已整理到 %@";
+"notify.done.none" = "未整理出事项";
 
 "notify.failed" = "%@ 未完成";
 
@@ -496,29 +490,29 @@
 "main.dictation.off.detail" = "可在设置的「听写」里打开。";
 "main.dictation.ready" = "听写已开启";
 "main.dictation.unknown_app" = "未知 App";
-"main.dictation.mark.terms" = "用到的词：%@";
+"main.dictation.mark.terms" = "来自词库：%@";
 "main.dictation.mode.label" = "显示";
 "main.dictation.mode.polished" = "润色后";
-"main.dictation.mode.raw" = "识别原文";
+"main.dictation.mode.raw" = "原文";
 "main.dictation.mode.compare" = "改动";
 "main.dictation.typed" = "输入的文字";
-"main.dictation.heard" = "识别原文";
-"main.dictation.same" = "润色未做改动";
+"main.dictation.heard" = "原文";
+"main.dictation.same" = "未改动";
 "main.dictation.copied" = "已复制";
 "main.dictation.corrected" = "改正后";
 "main.dictation.correct" = "改正";
-"main.dictation.correct.tip" = "改正识别错误；改正的名称可加入词库";
+"main.dictation.correct.tip" = "改正识别错误";
 "main.dictation.correct.hint" = "⌘↩ 保存 · Esc 取消";
 "main.dictation.correct.save" = "保存";
 "main.dictation.correct.cancel" = "取消";
 "main.dictation.correct.saved" = "已保存改正";
 "main.dictation.correct.sep" = "、";
-"main.dictation.correct.found" = "已保存改正 · 发现 %@";
+"main.dictation.correct.found" = "已保存 · 可加入词库：%@";
 "main.dictation.correct.add" = "加入词库";
 "main.dictation.correct.added" = "已把 %@ 加入词库";
 "main.dictation.correct.known" = "已保存改正 · %@ 已在词库里";
 "main.dictation.correct.undo_name" = "改正";
-"main.dictation.before_reformat" = "重排前";
+"main.dictation.before_reformat" = "更改风格前";
 "main.dictation.show_item" = "查看事项 %@";
 "main.dictation.delete.tip" = "删除这条听写（⌫，⌘Z 可撤销）";
 "main.dictation.info.app" = "App";
@@ -526,10 +520,11 @@
 "main.dictation.info.length" = "时长";
 "main.dictation.info.result" = "结果";
 "main.dictation.info.pasted" = "已输入到 App";
-"main.dictation.info.copied" = "已复制到剪贴板（当时没有可输入的文本框）";
+"main.dictation.info.copied" = "已复制，未找到文本框";
 "main.dictation.info.not_typed" = "未输入";
 "main.dictation.info.polish" = "润色";
 "main.dictation.info.polish.off" = "关闭";
+"main.dictation.info.polish.not_used" = "未采用";
 "main.dictation.info.asr" = "语音模型";
 "main.dictation.info.language" = "语言";
 "main.dictation.info.terms" = "来自词库";
@@ -544,13 +539,13 @@
 "main.dictation.info.polish.short" = "内容太短，未润色";
 "main.dictation.info.polish.no_model" = "未设置润色模型";
 "main.dictation.info.polish.get" = "下载…";
-"app.toast.welcome_no_dictation" = "口喷鸡在菜单栏里 · %1$@ 截图 · %2$@ 录屏";
+"app.toast.welcome_no_dictation" = "口喷鸡在菜单栏中 · %1$@ 截图 · %2$@ 录屏";
 "app.toast.change_shortcut" = "更换…";
-"app.config.unreadable" = "无法读取 config.json · 正在使用默认设置，改动不会保存";
-"app.config.unreadable_kept" = "无法读取 config.json · 正在使用上次的设置，改动不会保存";
-"app.config.not_saved" = "改动未保存 · 无法读取 config.json";
-"app.contract.skill_older" = "口喷鸡 skill 比 App 旧";
-"app.contract.app_older" = "口喷鸡 skill 比 App 新";
+"app.config.unreadable" = "无法读取设置，更改不会保存";
+"app.config.unreadable_kept" = "无法读取设置，更改不会保存";
+"app.config.not_saved" = "无法读取设置，更改未保存";
+"app.contract.skill_older" = "需要更新口喷鸡技能";
+"app.contract.app_older" = "需要更新口喷鸡";
 "app.contract.how" = "如何更新";
 "app.models.background" = "模型正在后台下载 · 剩余 %@";
 "app.models.menu" = "正在下载语音模型 · %1$@ / %2$@";
@@ -559,28 +554,25 @@
 "app.models.show" = "查看";
 "app.models.menu_unpacking" = "正在解压语音模型…";
 "app.models.stop" = "停止";
-"app.toast.welcome_dictation_only" = "口喷鸡在菜单栏里 · 按%@ 听写";
-"app.toast.welcome_no_model" = "口喷鸡在菜单栏里 · 未下载语音模型";
+"app.models.disk_full" = "需要 %1$@，可用 %2$@";
+"app.models.show_storage" = "查看存储";
+"app.models.started" = "正在后台下载语音模型（%@）";
+"app.toast.welcome_dictation_only" = "口喷鸡在菜单栏中 · 按%@ 听写";
+"app.toast.welcome_no_model" = "口喷鸡在菜单栏中 · 未下载语音模型";
 "app.toast.welcome_no_model.action" = "下载";
-"app.toast.welcome_plain" = "口喷鸡在菜单栏里";
-"app.toast.welcome_setup" = "口喷鸡在菜单栏里 · 听写未开启";
+"app.toast.welcome_plain" = "口喷鸡在菜单栏中";
+"app.toast.welcome_setup" = "口喷鸡在菜单栏中 · 听写未开启";
 "app.toast.welcome_setup.action" = "开启…";
-"app.toast.welcome_taken" = "口喷鸡在菜单栏里 · 快捷键 %@ 无法使用";
-"app.toast.welcome_taken_many" = "口喷鸡在菜单栏里 · %@ 个快捷键无法使用";
-"app.toast.welcome_snap_only" = "口喷鸡在菜单栏里 · %@ 截图";
-"app.url.ask_record" = "一个链接想开始录屏";
-"app.url.ask_snap" = "一个链接想截图";
+"app.toast.welcome_taken" = "口喷鸡在菜单栏中 · %@ 已被占用";
+"app.toast.welcome_taken_many" = "口喷鸡在菜单栏中 · %@ 个快捷键已被占用";
+"app.toast.welcome_snap_only" = "口喷鸡在菜单栏中 · %@ 截图";
+"app.url.ask_record" = "要允许此链接开始录屏吗？";
+"app.url.ask_snap" = "要允许此链接截图吗？";
 "app.url.snap" = "截图";
 
-/* Sessions that end without the work (v0.9 dogfood) */
-"main.dispatch.move_first" = "移到项目…";
+/* 没整理完就结束的任务（v0.9 dogfood） */
 "main.job.dismiss" = "忽略";
 "main.job.hint.stopped_at_quit" = "退出口喷鸡时停止了整理。点「重试」重新整理。";
-"main.banner.failed_start" = "%1$@ 启动失败：%2$@";
-"main.banner.failed" = "%1$@ 出错停止：%2$@";
-"main.banner.review" = "查看改动…";
-"main.banner.restart" = "重新开始会话";
-"main.banner.ended_review" = "会话已结束，可以查看改动";
 "app.quit.organizing.title" = "口喷鸡还在整理「%@」。";
 "app.quit.organizing.title_at" = "口喷鸡还在整理%@ 的内容。";
 "app.quit.organizing.title_n" = "口喷鸡还在整理 %ld 批内容。";
@@ -588,14 +580,10 @@
 "app.quit.organizing.quit" = "仍然退出";
 
 // dogfood v0.9 review
-"main.banner.no_response" = "1 分钟无响应";
-"main.banner.more" = "更多";
-// Agent 的桌面端（Claude）
-"main.banner.desktop" = "在 %@ 桌面端进行 · 进度由 Agent 回报";
-"main.banner.desktop.no_mcp" = "在 %@ 桌面端进行 · 此处不显示进度，完成后请标为完成";
-"main.banner.go_desktop" = "前往 %@";
-"app.toast.welcome_not_set_up" = "口喷鸡在菜单栏里 · 听写未设置";
+"app.toast.welcome_not_set_up" = "口喷鸡在菜单栏中 · 听写未设置";
 "app.toast.welcome_not_set_up.action" = "设置…";
+"app.toast.welcome_unreadable" = "口喷鸡在菜单栏中 · 无法读取语音模型";
+"app.toast.welcome_unreadable.action" = "重试";
 "app.config.show" = "显示文件";
 "app.models.offline" = "联网后将继续下载语音模型";
 "main.speech.recommended_recordings" = "推荐用于录屏的模型 · %@";
@@ -604,17 +592,17 @@
 "app.menu.key_off" = "%@ 无法使用";
 "app.menu.key_taken" = "%@ 被另一个口喷鸡占用";
 "app.alert.not_now" = "以后再说";
-"app.record.again" = "重新录";
+"app.record.again" = "重新录屏";
 
 /* The Dictation page (v0.9 redesign, round 1) */
-"main.dictation.changes.removed" = "删掉的";
-"main.dictation.changes.added" = "加上或改过的";
+"main.dictation.changes.removed" = "已删除";
+"main.dictation.changes.added" = "已添加或更改";
 "main.dictation.count_of" = "%ld / %@";
 "main.dictation.none.keys" = "↑↓ 切换    ⌘C 复制    ⌫ 删除";
 "main.dictation.banner.no_model" = "听写需要一个语音模型";
 "main.dictation.banner.no_model.detail" = "下载后即可听写 · %@";
 "main.dictation.banner.no_model.detail_plain" = "设置完成后即可听写。";
-"main.dictation.banner.permission" = "听写快捷键需要权限";
+"main.dictation.banner.permission" = "听写键需要权限";
 "main.dictation.banner.downloading" = "语音模型正在下载";
 "main.dictation.banner.downloading.detail" = "%1$@ / %2$@ · 下载完成后即可听写";
 "main.dictation.chip.copied" = "仅复制";
@@ -634,11 +622,11 @@
 
 /* The Dictation page (v0.9 redesign, round 2) */
 "main.dictation.chip.copied_raw" = "仅复制 · 未润色";
-"main.dictation.status.copied" = "仅复制到剪贴板，未输入：当时没有可输入的文本框。";
-"main.dictation.status.copied_raw" = "仅复制到剪贴板，未输入也未润色：当时没有可输入的文本框，且%@。";
+"main.dictation.status.copied" = "已复制，未输入：未找到文本框。";
+"main.dictation.status.copied_raw" = "已复制原文：未找到文本框，且%@。";
 "main.dictation.status.raw" = "未润色：%@。";
-"main.dictation.status.parts" = "%2$ld 段中 %1$ld 段未润色：%3$@。";
-"main.dictation.changes.key" = "删除线是去掉的词，下划线是加上或改写的词。";
+"main.dictation.status.parts" = "%2$ld 段中有 %1$ld 段未润色：%3$@。";
+"main.dictation.changes.key" = "删除线表示删除的词，下划线表示添加或更改的词。";
 "main.dictation.banner.download" = "下载模型";
 
 "main.kind.voice_note" = "语音备注";
@@ -654,35 +642,30 @@
 "main.filter.kind_plural.task" = "待办";
 "main.toolbar.filter" = "筛选";
 "main.toolbar.filter.tip" = "只看某些种类或状态";
-"main.toolbar.title" = "标题";
 "main.sidebar.project_tip" = "%@ · 编号以 %@ 开头";
 "main.palette.section.selected" = "选中的事项";
 "main.palette.section.selected_n" = "选中的事项";
-"main.palette.section.capture" = "录制与截图";
+"main.palette.section.capture" = "录屏与截图";
 "main.palette.section.go" = "前往";
 "main.palette.section.items" = "事项";
 "main.palette.section.commands" = "命令";
 "main.palette.chip.n" = "%@ 个事项";
 "main.palette.chip.clear" = "移除";
-"main.palette.chip.help" = "「选中的事项」下的命令作用于这里。在空的输入框里按删除键可以移除。";
+"main.palette.chip.help" = "命令将应用于选中的事项。";
 "main.palette.footer.open" = "打开";
 "main.palette.footer.run" = "执行";
 "main.palette.footer.close" = "关闭";
-"main.palette.no_results" = "没有匹配“%@”的命令或事项";
-"main.palette.hint.copy_instruction" = "复制一段指令，粘贴给你自己的 Agent";
+"main.palette.no_results" = "没有与「%@」匹配的命令或事项";
+"main.palette.hint.copy_instruction" = "复制指令，粘贴给 Agent";
 "main.palette.hint.copy_full" = "把整个事项复制为文本";
 
 /* several items selected (SelectionView) */
-"main.selection.hand_off" = "交给 Agent…";
-"main.selection.hand_off_to" = "交给 %@…";
+"main.selection.hand_off" = "复制指令给 Agent";
 "main.selection.move" = "移到项目…";
 "main.selection.more" = "更多操作";
 "main.selection.remove" = "不选这一条";
 "main.selection.list" = "选中的事项";
-"main.cmd.copy_instruction.tip" = "复制一段列出这些事项的指令，粘贴给你自己的 Agent";
-"main.selection.blocked.mixed" = "只能把同一项目的事项交给 Agent，请先移到同一项目";
-"main.selection.blocked.needs_project" = "交给 Agent 前，请先把事项移到项目中";
-"main.selection.blocked.finished" = "只有新的和要做的事项能交给 Agent";
+"main.cmd.copy_instruction.tip" = "复制指令，让 Agent 处理这些事项";
 "main.job.stop" = "停止";
 "main.job.stop.tip" = "停止整理（⌘.）";
 "main.job.more" = "更多";
@@ -703,28 +686,28 @@
 "main.job.stopped" = "已停止整理。点「重试」重新整理。";
 "main.job.step_stopped" = "已停止";
 "main.empty.go_inbox" = "前往待处理";
-"main.empty.project.detail_other" = "新的录屏和截图存入当前项目。将此项目设为当前项目，即可存到这里。";
+"main.empty.project.detail_other" = "设为当前项目后，新的录屏和截图会保存到此项目。";
 "main.empty.no_results_in" = "「%2$@」里没有找到「%1$@」";
 "main.empty.search_all" = "在全部事项里搜索";
 "main.empty.clear_search" = "清除搜索";
 "main.empty.no_match.detail" = "只显示：%@。这里的其他事项都被筛掉了。";
 "main.empty.scanning.detail" = "正在读取项目文件夹，通常需要几秒钟。";
 "main.missing.title_named" = "找不到「%@」的文件夹";
-"main.missing.detail_named" = "它可能已被移动、重命名，或位于未连接的磁盘上。定位文件夹后可再次查看其中的事项。";
-"main.missing.detail_current" = "它可能已被移动或重命名。定位之前，新的录屏会存入未归类。";
+"main.missing.detail_named" = "可能被移走、改了名，或在没有连接的磁盘上。找到它，就能再看到里面的事项。";
+"main.missing.detail_current" = "可能被移走或改了名。找到它之前，新的录屏会放进未归类。";
 "main.missing.locate_folder" = "定位文件夹…";
 "main.missing.remove" = "从口喷鸡移除";
 "main.search.title" = "「%@」的搜索结果";
-"main.items.of" = "%2$@ 个中的第 %1$@ 个";
+"main.items.of" = "%2$@ 条中的 %1$@ 条";
 "main.items.of_in" = "%2$@ · %1$@";
 "main.project.current_count" = "当前项目 · %@";
 "main.project.current_mark" = "当前项目：新的录屏和截图存入此处";
 "main.updating" = "正在更新…";
-"main.search.placeholder_wait" = "列出事项后即可搜索";
+"main.search.placeholder_wait" = "加载事项后即可搜索";
 "main.project.pin" = "置顶";
 "main.project.unpin" = "取消置顶";
 "main.project.pin.undo_name" = "置顶";
-"main.search.tip" = "搜索标题、原话和所有字段。⌘F 或 /";
+"main.search.tip" = "搜索事项（⌘F 或 /）";
 "app.record.not_saved_title" = "录屏未保存";
 "app.record.partial_title" = "录屏中途停止";
 "app.record.partial_kept" = "前 %@ 已保留";
@@ -745,20 +728,51 @@
 "main.new_item.image_title" = "图片 · %@";
 
 /* v1.0.5：默认快捷键去掉了 ⇧（AppDelegate，只提示一次） */
-"app.toast.hotkeys_v2" = "快捷键已简化：%1$@ 截图 · %2$@ 截图取字 · %3$@ 语音备注";
+"app.toast.hotkeys_v2" = "快捷键已更改：%1$@ 截图 · %2$@ 截图取字 · %3$@ 语音备注";
 
 "main.dictation.multi.more" = "还有 %ld 条";
-
-"main.job.error.stopped_trust" = "%@ 在「信任这个文件夹？」这一步退出了，尚未开始处理。";
 
 /* 正在运行的分组标题 */
 "main.jobs.title" = "正在运行";
 "main.jobs.title.failed" = "失败";
 
 /* 会话没回报就结束了的事项 */
-"main.row.session_ended" = "会话已结束";
-"main.row.session_ended.help" = "Agent 会话已结束，但未报告完成。打开此事项可重新开始或收回。";
+"main.row.session_ended" = "未回报";
+"main.row.session_ended.help" = "未收到 Agent 的结果。可标为完成或收回。";
 
 /* 打开文件夹成了新项目 */
 "main.open.added" = "已添加 %1$@ · 事项编号从 %2$@-1 开始";
 "main.open.rename" = "重命名";
+"main.drop.text" = "一段文字";
+"main.drop.and" = "、";
+"main.drop.new_item" = "拖到这里，新建事项";
+"main.drop.new_item_in" = "新建事项，存到「%@」";
+"main.drop.add_to" = "加到「%@」";
+"main.drop.file_to" = "归入「%@」";
+"main.drop.read_only" = "只读事项，不能添加 · 拖到上方新建";
+"main.drop.folders" = "若要打开文件夹，请将其拖到侧栏。";
+"main.drop.folders_skipped" = "%@ · 已跳过文件夹";
+"main.drop.added" = "已加到「%@」 · %@";
+"main.drop.added_undo" = "加到「%@」";
+"main.drop.add_failed" = "无法添加到事项";
+"main.new_item.remove_file" = "移除 %@";
+"main.drop.pick_add" = "添加";
+"main.drop.pick_message" = "给「%@」添加图片或文件";
+
+/* A recording's row on Home and in the items' places (RecordingViews.swift, BlurtCore Recordings) */
+"main.rec.section" = "录屏";
+"main.rec.kind" = "录屏";
+"main.rec.state.unorganised" = "未整理";
+"main.rec.state.organising" = "整理中";
+"main.rec.state.failed" = "未完成";
+"main.rec.state.video_only" = "仅保存视频";
+"main.rec.why.no_agent" = "没有可用的 Agent";
+"main.rec.untitled" = "未命名录屏";
+"main.rec.show_details" = "查看详情";
+"main.rec.why.no_agent_then" = "整理时没有可用的 Agent。";
+"main.rec.video_gone" = "视频已删除";
+"main.rec.play" = "播放视频";
+"main.rec.organise" = "整理";
+"main.rec.review" = "查看事项";
+"main.rec.copy_request" = "复制「%@」";
+"main.rec.request_copied" = "已复制，请粘贴到 Agent 的对话中";

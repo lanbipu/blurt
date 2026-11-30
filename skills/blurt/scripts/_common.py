@@ -14,13 +14,43 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
 IS_LINUX = sys.platform.startswith("linux")
 
-BLURT_HOME = Path(os.environ.get("BLURT_HOME", Path.home() / ".blurt"))
+
+def chosen_location() -> dict:
+    """The data folder chosen in the Windows / Linux app (Settings → Storage → Data location; the app's location.rs):
+    {"home", "workspace"} in %APPDATA%\\Blurt\\location.json or ~/.config/Blurt/location.json, {} when there is none.
+    The app passes BLURT_HOME / BLURT_WORKSPACE to what it runs; this is for scripts an agent runs on its own."""
+    if IS_MAC:
+        return {}
+    f = os.environ.get("BLURT_LOCATION_FILE")
+    if not f:
+        base = os.environ.get("APPDATA") if IS_WIN else (os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config"))
+        if not base:
+            return {}
+        f = os.path.join(base, "Blurt", "location.json")
+    try:
+        d = json.loads(Path(f).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: d[k] for k in ("home", "workspace") if isinstance(d, dict) and isinstance(d.get(k), str)
+            and os.path.isabs(d[k])}
+
+
+def blurt_home() -> Path:
+    return Path(os.environ.get("BLURT_HOME") or chosen_location().get("home") or Path.home() / ".blurt")
+
+
+def blurt_workspace() -> Path:
+    """The Blurt app's own folder (~/Blurt): the inbox store lives in it, and v0.6 recordings in recordings/."""
+    return Path(os.environ.get("BLURT_WORKSPACE") or chosen_location().get("workspace") or Path.home() / "Blurt")
+
+
+BLURT_HOME = blurt_home()
 MODELS_DIR = BLURT_HOME / "models"
 GLOBAL_CONFIG = BLURT_HOME / "config.json"
 STATE_FILE = BLURT_HOME / "recording.json"
@@ -53,13 +83,89 @@ def use_system_certs() -> None:
         pass
 
 
+def disk_full(e: BaseException | None) -> bool:
+    """The disk filled up somewhere in this failure (ENOSPC, also when a download wrapped it into its own error): a
+    setup says {"code": "disk_full"}, and the app says how much is needed and free, not "network"."""
+    import errno
+    seen = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+            return True
+        if "No space left on device" in str(e) or "[Errno 28]" in str(e):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
 def die(msg: str, code: int = 1) -> None:
     print(f"ERROR: {msg}", file=sys.stderr)
     sys.exit(code)
 
 
+def app_bin_dir() -> Path:
+    """$BLURT_HOME/bin: where the Windows / Linux app installs uv, ffmpeg and ffprobe (setup.rs). It is on the PATH of
+    what the app starts, and on nobody else's — an agent the user runs never has it."""
+    return blurt_home() / "bin"
+
+
+def _exe(name: str) -> str:
+    return name + ".exe" if IS_WIN and not name.lower().endswith(".exe") else name
+
+
+def find_tool(name: str) -> str | None:
+    """A tool on PATH, else the app's copy in $BLURT_HOME/bin."""
+    found = shutil.which(name)
+    if found:
+        return found
+    p = app_bin_dir() / _exe(name)
+    return str(p) if p.is_file() else None
+
+
+def uv_bin() -> str | None:
+    """uv: PATH, else the one running us ($UV, set by `uv run`), else the app's ($BLURT_HOME/bin) — the Windows app's
+    uv is on nobody's PATH."""
+    for c in (shutil.which("uv"), os.environ.get("UV"), str(app_bin_dir() / _exe("uv"))):
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
+def app_env_file() -> Path:
+    """What the Windows / Linux app gives the scripts it starts (setup.rs write_agent_env): the PyPI / Python / Hugging
+    Face mirrors where they are on, the uv and Hugging Face caches of a chosen data folder. A script an agent started
+    on its own reads it here, so its children (uv, downloads) behave as the app's runs do."""
+    return blurt_home() / "run" / "env.json"
+
+
+def apply_app_env(environ=None) -> dict:
+    """Fill in what the app would have set (app_env_file; a variable already set wins) and put $BLURT_HOME/bin at the
+    end of PATH, so ffmpeg / ffprobe / uv are found the same way under an agent as under the app. → what was added."""
+    environ = os.environ if environ is None else environ
+    added: dict = {}
+    if not IS_MAC:
+        try:
+            d = json.loads(app_env_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            d = {}
+        env = d.get("env") if isinstance(d, dict) else None
+        for k, v in (env or {}).items():
+            if isinstance(k, str) and isinstance(v, str) and v and not environ.get(k):
+                environ[k] = v
+                added[k] = v
+    b = str(app_bin_dir())
+    parts = (environ.get("PATH") or "").split(os.pathsep)
+    if Path(b).is_dir() and b not in parts:
+        environ["PATH"] = os.pathsep.join([p for p in parts if p] + [b])
+        added["PATH"] = b
+    return added
+
+
+apply_app_env()
+
+
 def ffmpeg_bin(name: str = "ffmpeg") -> str:
-    path = shutil.which(name)
+    path = find_tool(name)
     if not path:
         hint = "brew install ffmpeg" if IS_MAC else "winget install Gyan.FFmpeg" if IS_WIN else "sudo apt install ffmpeg"
         die(f"{name} not found on PATH. Install it first: {hint}")
@@ -392,6 +498,10 @@ def fix_tcl_env() -> None:
 SERVE_IDLE = 600         # a loaded model's server ends after this many seconds without a request (10 min)
 IDLE_CAP = 600           # … at most this long even with frequent use (it used to be 30 min, holding ~5 GB)
 EXIT_CAP = 4 * 3600      # a server with no model loaded waits at most this long for a request
+# Windows / Linux: the speech model runs on the CPU (ONNX). Ending the process gives its memory back as on the Mac, but
+# loading it again costs ~17 s (Fun-ASR-Nano int8, 16 vCPU; the Mac's MLX load is ~2 s), and the first take after a
+# coffee break waited that long. With memory to spare (pro / standard) it stays an hour.
+CPU_SERVE_IDLE = 3600
 
 
 def adaptive_idle(base: float, uses: list[float], tier: str, cap: float = IDLE_CAP, now: float | None = None) -> float:
@@ -410,6 +520,18 @@ def parent_alive(pid: int | None) -> bool:
     """The app that started a warm server is still running (no pid given: nobody to outlive)."""
     if not pid:
         return True
+    if sys.platform == "win32":
+        # os.kill(pid, 0) is no probe on Windows: signal 0 is CTRL_C_EVENT (sent to a console group), and a pid that is
+        # gone raises a plain OSError — every server outlived Blurt. Ask for the process's exit code instead.
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() == 5  # access denied: it exists
+        code = ctypes.c_ulong()
+        ok = k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return not ok or code.value == 259  # STILL_ACTIVE
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
@@ -454,15 +576,6 @@ def serve_exit_reason(loaded: bool, model_idle: float, server_idle: float, uses:
     if not loaded and server_idle >= adaptive_idle(exit_after, uses, tier, cap=EXIT_CAP):
         return "unused"
     return None
-
-
-def blurt_home() -> Path:
-    return Path(os.environ.get("BLURT_HOME") or Path.home() / ".blurt")
-
-
-def blurt_workspace() -> Path:
-    """The Blurt app's own folder (~/Blurt): the inbox store lives in it, and v0.6 recordings in recordings/."""
-    return Path(os.environ.get("BLURT_WORKSPACE") or Path.home() / "Blurt")
 
 
 def real(p: Path | str) -> Path:
@@ -612,16 +725,40 @@ def folder_complete(d: Path, legacy=None) -> bool:
     man = load_json(d / DOWNLOAD_MANIFEST, None)
     if isinstance(man, list):
         for f in man:
-            p = d / f["path"]
+            try:
+                p = download_path(d, f["path"])
+            except (ValueError, TypeError, KeyError, OSError):
+                return False
             if not p.is_file() or (f.get("size") and p.stat().st_size != f["size"]):
                 return False
         return True
     return bool(legacy(d)) if legacy else False
 
 
+def download_path(d: Path, name: str) -> Path:
+    """A mirror manifest's POSIX path, confined to its model folder (including its resumable .part file).
+    This is for file-by-file mirror downloads, not HF snapshots with links into their sibling blobs folder.
+    """
+    if not isinstance(name, str) or not name or "\x00" in name or "\\" in name:
+        raise ValueError("invalid model file path")
+    rel = PurePosixPath(name)
+    if not rel.parts or rel.is_absolute() or ".." in rel.parts or PureWindowsPath(name).drive:
+        raise ValueError(f"invalid model file path: {name!r}")
+    p = d / name
+    try:
+        root = d.resolve()
+        if any(not f.resolve().is_relative_to(root) for f in (p, p.with_name(p.name + ".part"))):
+            raise ValueError(f"model file path escapes its folder: {name!r}")
+    except RuntimeError as e:  # a symlink loop is not a usable model path either
+        raise ValueError(f"invalid model file path: {name!r}") from e
+    return p
+
+
 def begin_download(d: Path, files: list[dict]) -> None:
     """Before the first file: the marker (the folder isn't a model until end_download) and the manifest
     ([{"path", "size"}])."""
+    for f in files:  # validate the whole response before any marker, manifest or model file is written
+        download_path(d, f["path"])
     d.mkdir(parents=True, exist_ok=True)
     (d / DOWNLOAD_MARKER).write_text(str(os.getpid()))
     write_text_atomic(d / DOWNLOAD_MANIFEST, json.dumps([{"path": f["path"], "size": f.get("size")} for f in files]))
@@ -733,7 +870,7 @@ def check_item_fields(sets: dict, unsets=(), where: str = "") -> None:
 STATES = ("new", "todo", "handed_off", "in_progress", "to_verify", "done", "wontfix", "discarded")
 INBOX_STATES = ("new", "to_verify")                         # "needs you": every inbox count in every app
 OPEN_STATES = ("new", "todo", "handed_off", "in_progress")  # MCP open_items, the backlog
-ACTIVE_STATES = ("handed_off", "in_progress", "to_verify")
+ACTIVE_STATES = ("todo", "handed_off", "in_progress")
 CLOSED_STATES = ("done", "wontfix")
 WORK_KEYS = ("to", "agent", "job", "handoff", "claim", "note", "commit", "pr", "at", "by")  # `work`: hand-off details
 WORK_BY = ("user", "agent", "app")
@@ -882,9 +1019,9 @@ def append_job_event(job: str | None, event: dict) -> None:
 # "<ctrl+><opt+><shift+><cmd+>KEY". On Windows/Linux opt = Alt and cmd = the Windows / Super key.
 # voice / project: K7 (voice input, project switcher) — same names in HotkeyCenter.Action (Swift) and the Tauri app;
 # "marker" is Windows / Linux only (the macOS app dropped ⌥M in 1.0.7 and ignores the entry)
-HOTKEY_ACTIONS = ("record", "menu", "pause", "snap", "marker", "pen", "stop", "voice", "project")
+HOTKEY_ACTIONS = ("record", "menu", "pause", "snap", "marker", "pen", "stop", "voice", "project", "text", "translate")
 HOTKEY_DEFAULT_KEYS = {"record": "R", "menu": "B", "pause": "P", "snap": "A", "marker": "M", "pen": "D", "stop": "S",
-                       "voice": "V", "project": "O"}
+                       "voice": "V", "project": "O", "text": "C", "translate": "T"}
 _MOD_ALIASES = {"ctrl": "ctrl", "control": "ctrl", "⌃": "ctrl", "^": "ctrl",
                 "opt": "opt", "option": "opt", "alt": "opt", "⌥": "opt",
                 "shift": "shift", "⇧": "shift",

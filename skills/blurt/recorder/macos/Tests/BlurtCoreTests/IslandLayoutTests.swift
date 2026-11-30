@@ -25,6 +25,33 @@ final class IslandLayoutTests: XCTestCase {
         XCTAssertEqual(rightOuter - count, IslandLayout.earInset)
     }
 
+    /// A notch stays as macOS reports it; beside the touch-screen MacBook Pro's 59 pt punch hole (40 pt unsafe band
+    /// under a 45 pt menu bar) the ears clear macOS's grown island (185 pt, the menu bar's height) and at rest the
+    /// island is only the hole.
+    func testPunchHoleClearsTheSystemIslandWhileLive() {
+        let notch = IslandLayout.cutout(gap: 185, safeTop: 32, menuBar: 37)
+        XCTAssertEqual(notch.live, CGSize(width: 185, height: 32))
+        XCTAssertEqual(notch.rest, notch.live)
+        XCTAssertFalse(notch.floats)
+        let hole = IslandLayout.cutout(gap: 59, safeTop: 40, menuBar: 45)
+        XCTAssertEqual(hole.live, CGSize(width: IslandLayout.punchHoleLiveWidth, height: 35))
+        XCTAssertEqual(hole.top, 5)
+        XCTAssertEqual(hole.top + hole.live.height / 2, 45 / 2)      // centred on the menu bar's row
+        XCTAssertEqual(hole.rest, CGSize(width: 59, height: 40))
+        XCTAssertEqual(IslandLayout.cutout(gap: 59, safeTop: 40, menuBar: 45, liveWidth: 200).live.width, 200)
+    }
+
+    /// A notch is a notch at every display scale: with Larger Text on, a 16" MacBook Pro reports its 185 × 32 pt notch
+    /// as about 110 × 19 pt (1024 × 663), fewer points than 120 and the same shape.
+    func testANotchStaysANotchInALargerTextDisplayMode() {
+        let scaled = IslandLayout.cutout(gap: 110, safeTop: 19, menuBar: 20)
+        XCTAssertEqual(scaled.live, CGSize(width: 110, height: 19))
+        XCTAssertEqual(scaled.rest, scaled.live)
+        XCTAssertFalse(scaled.floats)
+        let hole = IslandLayout.cutout(gap: 35, safeTop: 24, menuBar: 27)     // the punch hole in the same mode
+        XCTAssertTrue(hole.floats)
+    }
+
     func testWideEarContentGivesUpTheInsetBeforeTheNotch() {
         let x = IslandLayout.earOrigin(.left, width: 50, outer: 0, inner: IslandLayout.earWidth)
         XCTAssertLessThan(x, IslandLayout.earInset)
@@ -230,5 +257,20 @@ final class IslandLayoutTests: XCTestCase {
         XCTAssertTrue(IslandLayout.livePanelGoes(laidOutOpen: true, open: false))
         XCTAssertFalse(IslandLayout.livePanelGoes(laidOutOpen: true, open: true))
         XCTAssertFalse(IslandLayout.livePanelGoes(laidOutOpen: false, open: false), "dictation's panel under the ears stays")
+    }
+
+    /// The being-controlled bar lines up with the island's shape, one ear or two (the founder's snap of 2026-11-24: the cards' count alone in
+    /// the left ear on a 2560 pt display, the shape's middle at 1252, the bar's at 1279.5).
+    func testWhatHangsUnderTheIslandLinesUpWithItsShape() {
+        let screen = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        for (l, r) in [(56, 0), (0, 56), (56, 56), (0, 0), (83, 56)] as [(CGFloat, CGFloat)] {
+            let mid = screen.midX + IslandLayout.earShift(left: l, right: r)
+            for w in [217, 218, 301] as [CGFloat] {
+                let x = IslandLayout.hangX(under: mid, width: w, in: screen, scale: 2)
+                XCTAssertEqual(x + w / 2, mid, accuracy: 0.5)
+                XCTAssertEqual(x * 2, (x * 2).rounded())
+            }
+        }
+        XCTAssertEqual(IslandLayout.hangX(under: 20, width: 217, in: screen, scale: 2), 0, "never off the screen")
     }
 }

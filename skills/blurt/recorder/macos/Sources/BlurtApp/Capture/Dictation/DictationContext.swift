@@ -59,15 +59,23 @@ final class DictationField {
     /// the fit at the cursor couldn't see the 。 already after it and typed another (「结尾。。」, v1.0.4 report). Asked on
     /// the key-down (`Dictation.arm`), once per process: the tree is there by the time the context is read. Read-only for
     /// the app; Chromium only turns its tree on. Never our own process, never test builds.
-    private static var woken = Set<pid_t>()
-    static func wakeWebAccessibility(_ app: NSRunningApplication?) {
+    /// Asked again after `reask` (2026-11-23): Chromium turns a tree off again after a while nobody reads it — Claude's
+    /// went dark mid-session, every later dictation read only its window ("Claude — |") and cards dropped into its Code
+    /// tab went in as files. `force`: a drag asks now (its own `reask` rule decides when).
+    private static var woken: [pid_t: CFTimeInterval] = [:]
+    static let reask: CFTimeInterval = 20
+    static func wakeWebAccessibility(_ app: NSRunningApplication?, force: Bool = false) {
+        let now = CACurrentMediaTime()
         guard !DictationInsert.testMode, let a = app, a.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              !woken.contains(a.processIdentifier), isElectron(a), AXIsProcessTrusted() else { return }
-        woken.insert(a.processIdentifier)
+              force || woken[a.processIdentifier].map({ now - $0 >= reask }) ?? true, isElectron(a), AXIsProcessTrusted() else { return }
+        let first = woken[a.processIdentifier] == nil
+        woken[a.processIdentifier] = now
         let el = AXUIElementCreateApplication(a.processIdentifier)
         AXUIElementSetMessagingTimeout(el, 0.25)
         let r = AXUIElementSetAttributeValue(el, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        emit(["event": "dictation_web_ax", "app": a.localizedName ?? "", "ok": r == .success, "code": Int(r.rawValue)])
+        if first || r != .success {
+            emit(["event": "dictation_web_ax", "app": a.localizedName ?? "", "ok": r == .success, "code": Int(r.rawValue)])
+        }
     }
 
     static func isElectron(_ a: NSRunningApplication) -> Bool {
@@ -248,6 +256,9 @@ final class DictationWatch {
     private(set) var watching = false
     /// a fix was turned into a word (the island says so; tests read it)
     var onLearned: ((String) -> Void)?
+    /// fixes that named new words, kept as suggestions: the island offers Add to Words (user report 2026-11-26: the
+    /// first fix said nothing, so it looked as if Blurt didn't learn)
+    var onSuggested: (([String]) -> Void)?
     /// the list the take was typed as was taken apart in the field (a style-learning signal, dictation-styles.md §3.5)
     var onReverted: (() -> Void)?
 
@@ -257,11 +268,8 @@ final class DictationWatch {
         guard let (text, _) = field.read() else { return }
         let ns = text as NSString, len = (inserted as NSString).length
         // the typed text where the cursor was, else nearby (a field that trims or reflows it)
-        var at = location
-        if at < 0 || at + len > ns.length || ns.substring(with: NSRange(location: at, length: len)) != inserted {
-            let lo = max(0, location - 200), r = ns.range(of: inserted, options: [], range: NSRange(location: lo, length: ns.length - lo))
-            guard r.location != NSNotFound else { return emit(["event": "dictation_watch", "state": "not_found"]) }
-            at = r.location
+        guard let at = TypedTextFind.find(inserted, in: text, near: location) else {
+            return emit(["event": "dictation_watch", "state": "not_found"])
         }
         prefix = ns.substring(with: NSRange(location: max(0, at - DictationWatch.anchor), length: at - max(0, at - DictationWatch.anchor)))
         let end = at + len
@@ -309,11 +317,14 @@ final class DictationWatch {
         if DictationReformat.reverted(typed: typed, edited: edited) { onReverted?() }
         let fixes = DictationLearn.fixes(typed: typed, edited: edited, isCommonWord: DictationLearn.isCommonWord)
         emit(["event": "dictation_watch", "state": "learn", "fixes": fixes.count])
+        var suggested: [String] = []
         for fx in fixes {
             let r = DictationVocabulary.shared.learn(heard: fx.heard, fixed: fx.fixed)
             emit(["event": "dictation_learn", "heard": fx.heard, "fixed": fx.fixed, "kind": fx.kind.rawValue,
                   "result": r.map { "\($0)" } ?? "ignored"])
             if case .learned(let t)? = r { onLearned?(t) }
+            if case .suggested(let t)? = r, !suggested.contains(t) { suggested.append(t) }
         }
+        if !suggested.isEmpty { onSuggested?(suggested) }
     }
 }

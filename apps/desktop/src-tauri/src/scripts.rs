@@ -74,8 +74,17 @@ impl Runner {
 
     /// Run to completion; Ok(last JSON line) on exit 0, Err otherwise (message = the CLI's `error` field or stderr tail).
     pub fn run(&self, script: &str, args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Result<Value, ScriptError> {
+        self.run_env(script, args, stdin, timeout, &[])
+    }
+
+    /// `run` with a few variables for this one script (dictation's cloud speech keys for transcribe.py), never in the
+    /// environment of anything else.
+    pub fn run_env(&self, script: &str, args: &[String], stdin: Option<&[u8]>, timeout: Duration, env: &[(&str, String)]) -> Result<Value, ScriptError> {
         let argv = self.argv(script, args)?;
         let mut cmd = command(&argv);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -113,9 +122,9 @@ fn tail(s: &str, n: usize) -> String {
 }
 
 /// Wait with a deadline, reading both pipes on threads so a chatty child can't block on a full pipe. A daemon the
-/// child started (the tmux server) may inherit the pipes and keep them open: once the child has exited we wait for
+/// child started may inherit the pipes and keep them open: once the child has exited we wait for
 /// the rest of its output only briefly.
-fn wait(mut child: Child, timeout: Duration) -> Result<(Option<i32>, String, String), String> {
+pub fn wait(mut child: Child, timeout: Duration) -> Result<(Option<i32>, String, String), String> {
     fn pump(stream: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<String> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -202,6 +211,9 @@ pub fn agent_environment() -> &'static HashMap<String, String> {
             m.insert("PATH".into(), p.to_string_lossy().into_owned());
         }
         m.insert("PYTHONIOENCODING".into(), "utf-8".into());
+        for (k, v) in crate::setup::mirror_env() {
+            m.insert(k.into(), v.into());
+        }
         m
     })
 }
@@ -220,7 +232,7 @@ fn login_shell_path() -> Option<String> {
     (code == Some(0) && !out.trim().is_empty()).then(|| out.trim().to_string())
 }
 
-/// A long-lived helper (`uv run … sessions.py monitor`): in a process group of its own, so [`kill_tree`] also ends
+/// A long-lived helper (an organising agent, a warm server): in a process group of its own, so [`kill_tree`] also ends
 /// the Python that `uv run` starts under it.
 pub fn daemon_command(argv: &[String]) -> Command {
     let mut c = command(argv);

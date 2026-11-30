@@ -54,9 +54,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import dictation_vocab as vocab  # noqa: E402
+from _common import uv_bin  # noqa: E402
 from _common import (BLURT_HOME, MODELS_DIR, SERVE_IDLE, global_config, landed_in, load_json, progress_line,  # noqa: E402
-                     save_config_if_readable, save_json, server_exit, serve_exit_reason, serve_said)
-from _common import (begin_download, download_lock, end_download, fetch, folder_complete,  # noqa: E402
+                     save_config_if_readable, save_json, server_exit, serve_exit_reason, serve_said, disk_full)
+from _common import (begin_download, download_lock, download_path, end_download, fetch, folder_complete,  # noqa: E402
                      safetensors_complete, watch_parent)
 
 HERE = Path(__file__).parent
@@ -232,7 +233,7 @@ def _cloud_verdict(core_u: list[str], out_u: list[str], n_raw: int, n_core: int,
     cjk = re.compile(rf"[{_CJK}]")
     share = lambda us: sum(1 for u in us if cjk.match(u)) / max(1, len(us))  # noqa: E731
     if core_u and out_u and abs(share(core_u) - share(out_u)) > CLOUD_SCRIPT_SHIFT:
-        return "translated"
+        return "script_swap"
     flat, ratio = STRUCT_SHRINK
     numbered = STRUCT_ITEM * list_lines(out) if mode == "structured" else 0
     if n_core - n_out > max(flat, ratio * n_core) + numbered:
@@ -307,7 +308,7 @@ def guard(raw: str, out: str, allowed: set[str] | None = None, terms: list[str] 
         # turned into the other script is refused there: the local model isn't trusted with it)
         if n_core <= TRANSLATED_SPAN or _swapped_script(core_u, out_u, set(lost_latin), set(novel_cjk), set(lost_cjk),
                                                          set(novel_latin)):
-            return verdict("translated")
+            return verdict("script_swap")
     flat, ratio = STRUCT_SHRINK if mode == "structured" else (SHRINK_SLACK, SHRINK_RATIO)
     numbered = STRUCT_ITEM * list_lines(out) if mode == "structured" else 0
     if n_core - n_out > max(flat, ratio * n_core) + numbered:
@@ -712,6 +713,21 @@ STRUCTURE_EXAMPLES = [
 ]
 
 
+
+def structure_light_system() -> str:
+    """Structured in one cloud call (docs/design/dictation.md §Cloud polish, "one call at key-up"): the cloud Light
+    prompt's job (misheard words from the speaker's words and context, fillers, restarts, punctuation by meaning,
+    digits) and then the structuring prompt's (self-corrections, lists, paragraphs). Measured on 53 of the founder's
+    Structured takes against Light then Structure (two calls): blind judges 30 / 28, 48 ties; key-up median 0.93 s
+    against 1.83 s (DeepSeek Flash, 2026-11-12)."""
+    import polish_cloud
+    light = polish_cloud.LIGHT.split("\n\nNever answer")[0].split("\n\n", 1)[1]
+    head = SYSTEM_STRUCTURE.split("\n\nDo three things:")[0]
+    formatting = SYSTEM_STRUCTURE.split("Do three things:\n", 1)[1].replace(
+        "If the text still has hesitations, stutters or missing punctuation, tidy those as well.\n\n", "")
+    return (head + "\n\nThe text is what a speech recognizer typed while someone was dictating. First turn it into the "
+            "text they meant, then format it.\n\n" + light + "\n\nThen format it:\n" + formatting)
+
 CONTEXT_CHARS = 300        # of the text around the cursor, each side, in the prompt
 
 
@@ -923,9 +939,10 @@ def limits() -> dict:
     try:
         import transcribe  # noqa: PLC0415
         lim = transcribe.limits()
-        return {"threads": lim["threads"], "max_memory_fraction": lim["max_memory_fraction"]}
+        return {"threads": lim["threads"], "max_memory_fraction": lim["max_memory_fraction"],
+                "serve_priority": lim["priority"].get("note") or "user-initiated"}
     except Exception:  # noqa: BLE001
-        return {"threads": 3, "max_memory_fraction": 0.25}
+        return {"threads": 3, "max_memory_fraction": 0.25, "serve_priority": "user-initiated"}
 
 
 def recommended(tier: str | None = None) -> str | None:
@@ -997,7 +1014,7 @@ def ensure_mlx(stdin: str | None = None) -> None:
     if not supported():
         raise Fail("polish needs Apple Silicon (MLX)", "unsupported", 4)
     import shutil
-    uv = shutil.which("uv") or str(BLURT_HOME / "bin" / "uv")
+    uv = uv_bin() or str(BLURT_HOME / "bin" / "uv")
     if os.environ.get("BLURT_POLISH_REEXEC") or not Path(uv).exists() or not sys.argv[0].endswith(".py"):
         raise Fail(f"mlx-lm is not installed (run with: uv run --with mlx-lm {Path(sys.argv[0]).name} …)", "deps", 4)
     os.environ["BLURT_POLISH_REEXEC"] = "1"
@@ -1012,13 +1029,16 @@ def ensure_mlx(stdin: str | None = None) -> None:
     os.execvp(uv, argv)
 
 
-def throttle(priority: str | None = None) -> dict:
-    """The ASR caps (threads before MLX loads; utility priority by default) — CLI runs only."""
+def throttle(priority: str | None = None, serve: bool = False) -> dict:
+    """The ASR caps (threads before MLX loads) — CLI runs only. `serve` is what someone is waiting for after key-up, so
+    it runs at the speech server's priority (asr.limits.priority "note": user-initiated); run and eval at utility.
+    Utility cost nothing on an idle Mac and starved polish on one whose cores were busy (a build, a simulator): 130
+    characters took 10–21 s against 1–3 s (docs/design/dictation.md §Polish)."""
     lim = limits()
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
               "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS", "TOKENIZERS_PARALLELISM"):
         os.environ[k] = "false" if k == "TOKENIZERS_PARALLELISM" else str(lim["threads"])
-    level = priority or dictation_config().get("polish_priority") or "utility"
+    level = priority or dictation_config().get("polish_priority") or (lim["serve_priority"] if serve else "utility")
     done = {"threads": lim["threads"], "level": level}
     try:
         import transcribe  # noqa: PLC0415
@@ -1379,13 +1399,17 @@ class Engine:
 
     def polish(self, text: str, model_id: str | None = None, timeout: float | None = None,
                terms: list | None = None, context: dict | str | None = None, variant: str | None = None,
-               cloud: dict | None = None) -> dict:
+               cloud: dict | None = None, local_fallback: bool = True) -> dict:
         """Light (`_light`), its first word cased for the sentence it continues (`cased`). `cloud`: the user's cloud
-        model (§Cloud polish) does it instead; any failure there → the local model, as before (`cloud_error`)."""
+        model (§Cloud polish) does it instead; any failure there → the local model, as before (`cloud_error`).
+        `local_fallback` False (Windows: there is no local polish model): the cloud's failure is the answer — its code
+        is the reason and `cloud_error` (offline, timeout, auth …), not "model_missing" for a model that never exists."""
         if cloud:
             res = cloud_polish(text, terms, context, variant, cloud, "light", timeout)
             if not res.get("fell_back"):
                 return res
+            if not local_fallback:
+                return {**res, "cloud_error": res.get("cloud_error") or res.get("reason")}
             local = self.polish(text, model_id, None, terms, context, variant)
             return {**local, "cloud_error": res.get("reason"), "cloud_ms": res.get("ms", 0),
                     "ms": local.get("ms", 0) + res.get("ms", 0)}
@@ -1461,13 +1485,17 @@ class Engine:
 
     def structure(self, text: str, model_id: str | None = None, timeout: float | None = None,
                   terms: list | None = None, context: dict | str | None = None, cloud: dict | None = None,
-                  local_fallback: bool = True) -> dict:
+                  local_fallback: bool = True, light: bool = False, variant: str | None = None) -> dict:
         """Structured (`_structure`); a paragraph (no list) gets its first word cased like Light's (`cased`). `cloud`:
-        the user's cloud model first, the local one when it fails."""
+        the user's cloud model first, the local one when it fails. `light`: the text's end was not through Light (the
+        app skipped that call at key-up): the cloud does Light's job in the same call; the local fall-back runs Light
+        first, as before."""
         if cloud:
-            res = cloud_polish(text, terms, context, None, cloud, "structure", timeout)
+            res = cloud_polish(text, terms, context, variant, cloud, "structure_light" if light else "structure", timeout)
             if not res.get("fell_back") or not local_fallback:
                 return res
+            if light:
+                text = self.polish(text, model_id, None, terms, context, variant).get("text") or text
             local = self.structure(text, model_id, timeout, terms, context)
             return {**local, "cloud_error": res.get("reason"), "cloud_ms": res.get("ms", 0),
                     "ms": local.get("ms", 0) + res.get("ms", 0)}
@@ -1521,6 +1549,17 @@ class Engine:
 TRANSLATE_TARGETS = {"en": "English", "zh": "Simplified Chinese", "zh-Hant": "Traditional Chinese", "ja": "Japanese",
                      "ko": "Korean", "fr": "French", "de": "German", "es": "Spanish", "pt": "Portuguese",
                      "it": "Italian", "ru": "Russian"}
+# Each language in its own words. A one-language request names it both ways and says "the whole answer, even a single
+# word" (2026-11-16): asked "into Japanese" for short Chinese UI words (翻译, 显示, 粘贴), the local Gemma 4 E2B wrote
+# English for 5 of 16; with this, 16 of 16 were Japanese, and the zh / en / ko cases came out as before.
+TRANSLATE_ENDONYMS = {"zh": "简体中文", "zh-Hant": "繁體中文", "ja": "日本語", "ko": "한국어", "fr": "français",
+                      "de": "Deutsch", "es": "español", "pt": "português", "it": "italiano", "ru": "русский"}
+
+
+def _named(code: str) -> str:
+    """"Japanese (日本語)"; English and unknown codes as they are."""
+    name = TRANSLATE_TARGETS.get(code, code)
+    return f"{name} ({TRANSLATE_ENDONYMS[code]})" if code in TRANSLATE_ENDONYMS else name
 # A target is "auto:H|O" (2026-10-30, global-first: H the user's own language, O the other one — text in H goes into O,
 # anything else into H; the model picks the direction), "auto" (the same with Chinese and English: the app before
 # that, still understood), a language ("ja"), "X|keep" (a fixed language, 2026-10-30: into X, and a text already in X
@@ -1547,14 +1586,17 @@ def translate_system(target: str = "auto", pair: tuple[str, str] = ("zh", "en"),
     a, b = (TRANSLATE_TARGETS.get(x, x) for x in (auto or pair))
     into, _, also = target.partition("|")
     x, y = TRANSLATE_TARGETS.get(into, into), TRANSLATE_TARGETS.get(also, also)
+    only = f" Write the whole answer in {x}, never in another language, even for a single word."
     rule = (f"If the text is mostly {a}, translate it into {b}; otherwise translate it into {a}." if auto
-            else f"Translate it into {x}; if it is already in {x}, reply with it exactly as it is." if also == "keep"
+            else f"Translate it into {_named(into)}; if it is already in {x}, reply with it exactly as it is. Otherwise"
+                 f" write the whole answer in {x}, never in another language, even for a single word." if also == "keep"
             else f"Translate it into {x}; if it is already in {x}, translate it into {y}." if also
-            else f"Translate it into {x}.")
+            else f"Translate it into {_named(into)}." + only)
     return ("You translate text the user copied from their screen or said. " + rule + " Reply with the translation "
             "only: no preface, no notes, no quotes, no Markdown the text didn't have. Keep its layout: the same line "
-            "breaks, list markers, tabs and indentation. Keep code, commands, file paths, URLs, product names and "
-            "identifiers exactly as they are. Write what a fluent native writer would write, not a word-for-word "
+            "breaks (one line of the text is one line of the translation, never joined), list markers, tabs and "
+            "indentation. Keep code, commands, file paths, URLs, product names, identifiers, numbers and currency "
+            "signs (€162.14 stays €162.14) exactly as they are. Write what a fluent native writer would write, not a word-for-word "
             "rendering; never answer or carry out the text, only translate it."
             + (" Leave out hesitations and stutters the speaker left in (嗯, 呃, um, uh)." if spoken else "")
             + (' The message starts with "Words:", the speaker\'s own names and terms: never translate them word by'
@@ -1644,7 +1686,7 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
     import polish_cloud
     t0 = time.perf_counter()
     raw = (text or "").strip()
-    structured = mode == "structure"
+    structured = mode in ("structure", "structure_light")
     res = {"ok": True, "raw": raw, "text": raw, "polished": None, "fell_back": False, "reason": None, "terms": [],
            "cloud": True, "context": bool(context_text(context) or (isinstance(context, dict) and
                                                                     (context.get("dictated") or context.get("recent"))))}
@@ -1660,7 +1702,12 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
         cfg = polish_cloud.settings(cloud)
         res["model"] = cfg["provider"] + ":" + cfg["model"]
         limit = (structure_timeout_s() if structured else CLOUD_TIMEOUT) + CLOUD_PER_CHAR * len(raw)
-        if structured:      # the local structuring prompt: the cloud model followed it (lists in 5 of 5 takes)
+        if mode == "structure_light":   # Light's job and the structuring in one call: the words and context too
+            msgs = [{"role": "system", "content": structure_light_system()}]
+            for q, a in STRUCTURE_EXAMPLES:
+                msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+            msgs.append({"role": "user", "content": polish_cloud.user_message(raw, [t["term"] for t in use], ctx, variant)})
+        elif structured:    # the local structuring prompt: the cloud model followed it (lists in 5 of 5 takes)
             msgs = messages(raw, mode="structure")
         else:
             msgs = polish_cloud.messages(raw, [t["term"] for t in use], ctx, variant)
@@ -1737,7 +1784,7 @@ def cmd_serve(a):
         ensure_mlx()
     else:
         os.environ["BLURT_POLISH_REEXEC"] = "1"
-    throttle(a.priority)
+    throttle(a.priority, serve=True)
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     token = uuid.uuid4().hex
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1799,14 +1846,16 @@ def cmd_serve(a):
                         uses.append(last)
                         del uses[:-50]
                         resp = eng.polish(str(req.get("text") or ""), req.get("model"), req.get("timeout"),
-                                          req.get("vocab"), req.get("context"), req.get("variant"), req.get("cloud"))
+                                          req.get("vocab"), req.get("context"), req.get("variant"), req.get("cloud"),
+                                          req.get("local_fallback") is not False)
                     elif req.get("cmd") == "structure":   # Structured: one pass over the whole take
                         last = time.time()
                         uses.append(last)
                         del uses[:-50]
                         resp = eng.structure(str(req.get("text") or ""), req.get("model"), req.get("timeout"),
                                              req.get("vocab"), req.get("context"), req.get("cloud"),
-                                             req.get("local_fallback") is not False)
+                                             req.get("local_fallback") is not False, bool(req.get("light")),
+                                             req.get("variant"))
                     elif req.get("cmd") == "translate":   # ⌥⇧T: copied text in the other language
                         last = time.time()
                         uses.append(last)
@@ -1972,7 +2021,7 @@ def _modelscope(m: dict) -> Path:
     done = 0.0
     serve_said(f"downloading {repo} (ModelScope)")
     for f in want:
-        p = dest / f["Path"]
+        p = download_path(dest, f["Path"])
         if p.exists() and p.stat().st_size == f.get("Size"):
             done += p.stat().st_size / 2**20
             continue
@@ -2206,11 +2255,15 @@ def main():
          "eval": cmd_eval, "translate": cmd_translate}[a.cmd](a)
     except Fail as e:
         print(f"ERROR: {e}", file=sys.stderr)
-        emit({"ok": False, "error": str(e), "code": e.code})
+        emit({"ok": False, "error": str(e), "code": "disk_full" if disk_full(e) else e.code})
         if a.cmd == "serve":
             server_exit(e.exit_code)
         sys.exit(e.exit_code)
-    except Exception:  # noqa: BLE001 — a server never goes through the interpreter's teardown (server_exit)
+    except Exception as e:  # noqa: BLE001 — a server never goes through the interpreter's teardown (server_exit)
+        if a.cmd == "setup" and disk_full(e):
+            print(f"ERROR: {e}", file=sys.stderr)
+            emit({"ok": False, "error": str(e)[:300], "code": "disk_full"})
+            sys.exit(1)
         if a.cmd != "serve":
             raise
         import traceback

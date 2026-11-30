@@ -1,5 +1,12 @@
-// Settings → Agents (a page of SettingsKit lines; its sections are in SettingsCatalog). One focus: which agent Blurt
-// uses and whether it works. The page's lead says the rule (the first agent that works, from the top), with Check Again
+// Settings → Agents (a page of SettingsKit lines; its sections are in SettingsCatalog), v1.0.26 — in the order people
+// come for: the lead says who organizes recordings (hidden while Recording is off); "Use Blurt in Your Agent" lists
+// every agent Blurt can be connected to, CLI or app, by what is true of it (connected: its MCP client started the
+// blurt server — agents.py last_seen; set up, not used yet; found, not set up; not found — with "It's Installed,
+// Connect" to write into its own folder anyway), then Other Agent… (ManualAgentSheet: the skill folder, the MCP server
+// as JSON and as a command, a prompt for the agent to set itself up, Test, Add to List); the background organizing
+// list and its model / effort only while a command-line agent is installed; Dragging Cards: the apps a card goes
+// into as path + note, Edit… (AgentAppsSheet). Below, the organizing list as it was:
+// which agent Blurt uses and whether it works. The page's lead says the rule (the first agent that works, from the top), with Check Again
 // at its right end; the list is one compact row per installed agent — its status mark in the page's icon gutter, its
 // name, one neutral line of state ("Not signed in") and a switch (record.agents: on = tried, in the shown order). The
 // one fix an agent needs is a small plain button before its switch (Sign In…, Install…, Connect…); rarer actions are
@@ -15,11 +22,10 @@
 // agent set differently keeps its own, named in the footnote, and is changed in its details sheet (AgentDetailSheet,
 // from Details… or a double-click), whose pop-ups say the inherited value one way: "Default (Haiku)". The sheet also
 // has the agent's sign-in (Sign In… next to "Not signed in"), the blurt skill + MCP (Connect: agents.py install, a
-// --dry-run preview first, applied only after the user confirms), a test run, and in its header the version and whether
-// it works in sessions.
-// Sessions: whether they outlive Blurt (tmux; a switch that is on and fixed while tmux is there, said why), the current
-// project's default agent, where Claude hand-offs start (the recommended value marked inside the menu), and once, which
-// agents can run in sessions. "Ask your agent" (agents.ask) is the page's closing footnote with Examples… (a popover of
+// --dry-run preview first, applied only after the user confirms), a test run, and in its header the version.
+// Other agent apps (agents.manual: WorkBuddy, Cursor… — no headless mode) organize when asked in their chat: a row
+// with the skill connected says so ("Organizes in its chat"), and the section's footnote has the request to copy.
+// "Ask your agent" (agents.ask) is the page's closing footnote with Examples… (a popover of
 // three requests, copy on hover): sending items anywhere is the agent's job with its own tools; this is where the old
 // Export pane's links land (SettingsCatalog.moved).
 import AppKit
@@ -46,8 +52,6 @@ final class AgentsModel: ObservableObject {
     @Published var testKeyLook = false
     @Published var testing: String?
     @Published var tests: [String: (ok: Bool, text: String)] = [:]
-    @Published var doctor: SessionsDoctor?
-    @Published var projectAgent: String = ""
     /// Each installed agent's models (agents.py models), for its details sheet.
     @Published var models: [String: AgentModels] = [:]
     /// The row under the pointer (its drag handle and ⋯ menu show), the agent whose details sheet is open, the one
@@ -62,12 +66,21 @@ final class AgentsModel: ObservableObject {
 
     var headless: [CoreAgent] { rows.filter(\.headless) }
     var manual: [CoreAgent] { rows.filter { !$0.headless } }
-    var project: Project? { ProjectStore.shared.current }
-    func sessions(_ a: CoreAgent) -> Bool { doctor?.agents[a.id] ?? false }
 
     /// Their skill + MCP are in place (agents.py install --dry-run would change nothing): no Connect button. nil = not
     /// checked yet.
     @Published var connected: [String: Bool] = [:]
+
+    /// An installed agent app Blurt doesn't run in the background (WorkBuddy, Cursor…) that this pane found connected:
+    /// it organizes when asked in its chat. nil when none is known (the pane hasn't checked yet this run).
+    var chatAgentName: String? { rows.first { !$0.headless && $0.installed && ($0.linked || connected[$0.id] == true) }?.name }
+
+    /// the by-hand sheet (Other Agent…) is open
+    @Published var manualShown = false
+    /// the Dragging Cards list is open
+    @Published var dropShown = false
+    /// bumped when the Dragging Cards list changes (its one line on the page)
+    @Published var dropRevision = 0
 
     /// The pane opens at once: before the first check, the registry's agents in the saved order, each "Checking…";
     /// then the quick look (no sign-in probe), then the full one. Later opens show what the last check found.
@@ -119,12 +132,11 @@ final class AgentsModel: ObservableObject {
         }
     }
 
-    func load(login: Bool = true) async {
+    func load(login: Bool = true, fresh: Bool = false) async {
         loading = true
         defer { loading = false }
-        async let doc = try? AgentSessions.shared.doctor()
         do {
-            let d = try await Agents.shared.detectAll(login: login)
+            let d = try await Agents.shared.detectAll(login: login, fresh: fresh)
             var fresh = d.agents
             if !login {
                 // a quick re-read (after a reorder or a tick) can't tell who is logged in: keep what the last full
@@ -155,8 +167,6 @@ final class AgentsModel: ObservableObject {
             self.error = peopleText(error, context: "agents detect")
             rows = rows.map { var r = $0; if r.state == "checking" { r.state = "unknown" }; return r }    // no spinner for good
         }
-        doctor = await doc
-        projectAgent = project?.defaultAgent ?? ""
         for a in rows where a.headless && a.installed {
             if let m = try? await Agents.shared.models(a.id), !m.models.isEmpty { models[a.id] = m }
         }
@@ -245,21 +255,13 @@ final class AgentsModel: ObservableObject {
     }
     /// Check Again: every agent's state, sign-in and connection, afresh.
     func recheck() {
-        Task { connected = [:]; await load(); await checkConnected() }
+        Task { connected = [:]; await load(fresh: true); await checkConnected() }
     }
     func toggle(_ id: String, _ on: Bool) {
         if on { enabled.insert(id) } else { enabled.remove(id) }
         save()
     }
 
-    func setProjectAgent(_ id: String) {
-        guard let p = project else { return }
-        projectAgent = id
-        Task {
-            do { try await ProjectStore.shared.update(p.id, ["default_agent": id.isEmpty ? NSNull() : id]) }
-            catch { self.error = peopleText(error, context: "project default agent") }
-        }
-    }
 
     /// Step 1: the preview. Nothing is written.
     func preview(_ a: CoreAgent) async {
@@ -295,7 +297,7 @@ final class AgentsModel: ObservableObject {
         try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         do {
             let c = try await Agents.shared.command(a.id, mode: "headless", prompt: "Reply with exactly the word: ok", repo: tmp, events: false)
-            guard let argv = c.argv, let exe = argv.first else { tests[a.id] = (false, TL("agents.test.no_command")); return }
+            guard let argv = c.argv, let exe = argv.first else { tests[a.id] = (false, AL("agents.test.no_command")); return }
             let env = SkillCLI.shared.environment().merging(c.env) { _, n in n }
             let t0 = Date()
             let r = await Task.detached { ShellEnv.runCapture(exe, Array(argv.dropFirst()), env: env, timeout: 120) }.value
@@ -306,13 +308,13 @@ final class AgentsModel: ObservableObject {
                 f.locale = Loc.locale
                 f.maximumFractionDigits = 1
                 f.minimumFractionDigits = 1
-                tests[a.id] = (true, TL("agents.test.ok", f.string(from: secs as NSNumber) ?? "\(secs)"))
+                tests[a.id] = (true, AL("agents.test.ok", f.string(from: secs as NSNumber) ?? "\(secs)"))
             } else {
                 // its reason in words (login, quota, network… with the fix), never an exit code or raw output (logged)
                 NSLog("blurt agent test %@: status %@: %@", a.id, r.status.map { "\($0)" } ?? "timeout", String(out.suffix(600)))
                 let def = AgentHub.shared.def(a.id)
-                let why = r.status == nil ? TL("agents.test.timeout")
-                    : def.flatMap { d in AgentHub.shared.classify(out).map { $0.reasonText(d) } } ?? TL("agents.test.failed", a.name)
+                let why = r.status == nil ? AL("agents.test.timeout")
+                    : def.flatMap { d in AgentHub.shared.classify(out).map { $0.reasonText(d) } } ?? AL("agents.test.failed", a.name)
                 tests[a.id] = (false, why)
             }
         } catch { tests[a.id] = (false, peopleText(error, context: "agent test")) }
@@ -334,6 +336,8 @@ struct AgentsPane: View {
     /// The widest fix button on the page (Sign In…, Install…, Connect…): every row keeps a slot this wide before its
     /// switch, so the states end at one x whether a row has a fix or not.
     @State var fixSlot: CGFloat = 0
+    /// the agents not found, folded at the foot of "Use Blurt in Your Agent": open
+    @State var showUseMissing = false
 
     /// Dragged down the list, the agent lands after the row it's over; dragged up, before it.
     func insertsBelow(_ target: String) -> Bool {
@@ -344,47 +348,20 @@ struct AgentsPane: View {
 
     /// Installed (or still being looked at) agents Blurt can run, in the order it tries them.
     var listed: [CoreAgent] { m.headless.filter { $0.installed || $0.state == "checking" } }
-    /// Not installed, Blurt's and the own-app ones alike.
-    var missing: [CoreAgent] { m.rows.filter { !$0.installed && $0.state != "checking" } }
-    /// Own-app agents that are installed.
-    var apps: [CoreAgent] { m.manual.filter(\.installed) }
+    /// Command-line agents that aren't installed (the app agents are under "Use Blurt in Your Agent").
+    var missing: [CoreAgent] { m.headless.filter { !$0.installed && $0.state != "checking" } }
 
     var body: some View {
-        // the list's section is named like the page (Agents): no heading of its own; the lead says how it works, with
-        // Check Again at its end (the list's own action)
-        SettingsPage(.agents, lead: SettingsLead(text: Text(TL("agents.lead")), accessory: AnyView(checkAgain))) {
-            SettingsGroup("agents.list", footer: m.error, content: {
-                // one stack: the untitled group hides only the first row's hairline (not every row's)
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(listed) { a in
-                        agentRow(a, ordered: true)
-                            .overlay(alignment: insertsBelow(a.id) ? .bottom : .top) {
-                                if dropTarget == a.id, let d = dragging, d != a.id {
-                                    Capsule().fill(Color.brandInk).frame(height: 2).offset(y: insertsBelow(a.id) ? 1 : -1)
-                                        .allowsHitTesting(false)
-                                }
-                            }
-                            .onDrag { dragging = a.id; return NSItemProvider(object: a.id as NSString) }
-                            .onDrop(of: [.text], delegate: AgentDrop(target: a.id, m: m, dragging: $dragging, over: $dropTarget))
-                    }
-                    if !missing.isEmpty { missingRows }
-                }
-            }, accessory: { EmptyView() })
-
-            organizeSection
-
-            sessionsSection
-
-            if !apps.isEmpty {
-                SettingsGroup("agents.manual", footer: TL("agents.manual.footer")) {
-                    ForEach(apps) { a in agentRow(a, ordered: false) }
-                }
+        Group {
+            if Capability.recording.isOn {
+                SettingsPage(.agents, lead: SettingsLead(text: Text(statusLine), accessory: AnyView(checkAgain))) { sections }
+            } else {
+                SettingsPage(.agents) { sections }
             }
-
-            askNote
         }
         .onPreferenceChange(AgentFixWidth.self) { fixSlot = $0 }
         .task { await m.open() }
+        .onReceive(NotificationCenter.default.publisher(for: AgentApps.changed)) { _ in m.dropRevision += 1 }
         // Connect's preview; from the details sheet it opens over that sheet instead (AgentDetailSheet)
         .sheet(isPresented: Binding(get: { m.plan != nil && m.details == nil }, set: { if !$0 { m.plan = nil } })) {
             if let p = m.plan { InstallSheet(m: m, agent: p.agent, plan: p.plan, applied: p.applied).buttonStyle(.automatic)
@@ -395,17 +372,244 @@ struct AgentsPane: View {
                 if let id = m.details { AgentDetailSheet(m: m, id: id).buttonStyle(.automatic).closesOnOutsideClick { m.details = nil } }
             }
         }
+        .background {
+            Color.clear.sheet(isPresented: $m.manualShown) {
+                ManualAgentSheet(m: m) { m.manualShown = false }.buttonStyle(.automatic)
+            }
+        }
+        .background {
+            Color.clear.sheet(isPresented: $m.dropShown) {
+                AgentAppsSheet { m.dropShown = false; m.dropRevision += 1 }.buttonStyle(.automatic)
+            }
+        }
+        // screenshots: open the lists with the page
+        .onAppear {
+            let env = ProcessInfo.processInfo.environment
+            if env["BLURT_TEST_AGENT_APPS_SHEET"] == "1" { m.dropShown = true }
+            if env["BLURT_TEST_MANUAL_AGENT_SHEET"] == "1" { m.manualShown = true }
+        }
     }
 
-    /// Check Again, at the right end of the page's lead (a spinner beside it while a check runs).
-    var checkAgain: some View {
-        HStack(spacing: 6) {
-            if m.loading { BrandSpinnerView(size: 10, label: TL("agents.state.checking")) }
-            Button(TL("agents.check_again")) { m.recheck() }
-                .buttonStyle(.plain)
-                .foregroundStyle(m.loading ? Color.secondary : Color.brandInk)
-                .disabled(m.loading)
+    /// The page's sections, in the order people come for.
+    @ViewBuilder var sections: some View {
+        useSection
+
+        // background organizing: the order, the switches and the model only while a command-line agent is here
+        SettingsGroup("agents.list", footer: m.error, content: {
+            VStack(alignment: .leading, spacing: 0) {
+                if listed.isEmpty && checked {
+                    SettingsLine {
+                        Text(AL("agents.organize.none")).font(.system(size: SettingsMetrics.titleSize)).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                ForEach(listed) { a in
+                    agentRow(a, ordered: true)
+                        .overlay(alignment: insertsBelow(a.id) ? .bottom : .top) {
+                            if dropTarget == a.id, let d = dragging, d != a.id {
+                                Capsule().fill(Color.brandInk).frame(height: 2).offset(y: insertsBelow(a.id) ? 1 : -1)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .onDrag { dragging = a.id; return NSItemProvider(object: a.id as NSString) }
+                        .onDrop(of: [.text], delegate: AgentDrop(target: a.id, m: m, dragging: $dragging, over: $dropTarget))
+                }
+                if !missing.isEmpty { missingRows }
+            }
+        }, accessory: { EmptyView() })
+
+        if listed.contains(where: \.installed) { organizeSection }
+
+        dropSection
+
+        askNote
+    }
+
+    /// Who organizes recordings, in one line: the agent in use, Save Video Only, or none can.
+    var statusLine: String {
+        if (recordConfig()["process"] as? String ?? "auto") == "off" { return AL("agents.status.off") }
+        guard checked else { return AL("agents.state.checking") }
+        if let p = m.pick, let a = m.rows.first(where: { $0.id == p }) { return AL("agents.status.organizing", a.name) }
+        return AL("agents.status.none")
+    }
+
+    // MARK: use Blurt in your agent
+
+    /// Every agent Blurt can be connected to: connected first, then set up, then found; the ones not found folded.
+    var connectable: [CoreAgent] { m.rows.filter { $0.connect && $0.state != "checking" } }
+    static let connRank = ["connected": 0, "linked": 1, "found": 2, "missing": 3]
+    var useRows: [CoreAgent] {
+        connectable.filter { $0.conn != "missing" }.enumerated()
+            .sorted { (Self.connRank[$0.element.conn] ?? 9, $0.offset) < (Self.connRank[$1.element.conn] ?? 9, $1.offset) }
+            .map(\.element)
+    }
+    var useMissing: [CoreAgent] { connectable.filter { $0.conn == "missing" } }
+
+    @ViewBuilder var useSection: some View {
+        SettingsGroup("agents.use", footer: AL("agents.use.footer")) {
+            VStack(alignment: .leading, spacing: 0) {
+                if m.rows.contains(where: { $0.state == "checking" }) && connectable.isEmpty {
+                    SettingsLine {
+                        HStack(spacing: 6) {
+                            BrandSpinnerView(size: 10, label: AL("agents.state.checking"))
+                            Text(AL("agents.state.checking")).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                ForEach(useRows) { a in useRow(a) }
+                if !useMissing.isEmpty {
+                    foldLine(AL("agents.conn.missing"), names: useMissing.map(\.name), open: $showUseMissing)
+                    if showUseMissing { ForEach(useMissing) { a in useRow(a) } }
+                }
+                otherRow
+            }
         }
+    }
+
+    /// One agent: its mark (the check only when it has used Blurt), name and edition; its state; the one thing to do.
+    func useRow(_ a: CoreAgent) -> some View {
+        SettingsLine(padding: 6) {
+            HStack(alignment: .center, spacing: 14) {
+                HStack(spacing: SettingsMetrics.iconGap) {
+                    StatusDot(tone: a.conn == "connected" ? .good : .off).frame(width: SettingsMetrics.iconSlot)
+                    Text(a.name).font(.system(size: SettingsMetrics.titleSize, weight: .medium))
+                        .foregroundStyle(a.conn == "missing" ? .secondary : .primary).lineLimit(1)
+                        .gridProbe(.iconText, a.name)
+                    if let e = a.edition {
+                        Text(e).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 10) {
+                    if m.installing == a.id {
+                        BrandSpinnerView(size: 10, label: AL("agents.install"))
+                    }
+                    Text(connText(a)).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary).lineLimit(1)
+                    switch a.conn {
+                    case "connected": EmptyView()
+                    case "missing":
+                        Button(AL("agents.conn.anyway")) { Task { await m.preview(a) } }
+                            .buttonStyle(SettingsOutlinedButtonStyle(compact: true)).disabled(m.installing != nil)
+                    default:
+                        Button(AL("agents.install")) { Task { await m.preview(a) } }
+                            .buttonStyle(SettingsOutlinedButtonStyle(compact: true)).disabled(m.installing != nil)
+                            .help(AL("agents.install.help"))
+                    }
+                }
+                .fixedSize()
+            }
+            .frame(minHeight: 28)
+        }
+        .contextMenu {
+            if a.conn != "connected" { Button(AL("agents.connect.menu")) { Task { await m.preview(a) } } }
+            if a.conn == "missing", let u = AgentHub.shared.def(a.id)?.site ?? AgentFix.site(AgentHub.shared.def(a.id)?.installText ?? "") {
+                Button(AL("agents.get_app", a.name)) { NSWorkspace.shared.open(u) }
+            }
+            Divider()
+            Button(AL("agents.check_again")) { m.recheck() }.disabled(m.loading)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(a.name)
+    }
+
+    /// "Connected · used 15:42" (a time today, else the date), "Set up, not used yet", "Found, not set up", "Not found".
+    func connText(_ a: CoreAgent) -> String {
+        switch a.conn {
+        case "connected":
+            let d = Date(timeIntervalSince1970: a.lastSeen ?? 0)
+            let f = DateFormatter()
+            f.locale = Loc.locale
+            if Calendar.current.isDateInToday(d) { f.timeStyle = .short; f.dateStyle = .none }
+            else { f.setLocalizedDateFormatFromTemplate("MMMd") }
+            return AL("agents.conn.connected", f.string(from: d))
+        case "linked": return AL("agents.conn.linked")
+        case "found": return AL("agents.conn.found")
+        default: return AL("agents.conn.missing")
+        }
+    }
+
+    /// Other Agent…: the by-hand setup, the list's last row.
+    var otherRow: some View {
+        SettingsLine(padding: 6) {
+            Button { m.manualShown = true } label: {
+                HStack(spacing: SettingsMetrics.iconGap) {
+                    Image(systemName: "plus").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                        .frame(width: SettingsMetrics.iconSlot)
+                    Text(AL("agents.other")).font(.system(size: SettingsMetrics.titleSize))
+                    Spacer(minLength: 8)
+                    Text(AL("agents.other.detail")).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    /// A folded line: its title and, while folded, the names in it.
+    /// A folded line's names, as a plain list ("Claude Code、Codex、Kimi Code" / "Claude Code, Codex, Kimi Code"): no
+    /// "and", no count.
+    static func plainList(_ names: [String]) -> String { CloudServiceUse.list(names, chinese: Loc.language.hasPrefix("zh")) }
+
+    func foldLine(_ title: String, names: [String], open: Binding<Bool>) -> some View {
+        SettingsLine {
+            Button {
+                withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeOut(duration: 0.15)) { open.wrappedValue.toggle() }
+            } label: {
+                HStack(spacing: SettingsMetrics.iconGap) {
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(open.wrappedValue ? 90 : 0))
+                        .frame(width: SettingsMetrics.iconSlot)
+                    Text(title).font(.system(size: SettingsMetrics.titleSize)).foregroundStyle(.secondary)
+                    if !open.wrappedValue {
+                        Text(Self.plainList(names)).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.tail)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(open.wrappedValue ? "1" : "0")
+        }
+    }
+
+    // MARK: dragging cards
+
+    /// One line: the apps a card goes into as path + note (the ones on, installed first), and Edit….
+    var dropSection: some View {
+        let _ = m.dropRevision
+        let on = AgentApps.targets().filter(\.on)
+        let installed = on.filter { AgentApps.url($0) != nil }
+        let names = (installed.isEmpty ? on : installed).map(\.name)
+        return SettingsGroup("agents.drop") {
+            SettingsLine(padding: 6) {
+                HStack(spacing: 14) {
+                    Text(AL("agents.drop.line", Loc.list(Array(names.prefix(5))) + (names.count > 5 ? "…" : "")))
+                        .font(.system(size: SettingsMetrics.titleSize))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(AL("agents.drop.edit")) { m.dropShown = true }
+                        .buttonStyle(SettingsOutlinedButtonStyle(compact: true)).fixedSize()
+                }
+                .frame(minHeight: 28)
+            }
+        }
+    }
+
+    /// Check Again, at the right end of the page's lead (a spinner beside it while a check runs). The button's text is
+    /// the lead's baseline whether or not the spinner shows: the spinner is drawn beside it, not stacked with it (it has
+    /// no text baseline, and its bottom edge dropped the button ~10 pt while a check ran: dogfood 2026-11-21).
+    var checkAgain: some View {
+        Button(AL("agents.check_again")) { m.recheck() }
+            .buttonStyle(.plain)
+            .foregroundStyle(m.loading ? Color.secondary : Color.brandInk)
+            .disabled(m.loading)
+            .overlay(alignment: .leading) {
+                if m.loading { BrandSpinnerView(size: 10, label: AL("agents.state.checking")).offset(x: -16) }
+            }
     }
 
     /// The agents that aren't installed: one folded line ("Not installed · Gemini CLI, ZCode"); open, a row each.
@@ -418,11 +622,11 @@ struct AgentsPane: View {
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
                         .rotationEffect(.degrees(m.showMissing ? 90 : 0))
                         .frame(width: SettingsMetrics.iconSlot)
-                    Text(TL("agents.missing")).font(.system(size: SettingsMetrics.titleSize)).foregroundStyle(.secondary)
+                    Text(AL("agents.missing")).font(.system(size: SettingsMetrics.titleSize)).foregroundStyle(.secondary)
                         .gridProbe(.iconText, "not installed")
                     // the names while folded; open, the rows under it name them
                     if !m.showMissing {
-                        Text(Loc.list(missing.map(\.name))).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
+                        Text(Self.plainList(missing.map(\.name))).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.tail)
                     }
                     Spacer(minLength: 0)
@@ -430,7 +634,7 @@ struct AgentsPane: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(TL("agents.missing"))
+            .accessibilityLabel(AL("agents.missing"))
             .accessibilityValue(m.showMissing ? "1" : "0")
         }
         if m.showMissing {
@@ -481,7 +685,7 @@ struct AgentsPane: View {
                                 .foregroundStyle(on(a, ordered: ordered) && (a.installed || a.state == "checking") ? .primary : .secondary)
                                 .lineLimit(1)
                                 .gridProbe(.iconText, a.name)
-                            if ordered && a.id == m.pick && checked { Badge(TL("agents.in_use")) }
+                            if ordered && a.id == m.pick && checked { Badge(AL("agents.in_use")) }
                         }
                         if let t = m.tests[a.id] {
                             Label(t.text, systemImage: t.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
@@ -501,7 +705,7 @@ struct AgentsPane: View {
         .overlay(alignment: .leading) {
             if ordered && hover && a.installed {
                 Image(systemName: "line.3.horizontal").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                    .offset(x: -SettingsMetrics.boxInset - 18).help(TL("agents.drag")).accessibilityHidden(true)
+                    .offset(x: -SettingsMetrics.boxInset - 18).help(AL("agents.drag")).accessibilityHidden(true)
             }
         }
         .contentShape(Rectangle())
@@ -517,7 +721,7 @@ struct AgentsPane: View {
     /// version after it, and a ⓘ when the state needs explaining.
     @ViewBuilder
     func stateLabel(_ a: CoreAgent) -> some View {
-        let state = Text(AgentFix.shortState(a)).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
+        let state = Text(AgentFix.shortState(a, connected: m.connected[a.id] == true)).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
             .lineLimit(1)
         HStack(spacing: 4) {
             state
@@ -525,9 +729,9 @@ struct AgentsPane: View {
                 Text(v).font(.system(size: SettingsMetrics.detailSize).monospacedDigit()).foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .padding(.leading, 2)
-                    .help(TL("agents.details.version", v))
+                    .help(AL("agents.details.version", v))
             }
-            if let h = AgentFix.stateHelp(a) { InfoButton(title: a.name, text: h) }
+            if let h = AgentFix.stateHelp(a, connected: m.connected[a.id] == true) { InfoButton(title: a.name, text: h) }
         }
         .fixedSize()            // the state never truncates: the name gives way first
     }
@@ -537,25 +741,25 @@ struct AgentsPane: View {
     @ViewBuilder
     func fixButton(_ a: CoreAgent, ordered: Bool) -> some View {
         if needsSignIn(a, ordered: ordered) {
-            Button(TL("agents.sign_in")) { m.fixFor = a.id }
+            Button(AL("agents.sign_in")) { m.fixFor = a.id }
                 .buttonStyle(SettingsOutlinedButtonStyle(compact: true))
                 .popover(isPresented: fixBinding(a.id), arrowEdge: .bottom) { AgentFixPopover(m: m, agent: a, install: false).buttonStyle(.automatic) }
         } else if !a.installed && a.state != "checking" {
             if !a.headless, let url = AgentFix.site(AgentHub.shared.def(a.id)?.installText ?? "") {
-                Button(TL("agents.get_app", a.name)) {
+                Button(AL("agents.get_app", a.name)) {
                     NSWorkspace.shared.open(url)
                     emit(["event": "agents_get_app", "agent": a.id, "url": url.absoluteString])
                 }
                 .buttonStyle(SettingsOutlinedButtonStyle(compact: true))
                 .help(url.host ?? url.absoluteString)
             } else {
-                Button(TL("agents.install_cli")) { m.fixFor = a.id }
+                Button(AL("agents.install_cli")) { m.fixFor = a.id }
                     .buttonStyle(SettingsOutlinedButtonStyle(compact: true))
                     .popover(isPresented: fixBinding(a.id), arrowEdge: .bottom) { AgentFixPopover(m: m, agent: a, install: true).buttonStyle(.automatic) }
             }
         } else if !a.headless && a.installed && m.connected[a.id] != true {
             // an app of its own: Connect is the one thing to do here (the blurt skill + MCP, by hand in its settings)
-            Button(TL("agents.install")) { Task { await m.preview(a) } }.buttonStyle(SettingsOutlinedButtonStyle(compact: true)).help(TL("agents.install.help"))
+            Button(AL("agents.install")) { Task { await m.preview(a) } }.buttonStyle(SettingsOutlinedButtonStyle(compact: true)).help(AL("agents.install.help"))
         }
     }
 
@@ -565,9 +769,9 @@ struct AgentsPane: View {
     func trailing(_ a: CoreAgent, ordered: Bool, hover: Bool) -> some View {
         HStack(spacing: 10) {
             if m.installing == a.id || m.testing == a.id {
-                BrandSpinnerView(size: 10, label: TL(m.testing == a.id ? "agents.test" : "agents.install"))
+                BrandSpinnerView(size: 10, label: AL(m.testing == a.id ? "agents.test" : "agents.install"))
             } else {
-                RowMenu(label: TL("agents.more.named", a.name), visible: hover) { menuItems(a, ordered: ordered) }
+                RowMenu(label: AL("agents.more.named", a.name), visible: hover) { menuItems(a, ordered: ordered) }
             }
             stateLabel(a)
             if fixSlot > 0 || hasFix(a, ordered: ordered) {
@@ -585,7 +789,7 @@ struct AgentsPane: View {
                     switchView(a, isOn: .constant(false)).hidden().accessibilityHidden(true)     // the room, the same in every row
                     if switched {
                         switchView(a, isOn: Binding(get: { m.enabled.contains(a.id) }, set: { m.toggle(a.id, $0) }))
-                            .help(TL(m.enabled.contains(a.id) ? "agents.use.on.help" : "agents.use.off.help"))
+                            .help(AL(m.enabled.contains(a.id) ? "agents.use.on.help" : "agents.use.off.help"))
                     }
                 }
             }
@@ -593,7 +797,8 @@ struct AgentsPane: View {
     }
 
     func switchView(_ a: CoreAgent, isOn: Binding<Bool>) -> some View {
-        Toggle(TL("agents.use", a.name), isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
+        Toggle(AL("agents.use", a.name), isOn: isOn).labelsHidden()
+            .toggleStyle(BrandSwitchStyle(label: AL("agents.use", a.name)))
     }
 
     /// The row has a fix button (fixButton's cases).
@@ -612,26 +817,26 @@ struct AgentsPane: View {
     @ViewBuilder
     func menuItems(_ a: CoreAgent, ordered: Bool) -> some View {
         if hasDetails(a) {
-            Button(TL("agents.details")) { m.details = a.id }
-            Button(TL("agents.test")) { Task { await m.test(a) } }.disabled(m.testing != nil)
+            Button(AL("agents.details")) { m.details = a.id }
+            Button(AL("agents.test")) { Task { await m.test(a) } }.disabled(m.testing != nil)
         }
         if a.installed {
             if m.connected[a.id] == true {
-                Button(TL("agents.connected.menu")) {}.disabled(true)
+                Button(AL("agents.connected.menu")) {}.disabled(true)
             } else {
-                Button(TL("agents.connect.menu")) { Task { await m.preview(a) } }.disabled(m.installing != nil)
+                Button(AL("agents.connect.menu")) { Task { await m.preview(a) } }.disabled(m.installing != nil)
             }
         }
-        if needsSignIn(a, ordered: ordered) { Button(TL("agents.sign_in")) { m.fixFor = a.id } }
-        if !a.installed && a.headless { Button(TL("agents.install_cli")) { m.fixFor = a.id } }
+        if needsSignIn(a, ordered: ordered) { Button(AL("agents.sign_in")) { m.fixFor = a.id } }
+        if !a.installed && a.headless { Button(AL("agents.install_cli")) { m.fixFor = a.id } }
         if ordered && a.installed {
             Divider()
             let i = m.headless.firstIndex { $0.id == a.id } ?? 0
-            Button(TL("agents.move_up")) { m.moveUp(a.id) }.disabled(i == 0)
-            Button(TL("agents.move_down")) { m.moveDown(a.id) }.disabled(i >= m.headless.count - 1)
+            Button(AL("agents.move_up")) { m.moveUp(a.id) }.disabled(i == 0)
+            Button(AL("agents.move_down")) { m.moveDown(a.id) }.disabled(i >= m.headless.count - 1)
         }
         Divider()
-        Button(TL("agents.check_again")) { m.recheck() }.disabled(m.loading)
+        Button(AL("agents.check_again")) { m.recheck() }.disabled(m.loading)
     }
 
     func stateText(_ a: CoreAgent) -> String { AgentFix.stateText(a) }
@@ -642,21 +847,22 @@ struct AgentsPane: View {
     /// the page's pop-up width (the column names on the heading's line, over them). Its footnote names the agents set
     /// differently in their details.
     @ViewBuilder var organizeSection: some View {
-        SettingsGroup("agents.organize", footer: organizeFooter, content: {
+        // under the list, untitled: its heading line carries only the column names
+        SettingsGroup("agents.organize", title: " ", footer: organizeFooter, content: {
             ForEach(ProcessingKind.allCases, id: \.self) { k in
                 SettingsLine(flashID: k == .recording ? "agents.organize" : nil) {
                     HStack(spacing: AgentsLayout.columnGap) {
-                        Text(TL("agents.organize.\(k.rawValue)")).font(.system(size: SettingsMetrics.titleSize))
+                        Text(AL("agents.organize.\(k.rawValue)")).font(.system(size: SettingsMetrics.titleSize))
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .help(TL("agents.processing.\(k.rawValue).help"))
+                            .help(AL("agents.processing.\(k.rawValue).help"))
                             .gridProbe(.text, k.rawValue)
                         let cur = m.sharedSetting(k)
-                        ChoicePopup(label: TL("agents.processing.\(k.rawValue)"),
-                                    choices: [("default", TL("agents.processing.default")), ("cheapest", TL("agents.processing.cheapest"))],
+                        ChoicePopup(label: AL("agents.processing.\(k.rawValue)"),
+                                    choices: [("default", AL("agents.processing.default")), ("cheapest", AL("agents.processing.cheapest"))],
                                     selection: Binding(get: { cur.model }, set: { m.setShared(k, model: $0) }),
                                     width: AgentsLayout.modelWidth)
-                        ChoicePopup(label: TL("agents.effort"),
-                                    choices: [("default", TL("agents.effort.default"))] + m.sharedEfforts.map { ($0, TL("agents.effort.\($0)")) },
+                        ChoicePopup(label: AL("agents.effort"),
+                                    choices: [("default", AL("agents.effort.default"))] + m.sharedEfforts.map { ($0, AL("agents.effort.\($0)")) },
                                     selection: Binding(get: { cur.effort }, set: { m.setShared(k, effort: $0) }),
                                     width: AgentsLayout.effortWidth, dividers: [1])
                             .gridProbe(.trailing, "effort")
@@ -669,68 +875,8 @@ struct AgentsPane: View {
     /// "Every agent uses these…", and the ones set differently (in their details).
     var organizeFooter: String {
         let own = m.ownSettings.map(\.name)
-        let base = TL("agents.organize.footer")
-        return own.isEmpty ? base : base + " " + TL("agents.organize.own", Loc.list(own))
-    }
-
-    // MARK: sessions
-
-    @ViewBuilder
-    var sessionsSection: some View {
-        let s = AgentSessions.shared
-        SettingsGroup("agents.sessions", footer: sessionsFooter) {
-            // whether sessions outlive Blurt (tmux): a switch like every other on/off, on and fixed while tmux is
-            // there (the line says why it can't be turned off); off, with how to get tmux, while it isn't
-            let version = s.tmuxAvailable ? s.tmuxVersion : nil
-            // working: one line, how behind its ⓘ; tmux missing or too old: the line under it says what to do
-            SettingRow("agents.keep_sessions",
-                       detail: version == nil ? TL(s.tmuxPath == nil ? "agents.keep_sessions.missing" : "agents.keep_sessions.old") : nil,
-                       help: version.map { TL("agents.keep_sessions.ok", $0) },
-                       detailColor: version == nil ? .brandAttnInk : nil) {
-                HStack(spacing: 8) {
-                    if version == nil {
-                        CommandText(text: "brew install tmux")
-                        Button { s.refreshTmux(); Task { await m.load(login: false) } } label: { Image(systemName: "arrow.clockwise") }
-                            .buttonStyle(.borderless).help(TL("agents.check_again")).accessibilityLabel(TL("agents.check_again"))
-                    }
-                    Toggle(TL("agents.keep_sessions"), isOn: .constant(version != nil))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                        .disabled(true)
-                        .help(version != nil ? TL("agents.keep_sessions.fixed") : TL("agents.keep_sessions.missing"))
-                }
-            }
-            if let p = m.project {
-                SettingRow("agents.project_agent", title: TL("agents.project_agent", p.name)) {
-                    ChoicePopup(label: TL("agents.project_agent", p.name),
-                                choices: [("", TL("agents.project_agent.default"))] + m.rows.filter { m.sessions($0) && $0.installed }.map { ($0.id, $0.name) },
-                                selection: Binding(get: { m.projectAgent }, set: { m.setProjectAgent($0) }), dividers: [1])
-                }
-            }
-            ForEach(m.rows.filter { $0.installed && m.sessions($0) && DesktopApp.supports($0.id) }) { a in
-                let installed = DesktopApp.available(a.id)
-                // Where an agent's hand-offs start (Claude): Blurt's terminal (recommended, said inside the menu so the
-                // closed button stays short) or its desktop app — config sessions.target, the key the sheet remembers.
-                SettingRow("agents.handoff", title: TL("agents.handoff_target", a.name),
-                           help: installed ? TL("agents.handoff_target.hint") : TL("agents.handoff_target.no_app", DesktopApp.name(a.id))) {
-                    // the recommended one first, said in its own words inside the menu so the closed button stays short
-                    ChoicePopup(label: TL("agents.handoff_target", a.name),
-                                choices: [(HandoffTarget.terminal, TL("agents.handoff.terminal")),
-                                          (HandoffTarget.desktop, TL("agents.handoff.desktop", DesktopApp.name(a.id)))],
-                                selection: Binding(get: { DesktopApp.target(a.id) },
-                                                   set: { DesktopApp.remember(a.id, $0); m.objectWillChange.send() }))
-                    .disabled(!installed)
-                }
-            }
-        }
-    }
-
-    /// Once, for the section: which agents can work on items in a session (no badge repeated on every row).
-    var sessionsFooter: String? {
-        let names = m.rows.filter { $0.installed && m.sessions($0) }.map(\.name)
-        guard !names.isEmpty else { return nil }
-        let f = ListFormatter()
-        f.locale = Loc.locale
-        return TL("agents.sessions.footer", f.string(from: names) ?? names.joined(separator: ", "))
+        let base = AL("agents.organize.footer")
+        return own.isEmpty ? base : base + " " + AL("agents.organize.own", Loc.list(own))
     }
 
     // MARK: ask your agent
@@ -740,10 +886,10 @@ struct AgentsPane: View {
     var askNote: some View {
         SettingsGroup("agents.ask", boxed: false) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(TL("agents.ask.line")).foregroundStyle(.secondary)
+                Text(AL("agents.ask.line")).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .gridProbe(.head, "ask")
-                InkLink(TL("agents.ask.examples")) { m.examplesShown = true }
+                InkLink(AL("agents.ask.examples")) { m.examplesShown = true }
                     .popover(isPresented: $m.examplesShown, arrowEdge: .top) { AskExamples() }
                 Spacer(minLength: 0)
             }
@@ -770,8 +916,8 @@ struct AgentsColumnNames: View {
     var body: some View {
         // each over its pop-up's own text, not its edge
         HStack(spacing: AgentsLayout.columnGap) {
-            Text(TL("agents.details.model")).padding(.leading, 9).frame(width: AgentsLayout.modelWidth, alignment: .leading)
-            Text(TL("agents.effort")).padding(.leading, 9).frame(width: AgentsLayout.effortWidth, alignment: .leading)
+            Text(AL("agents.details.model")).padding(.leading, 9).frame(width: AgentsLayout.modelWidth, alignment: .leading)
+            Text(AL("agents.effort")).padding(.leading, 9).frame(width: AgentsLayout.effortWidth, alignment: .leading)
         }
         // captions over the pop-ups (11 pt), not a second heading beside the section's
         .font(.system(size: 11)).foregroundStyle(.secondary)
@@ -794,20 +940,20 @@ struct AskExamples: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(TL("agents.ask.header")).font(.headline)
+            Text(AL("agents.ask.header")).font(.headline)
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(AgentsPane.askExamples, id: \.self) { key in
                     HStack(spacing: 10) {
-                        Text(AgentsPane.quoted(TL(key))).font(.system(size: SettingsMetrics.titleSize)).textSelection(.enabled)
+                        Text(AgentsPane.quoted(AL(key))).font(.system(size: SettingsMetrics.titleSize)).textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Button {
                             NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(TL(key), forType: .string)
+                            NSPasteboard.general.setString(AL(key), forType: .string)
                             copied = key
                             emit(["event": "agents_ask_copied", "example": key])
                         } label: { Image(systemName: copied == key ? "checkmark" : "doc.on.doc") }
-                            .buttonStyle(.borderless).help(TL("agents.ask.copy")).accessibilityLabel(TL("agents.ask.copy"))
+                            .buttonStyle(.borderless).help(AL("agents.ask.copy")).accessibilityLabel(AL("agents.ask.copy"))
                             .opacity(hover == key || copied == key ? 1 : 0)
                     }
                     .padding(.horizontal, 8).padding(.vertical, 6)
@@ -817,7 +963,7 @@ struct AskExamples: View {
                 }
             }
             .padding(.horizontal, -8)
-            Text(TL("agents.ask.footer")).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
+            Text(AL("agents.ask.footer")).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(16)
@@ -835,14 +981,14 @@ struct AgentFixPopover: View {
     var body: some View {
         let def = AgentHub.shared.def(agent.id)
         VStack(alignment: .leading, spacing: 10) {
-            Text(TL(install ? "agents.fix.install_title" : "agents.fix.sign_in_title", agent.name)).font(.headline)
+            Text(AL(install ? "agents.fix.install_title" : "agents.fix.sign_in_title", agent.name)).font(.headline)
             if install {
                 let text = def?.installText ?? ""
                 if AgentFix.isCommand(text) {
-                    Text(TL("agents.fix.run")).font(.system(size: SettingsMetrics.titleSize))
+                    Text(AL("agents.fix.run")).font(.system(size: SettingsMetrics.titleSize))
                     CommandText(text: AgentFix.command(text))
                 } else if let url = AgentFix.site(text) {
-                    Text(TL("agents.fix.site")).font(.system(size: SettingsMetrics.titleSize))
+                    Text(AL("agents.fix.site")).font(.system(size: SettingsMetrics.titleSize))
                     Link(url.host.map { $0 + url.path } ?? url.absoluteString, destination: url).foregroundStyle(Color.brandInk)
                 } else if !text.isEmpty {
                     Text(text).font(.system(size: SettingsMetrics.titleSize)).textSelection(.enabled)
@@ -852,11 +998,11 @@ struct AgentFixPopover: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if let c = AgentFix.signInCommand(agent.id, fallback: agent.fix) { CommandText(text: c) }
             }
-            Text(TL("agents.fix.then")).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
+            Text(AL("agents.fix.then")).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
-                Button(TL("agents.check_again")) { m.fixFor = nil; m.recheck() }.keyboardShortcut(.defaultAction)
+                Button(AL("agents.check_again")) { m.fixFor = nil; m.recheck() }.keyboardShortcut(.defaultAction)
             }
         }
         .padding(16)
@@ -865,7 +1011,7 @@ struct AgentFixPopover: View {
 }
 
 /// One agent's settings, from Details… or a double-click on its row — built from the page's own parts: its header (name,
-/// version, whether it works in sessions; on the right its status mark, its state and, when it needs one, Sign In…),
+/// version; on the right its status mark, its state and, when it needs one, Sign In…),
 /// Organizing as on the page (the same heading, the column names on its line, the same box, the footnote under it),
 /// whose pop-ups say the inherited value one way — "Default (Haiku)" — then the blurt skill + MCP and a test run. Done
 /// is the sheet's default, filled.
@@ -881,17 +1027,17 @@ struct AgentDetailSheet: View {
             if let a = agent {
                 header(a)
                 if let ms = m.models[a.id] {
-                    SettingsGroup(Self.organizeID, title: TL("agents.organize.header"), footer: footnote(a), content: {
+                    SettingsGroup(Self.organizeID, title: AL("agents.organize.header"), footer: footnote(a), content: {
                         ForEach(ProcessingKind.allCases, id: \.self) { k in
                             SettingsLine {
                                 HStack(spacing: AgentsLayout.columnGap) {
-                                    Text(TL("agents.organize.\(k.rawValue)")).font(.system(size: SettingsMetrics.titleSize))
+                                    Text(AL("agents.organize.\(k.rawValue)")).font(.system(size: SettingsMetrics.titleSize))
                                         .frame(maxWidth: .infinity, alignment: .leading)
-                                        .help(TL("agents.processing.\(k.rawValue).help"))
-                                    ChoicePopup(label: TL("agents.processing.\(k.rawValue)"), choices: modelChoices(k, ms),
+                                        .help(AL("agents.processing.\(k.rawValue).help"))
+                                    ChoicePopup(label: AL("agents.processing.\(k.rawValue)"), choices: modelChoices(k, ms),
                                                 selection: modelBinding(a.id, k), width: AgentsLayout.modelWidth, dividers: [1, 3])
                                     if !ms.efforts.isEmpty {
-                                        ChoicePopup(label: TL("agents.effort"), choices: effortChoices(k, ms),
+                                        ChoicePopup(label: AL("agents.effort"), choices: effortChoices(k, ms),
                                                     selection: effortBinding(a.id, k), width: AgentsLayout.effortWidth, dividers: [1, 2])
                                     }
                                 }
@@ -899,26 +1045,26 @@ struct AgentDetailSheet: View {
                         }
                     }, accessory: { AgentsColumnNames() })
                 } else {
-                    SettingsGroup(Self.organizeID, title: TL("agents.organize.header")) {
-                        SettingsLine { Hint(TL("agents.details.no_models")) }
+                    SettingsGroup(Self.organizeID, title: AL("agents.organize.header")) {
+                        SettingsLine { Hint(AL("agents.details.no_models")) }
                     }
                 }
-                SettingsGroup(Self.connectID, title: TL("agents.details.more")) {
-                    line(TL("agents.details.skill"),
-                         detail: TL(m.connected[a.id] == true ? "agents.connected.help" : "agents.not_connected.help")) {
+                SettingsGroup(Self.connectID, title: AL("agents.details.more")) {
+                    line(AL("agents.details.skill"),
+                         detail: AL(m.connected[a.id] == true ? "agents.connected.help" : "agents.not_connected.help")) {
                         if m.installing == a.id { BrandSpinnerView(size: 14) }
-                        else if m.connected[a.id] == true { Text(TL("agents.details.connected")).foregroundStyle(.secondary) }
-                        else { Button(TL("agents.install")) { Task { await m.preview(a) } } }
+                        else if m.connected[a.id] == true { Text(AL("agents.details.connected")).foregroundStyle(.secondary) }
+                        else { Button(AL("agents.install")) { Task { await m.preview(a) } } }
                     }
-                    line(TL("agents.details.test"), detail: TL("agents.test.help"), result: m.tests[a.id]) {
+                    line(AL("agents.details.test"), detail: AL("agents.test.help"), result: m.tests[a.id]) {
                         if m.testing == a.id { BrandSpinnerView(size: 14) }
-                        else { Button(TL("agents.test")) { Task { await m.test(a) } }.disabled(m.testing != nil) }
+                        else { Button(AL("agents.test")) { Task { await m.test(a) } }.disabled(m.testing != nil) }
                     }
                 }
             }
             HStack {
                 Spacer()
-                Button(TL("common.done")) { m.details = nil }
+                Button(AL("common.done")) { m.details = nil }
                     .buttonStyle(.borderedProminent).tint(Color.settingsDefault)
                     .keyboardShortcut(.defaultAction)
             }
@@ -932,17 +1078,15 @@ struct AgentDetailSheet: View {
         }
     }
 
-    /// Name and version (and whether it works in sessions) on the left; on the right the row's status, and the one
+    /// Name and version on the left; on the right the row's status, and the one
     /// fix it needs right next to it.
     func header(_ a: CoreAgent) -> some View {
         let tone = AgentsPane().tone(a, ordered: a.headless)
         return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(a.name).font(.system(size: 17, weight: .semibold))
-                let facts = [a.version.map { TL("agents.details.version", shortVersion($0)) },
-                             m.sessions(a) ? TL("agents.details.sessions_ok") : nil].compactMap { $0 }
-                if !facts.isEmpty {
-                    Text(facts.joined(separator: " · ")).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
+                if let v = a.version {
+                    Text(AL("agents.details.version", shortVersion(v))).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 12)
@@ -951,7 +1095,7 @@ struct AgentDetailSheet: View {
                 Text(AgentFix.stateText(a)).font(.system(size: SettingsMetrics.detailSize)).foregroundStyle(.secondary)
             }
             if a.headless && a.installed && a.state == "logged_out" {
-                Button(TL("agents.sign_in")) { m.fixFor = a.id }
+                Button(AL("agents.sign_in")) { m.fixFor = a.id }
                     .controlSize(.small)
                     .popover(isPresented: Binding(get: { m.fixFor == a.id }, set: { if !$0 { m.fixFor = nil } }), arrowEdge: .bottom) {
                         AgentFixPopover(m: m, agent: a, install: false)
@@ -963,7 +1107,7 @@ struct AgentDetailSheet: View {
 
     /// Under Organizing: what effort costs, and Codex's trust note.
     func footnote(_ a: CoreAgent) -> String {
-        [TL("agents.details.models.note"), a.id == "codex" ? TL("agents.codex_trust") : nil].compactMap { $0 }.joined(separator: " ")
+        [AL("agents.details.models.note"), a.id == "codex" ? AL("agents.codex_trust") : nil].compactMap { $0 }.joined(separator: " ")
     }
 
     /// "Default (Haiku)" — the page's shared choice, by this agent's model name — then the page's two choices by name,
@@ -971,17 +1115,19 @@ struct AgentDetailSheet: View {
     func modelChoices(_ k: ProcessingKind, _ ms: AgentModels) -> [(value: String, title: String)] {
         let shared = m.sharedSetting(k).model
         let named: String? = shared == "cheapest" ? ms.name(ms.cheapest) : ms.name(ms.cliDefault)
-        let follow = TL("agents.organize.inherit", named ?? TL(shared == "cheapest" ? "agents.processing.cheapest" : "agents.processing.default"))
-        let cli = ms.name(ms.cliDefault).map { TL("agents.processing.default_named", $0) } ?? TL("agents.processing.default")
-        let cheap = ms.name(ms.cheapest).map { TL("agents.processing.cheapest_named", $0) } ?? TL("agents.processing.cheapest")
+        // no model name known: the page's choice in its short words ("Default (Agent’s default model)" is cut at the
+        // column's width)
+        let follow = AL("agents.organize.inherit", named ?? AL(shared == "cheapest" ? "agents.organize.inherit.cheapest" : "agents.organize.inherit.default"))
+        let cli = ms.name(ms.cliDefault).map { AL("agents.processing.default_named", $0) } ?? AL("agents.processing.default")
+        let cheap = ms.name(ms.cheapest).map { AL("agents.processing.cheapest_named", $0) } ?? AL("agents.processing.cheapest")
         var out: [(value: String, title: String)] = [(AgentsModel.sharedID, follow), ("default", cli), ("cheapest", cheap)]
         for x in ms.models { out.append((x.id, x.name)) }
         return out
     }
     func effortChoices(_ k: ProcessingKind, _ ms: AgentModels) -> [(value: String, title: String)] {
-        let follow = TL("agents.organize.inherit", TL("agents.effort.\(m.sharedSetting(k).effort)"))
-        var out: [(value: String, title: String)] = [(AgentsModel.sharedID, follow), ("default", TL("agents.effort.default"))]
-        for e in ms.efforts { out.append((e, TL("agents.effort.\(e)"))) }
+        let follow = AL("agents.organize.inherit", AL("agents.effort.\(m.sharedSetting(k).effort)"))
+        var out: [(value: String, title: String)] = [(AgentsModel.sharedID, follow), ("default", AL("agents.effort.default"))]
+        for e in ms.efforts { out.append((e, AL("agents.effort.\(e)"))) }
         return out
     }
     func modelBinding(_ id: String, _ k: ProcessingKind) -> Binding<String> {
@@ -1015,35 +1161,36 @@ struct AgentDetailSheet: View {
 /// An agent's state and fixes in words, the same on the row, the details sheet and the fix popover.
 enum AgentFix {
     static func stateText(_ a: CoreAgent) -> String {
-        if !a.headless { return TL(a.installed ? "agents.state.manual" : "agents.state.not_installed") }
+        if !a.headless { return AL(a.installed ? "agents.state.manual" : "agents.state.not_installed") }
         // a state the app has words for is said in the app's words (one wording on every surface: 未安装 / 未登录),
         // whatever the script's `why` says; its `why` only for a state the app doesn't know
         switch a.state {
-        case "not_installed": return TL("agents.state.not_installed")
-        case "ready": return TL("agents.state.ready")
-        case "checking": return TL("agents.state.checking")
-        case "unknown": return TL("agents.state.unknown")
-        case "configured": return TL("agents.state.configured")
-        case "logged_out": return TL("agents.state.logged_out")
-        default: return a.why.isEmpty ? TL("agents.state.unknown") : a.why
+        case "not_installed": return AL("agents.state.not_installed")
+        case "ready": return AL("agents.state.ready")
+        case "checking": return AL("agents.state.checking")
+        case "unknown": return AL("agents.state.unknown")
+        case "configured": return AL("agents.state.configured")
+        case "logged_out": return AL("agents.state.logged_out")
+        default: return a.why.isEmpty ? AL("agents.state.unknown") : a.why
         }
     }
 
     /// The state in a word or two, for the row's right end (Signed in, Not signed in, Can't check sign-in, Installed).
-    static func shortState(_ a: CoreAgent) -> String {
-        if !a.headless { return TL(a.installed ? "agents.state.installed" : "agents.state.not_installed") }
+    /// An agent app with the skill in place says how it is used: it organizes in its chat.
+    static func shortState(_ a: CoreAgent, connected: Bool = false) -> String {
+        if !a.headless { return AL(!a.installed ? "agents.state.not_installed" : connected ? "agents.state.chat" : "agents.state.installed") }
         switch a.state {
-        case "unknown", "configured": return TL("agents.state.unchecked")
+        case "unknown", "configured": return AL("agents.state.unchecked")
         default: return stateText(a)
         }
     }
 
     /// What the short state leaves out, for its ⓘ: why a sign-in can't be checked, or how an app of its own gets blurt.
-    static func stateHelp(_ a: CoreAgent) -> String? {
+    static func stateHelp(_ a: CoreAgent, connected: Bool = false) -> String? {
         guard a.installed else { return nil }
-        if !a.headless { return TL("agents.state.manual.help") }
+        if !a.headless { return AL(connected ? "agents.state.chat.help" : "agents.state.manual.help", a.name) }
         switch a.state {
-        case "unknown", "configured": return TL("agents.state.unchecked.help")
+        case "unknown", "configured": return AL("agents.state.unchecked.help")
         default: return nil
         }
     }
@@ -1112,38 +1259,44 @@ struct InstallSheet: View {
         let name = AgentNames.name(agent)
         let skill = c.subject == .skill
         let group = c.group(otherIsBlurt: otherIsBlurt ?? c.conflictIsBlurt)
-        let about = TL(skill ? "install.row.about.skill" : "install.row.about.mcp", name)
-        let inPlaceTitle = TL(skill ? "install.row.in_place.skill" : "install.row.in_place.mcp")
+        let about = AL(skill ? "install.row.about.skill" : "install.row.about.mcp", name)
+        let inPlaceTitle = AL(skill ? "install.row.in_place.skill" : "install.row.in_place.mcp")
         if c.action == "manual" {
             let fix = AgentHub.shared.def(agent).map(\.fixText).flatMap { $0.isEmpty ? nil : $0 } ?? c.how.flatMap { $0.isEmpty ? nil : $0 }
-            return Row(change: c, group: group, tone: .attn, title: TL(skill ? "install.row.manual.skill" : "install.row.manual.mcp"),
-                       detail: fix ?? TL("install.row.manual.none", name))
+            return Row(change: c, group: group, tone: .attn, title: AL(skill ? "install.row.manual.skill" : "install.row.manual.mcp"),
+                       detail: fix ?? AL("install.row.manual.none", name))
         }
         if c.action == "error" {
             NSLog("blurt install: %@ %@: %@", c.action, c.path ?? "", c.error ?? "")
-            return Row(change: c, group: group, tone: .err, title: TL(skill ? "install.row.failed.skill" : "install.row.failed.mcp"),
-                       detail: c.path.map { TL("install.error.path", InstallChange.tilde($0)) } ?? TL("install.error"))
+            return Row(change: c, group: group, tone: .err, title: AL(skill ? "install.row.failed.skill" : "install.row.failed.mcp"),
+                       detail: c.path.map { AL("install.error.path", InstallChange.tilde($0)) } ?? AL("install.error"))
         }
         if c.ok == false {
             NSLog("blurt install: %@ %@: %@ %@", c.action, c.path ?? "", c.error ?? "", c.output ?? "")
-            return Row(change: c, group: group, tone: .err, title: TL(skill ? "install.row.failed.skill" : "install.row.failed.mcp"),
-                       detail: TL("install.row.failed.detail", name))
+            return Row(change: c, group: group, tone: .err, title: AL(skill ? "install.row.failed.skill" : "install.row.failed.mcp"),
+                       detail: AL("install.row.failed.detail", name))
+        }
+        if c.isApproval {   // Codex: the reporting tools stop asking (an unattended run would refuse them)
+            let done = applied && c.ok == true
+            return Row(change: c, group: group, tone: c.action == "exists" ? .inPlace : done ? .added : .add,
+                       title: AL(c.action == "exists" ? "install.row.in_place.approve" : done ? "install.row.added.approve" : "install.row.add.approve"),
+                       detail: AL("install.row.about.approve", name))
         }
         switch c.action {
         case "symlink", "run", "json_merge":
             let done = applied && c.ok == true
             return Row(change: c, group: group, tone: done ? .added : .add,
-                       title: TL(done ? (skill ? "install.row.added.skill" : "install.row.added.mcp")
+                       title: AL(done ? (skill ? "install.row.added.skill" : "install.row.added.mcp")
                                       : (skill ? "install.row.add.skill" : "install.row.add.mcp")),
                        detail: about)
         case "conflict" where group == .inPlace:
             return Row(change: c, group: group, tone: .inPlace, title: inPlaceTitle,
-                       detail: TL("install.row.other_copy", InstallChange.tilde(c.otherCopy ?? "?")))
+                       detail: AL("install.row.other_copy", InstallChange.tilde(c.otherCopy ?? "?")))
         case "conflict":
-            return Row(change: c, group: group, tone: .attn, title: TL("install.row.conflict.title"),
-                       detail: TL("install.row.conflict", InstallChange.tilde(c.path ?? "?")), reveal: c.path)
+            return Row(change: c, group: group, tone: .attn, title: AL("install.row.conflict.title"),
+                       detail: AL("install.row.conflict", InstallChange.tilde(c.path ?? "?")), reveal: c.path)
         default:
-            return Row(change: c, group: group, tone: .inPlace, title: inPlaceTitle, detail: TL("install.row.exists"))
+            return Row(change: c, group: group, tone: .inPlace, title: inPlaceTitle, detail: AL("install.row.exists"))
         }
     }
 
@@ -1162,12 +1315,12 @@ struct InstallSheet: View {
     var failed: Bool { applied && !plan.applied }
 
     var title: String {
-        if applied { return TL(failed ? "install.title.failed" : "install.title.applied", agent.name) }
-        return TL(nothingToDo ? "install.title.nothing" : "install.title", agent.name)
+        if applied { return AL(failed ? "install.title.failed" : "install.title.applied", agent.name) }
+        return AL(nothingToDo ? "install.title.nothing" : "install.title", agent.name)
     }
     var subtitle: String {
-        if applied { return failed ? TL("install.benefit.failed") : TL("install.benefit.applied", agent.name) }
-        return TL(nothingToDo ? "install.benefit.nothing" : "install.benefit", agent.name)
+        if applied { return failed ? AL("install.benefit.failed") : AL("install.benefit.applied", agent.name) }
+        return AL(nothingToDo ? "install.benefit.nothing" : "install.benefit", agent.name)
     }
 
     /// The exact lines under Details: one per change that has a command or a path.
@@ -1179,6 +1332,7 @@ struct InstallSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             list.padding(.top, 18)
+            if !afterStep.isEmpty { nextStep.padding(.top, 12) }
             if !technical.isEmpty { details.padding(.top, 14) }
             footer.padding(.top, 16)
         }
@@ -1210,7 +1364,7 @@ struct InstallSheet: View {
         return VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(rows.enumerated()), id: \.offset) { i, r in
                 if showInPlaceLabel, r.group == .inPlace, i == 0 || rows[i - 1].group != .inPlace {
-                    Text(TL("install.group.in_place")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text(AL("install.group.in_place")).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         .padding(.top, 4).accessibilityAddTraits(.isHeader)
                 }
                 rowView(r)
@@ -1259,15 +1413,45 @@ struct InstallSheet: View {
         }
     }
 
+    /// What the agent still needs after Connect (agents.json `after`: WorkBuddy's Connectors → blurt → Trust), once
+    /// Connect has run.
+    var afterStep: String { applied && !failed ? AgentHub.shared.def(agent.id)?.afterText ?? "" : "" }
+
+    /// The step left, in the sheet's body with the rows ("One more step: …"), not as a footnote by Done.
+    var nextStep: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "arrow.right.circle.fill").font(.system(size: 13)).foregroundStyle(Color.brandAttn)
+                .frame(width: 18, alignment: .center)
+                .accessibilityHidden(true)
+            Text(AL("install.after", afterStep)).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
     // MARK: Details: the exact commands and paths, on request
 
+    /// A chevron and "Details", the page's fold (foldLine), not a DisclosureGroup: SwiftUI reports that one's triangle
+    /// ~22 pt left of where it draws it, outside the sheet (layoutcheck).
     var details: some View {
-        DisclosureGroup(isExpanded: $m.installDetails) {
-            InstallDetailsWell(lines: technical).padding(.top, 8)
-        } label: {
-            Text(TL("install.details")).font(.system(size: 12)).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeOut(duration: 0.15)) {
+                    m.installDetails.toggle()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(m.installDetails ? 90 : 0))
+                        .frame(width: 12)
+                    Text(AL("install.details")).font(.system(size: 12)).foregroundStyle(.secondary)
+                }
                 .contentShape(Rectangle())
-                .onTapGesture { withAnimation(.easeOut(duration: 0.15)) { m.installDetails.toggle() } }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(AL("install.details"))
+            .accessibilityValue(m.installDetails ? "1" : "0")
+            if m.installDetails { InstallDetailsWell(lines: technical).padding(.top, 8) }
         }
     }
 
@@ -1276,25 +1460,28 @@ struct InstallSheet: View {
     var footer: some View {
         HStack(alignment: .center, spacing: 8) {
             if m.installing != nil {
-                BrandSpinnerView(size: 14, label: TL("install.working"))
-                Text(TL("install.working")).font(.system(size: 12)).foregroundStyle(.secondary)
+                BrandSpinnerView(size: 14, label: AL("install.working"))
+                Text(AL("install.working")).font(.system(size: 12)).foregroundStyle(.secondary)
             } else if !applied && !nothingToDo {
-                Text(TL("install.footnote")).font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(AL("install.footnote")).font(.system(size: 12)).foregroundStyle(.secondary)
                     .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             } else if applied && !failed {
                 // agents read their skills and MCP servers when a session starts: a session already open doesn't see them
-                Text(TL("install.next", agent.name)).font(.system(size: 12)).foregroundStyle(.secondary)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                // (an agent with a step of its own after Connect says it in the body: nextStep)
+                if afterStep.isEmpty {
+                    Text(AL("install.next", agent.name)).font(.system(size: 12)).foregroundStyle(.secondary)
+                        .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 12)
             if applied || nothingToDo {
-                Button(TL("common.done")) { m.plan = nil; Task { await m.load() } }
+                Button(AL("common.done")) { m.plan = nil; Task { await m.load() } }
                     .buttonStyle(.borderedProminent).tint(Color.settingsDefault).keyboardShortcut(.defaultAction)
             } else {
-                Button(TL("common.cancel")) { m.plan = nil }.keyboardShortcut(.cancelAction)
+                Button(AL("common.cancel")) { m.plan = nil }.keyboardShortcut(.cancelAction)
                     .disabled(m.installing != nil)
                 // white on the light accent in both appearances (≥ 4.5 : 1; the dark accent is 3.19 : 1, §9)
-                Button(TL("install.confirm")) { Task { await m.apply() } }
+                Button(AL("install.confirm")) { Task { await m.apply() } }
                     .buttonStyle(.borderedProminent).tint(Color.settingsDefault).keyboardShortcut(.defaultAction)
                     .disabled(m.installing != nil)
             }
@@ -1319,13 +1506,19 @@ struct InstallMark: View {
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             Image(nsImage: NSApp.applicationIconImage ?? NSImage()).resizable().interpolation(.high).frame(width: 44, height: 44)
-            if let url = DesktopApp.appURL(agent) {
+            if let url = Self.appURL(agent) {
                 Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().interpolation(.high)
                     .frame(width: 22, height: 22).offset(x: 4, y: 3)
             }
         }
         .frame(width: 48, height: 48, alignment: .topLeading)
         .accessibilityHidden(true)
+    }
+
+    /// The agent's desktop app, when it has one and it is installed (Claude).
+    static let desktopApps = ["claude": "com.anthropic.claudefordesktop"]
+    static func appURL(_ agent: String) -> URL? {
+        desktopApps[agent].flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
     }
 }
 
@@ -1368,7 +1561,7 @@ struct InstallDetailsWell: View {
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.borderless)
-            .help(copied ? TL("install.copied") : T("settings.kit.copy"))
+            .help(copied ? AL("install.copied") : T("settings.kit.copy"))
             .accessibilityLabel(T("settings.kit.copy"))
             .padding(5)
         }
@@ -1417,4 +1610,153 @@ struct AgentDrop: DropDelegate {
 func shortVersion(_ v: String) -> String {
     if let r = v.range(of: #"\d+\.\d+(\.\d+)?"#, options: .regularExpression) { return String(v[r]) }
     return String(v.prefix(16))
+}
+
+/// Other Agent… — any agent Blurt has no entry for, set up by hand: the skill folder (Copy, Open Folder, Save as
+/// .zip…), the blurt MCP server as the common `mcpServers` JSON and as a command with its arguments (agents.py manual:
+/// real absolute paths), a prompt the user pastes so their agent sets itself up, Test (waits for an MCP client to
+/// start the server: $BLURT_HOME/run/mcp-clients.json), and a name to keep it in the list (agents.py custom).
+struct ManualAgentSheet: View {
+    @ObservedObject var m: AgentsModel
+    var close: () -> Void
+    @State private var info: AgentManual?
+    @State private var error: String?
+    @State private var copied: String?
+    @State private var testing = false
+    @State private var testOK = false
+    @State private var name = ""
+    @State private var saved = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(AL("agents.manual.title")).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text(AL("agents.manual.lead")).font(.system(size: 12)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let i = info {
+                // the quick way first: the agent sets itself up from one prompt
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(AL("agents.manual.prompt")).font(.system(size: 12, weight: .medium))
+                    Text(i.prompt).font(.system(size: 12)).foregroundStyle(.secondary).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(copied == "prompt" ? AL("agents.request.copied") : AL("agents.manual.copy_prompt")) { copy(i.prompt, "prompt") }
+                }
+                Divider()
+                block(AL("agents.manual.skill"), mono: i.skill, copyKey: "skill") {
+                    Button(AL("agents.manual.open")) { NSWorkspace.shared.open(URL(fileURLWithPath: i.skill)) }
+                    Button(AL("agents.manual.zip")) { saveZip(i.skill) }
+                }
+                block(AL("agents.manual.mcp"), mono: i.mcpJSON, copyKey: "json") { EmptyView() }
+                HStack(alignment: .top, spacing: 12) {
+                    block(AL("agents.manual.command"), mono: i.command, copyKey: "command") { EmptyView() }
+                    block(AL("agents.manual.args"), mono: i.args.joined(separator: " "), copyKey: "args") { EmptyView() }
+                }
+                Divider()
+                Text(AL("agents.manual.test.help")).font(.system(size: 12)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    Button(AL("agents.manual.test")) { Task { await test() } }.disabled(testing)
+                    if testing {
+                        BrandSpinnerView(size: 10, label: AL("agents.manual.waiting"))
+                        Text(AL("agents.manual.waiting")).font(.system(size: 12)).foregroundStyle(.secondary)
+                    } else if testOK {
+                        Label(AL("agents.manual.connected"), systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 12)).foregroundStyle(Color.brandOk)
+                    }
+                    Spacer(minLength: 0)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        TextField(AL("agents.manual.name"), text: $name, prompt: Text(AL("agents.manual.name.placeholder")))
+                            .textFieldStyle(.roundedBorder).frame(width: 200)
+                            .accessibilityLabel(AL("agents.manual.name"))
+                        Button(AL("agents.manual.save")) { Task { await save() } }
+                            .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || saved)
+                        if saved { Image(systemName: "checkmark").foregroundStyle(Color.brandOk).accessibilityHidden(true) }
+                        Spacer(minLength: 0)
+                    }
+                    Text(AL("agents.manual.name.help")).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            } else if let e = error {
+                Text(e).font(.system(size: 12)).foregroundStyle(Color.brandErr).fixedSize(horizontal: false, vertical: true)
+            } else {
+                BrandSpinnerView(size: 14, label: AL("agents.state.checking"))
+            }
+            HStack {
+                Spacer()
+                Button(AL("common.done")) { testing = false; close() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+        .task {
+            do { info = try await Agents.shared.manual() } catch { self.error = peopleText(error, context: "agents manual") }
+        }
+    }
+
+    /// A titled value in mono, selectable, with Copy (and the block's own buttons).
+    func block<B: View>(_ title: String, mono: String, copyKey: String, @ViewBuilder buttons: () -> B) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 12, weight: .medium))
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(mono).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).fixedSize()
+                    .padding(8)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+            HStack(spacing: 8) {
+                Button(copied == copyKey ? AL("agents.request.copied") : AL("agents.copy")) { copy(mono, copyKey) }
+                buttons()
+            }
+            .controlSize(.small)
+        }
+    }
+
+    func copy(_ s: String, _ key: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(s, forType: .string)
+        copied = key
+        emit(["event": "agents_manual_copied", "what": key])
+    }
+
+    /// The skill folder as one .zip (for an agent that imports skills from a file: WorkBuddy's 技能 → 导入技能).
+    func saveZip(_ folder: String) {
+        let p = NSSavePanel()
+        p.nameFieldStringValue = "blurt.zip"
+        p.allowedContentTypes = [.zip]
+        guard p.runModal() == .OK, let dest = p.url else { return }
+        let src = URL(fileURLWithPath: folder)
+        // ditto keeps the folder itself at the top (blurt/SKILL.md), as skill imports expect
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent("blurt-skill-\(UUID().uuidString.prefix(6))/blurt")
+        try? FileManager.default.createDirectory(at: staging.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.copyItem(at: src, to: staging)
+        try? FileManager.default.removeItem(at: dest)
+        let r = ShellEnv.runCapture("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", staging.path, dest.path], env: nil, timeout: 60)
+        try? FileManager.default.removeItem(at: staging.deletingLastPathComponent())
+        emit(["event": "agents_manual_zip", "ok": r.status == 0])
+        if r.status == 0 { NSWorkspace.shared.activateFileViewerSelecting([dest]) }
+    }
+
+    /// Test: a client that starts the blurt server from now on (calls hello, or only starts it) — up to 3 minutes.
+    func test() async {
+        testing = true
+        testOK = false
+        let start = Date().timeIntervalSince1970
+        for _ in 0..<180 where testing {
+            if Agents.mcpClients().values.contains(where: { $0 >= start - 1 }) { testOK = true; break }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        testing = false
+        if testOK { Task { await m.load(login: false) } }
+        emit(["event": "agents_manual_test", "ok": testOK])
+    }
+
+    func save() async {
+        do {
+            _ = try await Agents.shared.addCustom(name.trimmingCharacters(in: .whitespaces))
+            saved = true
+            await m.load(login: false)
+        } catch { self.error = peopleText(error, context: "agents custom") }
+    }
 }

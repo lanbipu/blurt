@@ -9,8 +9,11 @@ import ScreenCaptureKit
 
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var picker: PickerController?
-    var rec: Recorder?
+    /// The recording under way. Its own shortcuts (Pause, Draw, Finish) are global keys only while it is.
+    var rec: Recorder? { didSet { if (rec == nil) != (oldValue == nil) { applyCapabilityHotkeys() } } }
     var countdownWin: NSWindow?
+    /// Ends a running countdown without starting the take (Finish or Discard pressed during it).
+    var countdownCancel: (() -> Void)?
     var statusItem: NSStatusItem?
     var busy = false                 // picking / counting down / recording
     var processing: [String] = []    // sessions being processed by an agent
@@ -30,6 +33,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var resident: Bool { opts.standalone }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        if resident {
+            // first: a hand edit gone wrong is said at launch, before a migration below writes to the file (its
+            // refused write made the backup unheard, and "12 shortcuts won't work" went up instead: dogfood 2026-11-21)
+            LaunchMessages.shared.start()   // at most one island message at launch: everything below posts through it
+            Config.shared.onUnreadable = { bak in DispatchQueue.main.async { App.configUnreadable(bak) } }
+            Config.shared.onWriteRefused = { key in DispatchQueue.main.async { App.configWriteRefused(key) } }
+            Config.shared.checkReadable()   // (defaults until fixed), not at the first write
+        }
         CloudSpeech.install()
         UVSetup.ensure(via: "launch")           // quietly, only when no usable uv is there (first-minute-speech.md)
         for sig in [SIGTERM, SIGINT] {
@@ -57,8 +68,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         installHotkeyHandler()
         hotkeyHandler = { [weak self] k in self?.hotkey(k) }
         Hotkeys.shared.resident = resident      // record / menu only in the menu-bar app
-        Hotkeys.shared.disabled = AppEnvironment.mainWindow == nil ? [.openMain] : []
-        Hotkeys.shared.apply()
+        applyCapabilityHotkeys()
+        if resident { CapabilityWatch.shared.start() }
         if resident {
             startResident()
             return
@@ -82,6 +93,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Which shortcuts are held now: none of a capability that is off (BlurtCore Capabilities.swift), and the
+    /// recording's own only while one runs. A recording started from the chat (not the menu-bar app) was asked for
+    /// by name: the switches are the menu-bar app's.
+    func applyCapabilityHotkeys() {
+        let hk = Hotkeys.shared
+        let off = resident ? Capability.off : []
+        hk.disabled = Capability.disabledHotkeys(off: off, recording: rec != nil).union(AppEnvironment.mainWindow == nil ? [.openMain] : [])
+        hk.standby = Capability.standbyHotkeys(recording: rec != nil)
+        hk.apply()
+    }
+
     func hotkey(_ k: HK) {
         switch k {
         case .pause: command("toggle")
@@ -95,13 +117,23 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .pickEsc: picker?.finish(false); ScreenTextCopy.shared.cancel()
         case .pickFull: picker?.fullScreen()
         case .pickLast: picker?.useLast()
-        case .voice, .project, .voiceEsc, .cards, .cardsEsc, .overviewEsc, .dictationEsc, .reformat, .text, .translateText, .translateEsc: captureHotkey(k)     // K7 (P5, SnapApp.swift)
+        case .voice, .project, .voiceEsc, .cards, .cardsEsc, .dictationEsc, .reformat, .text, .translateText, .translateEsc: captureHotkey(k)     // K7 (P5, SnapApp.swift)
         }
         // voice input started or stopped: the menu-bar Peep follows now, not at the idle timer's next tick
         if k == .voice || k == .voiceEsc { DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.refreshStatus() } }
     }
 
     func command(_ c: String) {
+        // Finish, Discard, Save Video Only or Start Over before the countdown has ended (its panel shows ⌥S): nothing
+        // was recorded, so the take just ends — no "Recording not saved" (no frames), and the countdown's timer can't
+        // start the stopped take afterwards. Start Over begins the countdown again (2026-11-27; Windows does the same,
+        // windows-parity/recording.md §3.8).
+        if ["stop", "discard", "videoonly", "restart"].contains(c), let cancel = countdownCancel, let r = rec {
+            cancel()
+            emit(["event": "countdown_cancelled", "by": c])
+            r.stop(discard: true, restart: c == "restart")
+            return
+        }
         switch c {
         case "stop":
             if let r = rec { r.stop() } else if let p = picker { p.finish(false) } else if !resident { sessionEnded(2, ["event": "cancelled"]) }
@@ -124,7 +156,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let p = PickerController()
         p.onDone = { [weak self] r in
             guard let self = self else { return }
-            unregisterHotkey(.pickEnter); unregisterHotkey(.pickEsc); unregisterHotkey(.pickFull); unregisterHotkey(.pickLast)
+            unregisterHotkey(.pickEnter); unregisterHotkey(.pickFull); unregisterHotkey(.pickLast)
+            if !ScreenTextCopy.shared.picking { unregisterHotkey(.pickEsc) }     // shared with ⌥C's crosshair
             self.picker = nil
             guard let r = r else { self.busy = false; sessionEnded(2, ["event": "cancelled"]); return }
             self.begin(r)
@@ -183,12 +216,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         emit(["event": "countdown", "n": left])
         NSSound(named: "Pop")?.play()
         var timer: Timer?
-        let go = {
-            guard !fired else { return }
-            fired = true                 // a short beat after hiding so the countdown never lands in frame 1
+        let close = { [weak self] in
+            fired = true
             timer?.invalidate()
             w.orderOut(nil)
             MenuGlyph.shared.countdown = false
+            self?.countdownCancel = nil
+            if self?.countdownWin === w { self?.countdownWin = nil }
+        }
+        countdownCancel = close
+        let go = {
+            guard !fired else { return }
+            close()                      // a short beat after hiding so the countdown never lands in frame 1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { then() }
         }
         v.onSkip = go
@@ -208,15 +247,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: menu-bar app
 
     func startResident() {
-        LaunchMessages.shared.start()   // at most one island message at launch: everything below posts through it
+        // (LaunchMessages and the config's checks started first thing: applicationDidFinishLaunching)
         for (name, active) in [(NSApplication.didBecomeActiveNotification, true), (NSApplication.didResignActiveNotification, false)] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in App.activeSince = active ? Date() : nil }
         }
         FilePrivacy.lockDown()          // Blurt's data is this account's alone (0700 / 0600)
-        Config.shared.onUnreadable = { bak in DispatchQueue.main.async { App.configUnreadable(bak) } }
-        Config.shared.onWriteRefused = { key in DispatchQueue.main.async { App.configWriteRefused(key) } }
-        Config.shared.checkReadable()   // a hand edit gone wrong: said at launch (defaults until fixed), not at the first write
-        ScreenTextCopy.migrateTranslateConfig()     // ⌥T's own translate settings, once (from dictation's)
+        // ⌥T's own translate settings, once (from dictation's) — never from defaults read off a file that doesn't parse
+        if Config.shared.readable { ScreenTextCopy.migrateTranslateConfig() }
         watchNetwork()
         ensureDefaultWorkspace()
         DispatchQueue.global().async { _ = agentEnvironment() }   // ask the login shell now, not when a recording ends
@@ -235,7 +272,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         item.menu = menu
         item.autosaveName = "blurt"
-        item.isVisible = true
+        item.isVisible = App.showsMenuBarIcon
         statusItem = item
         MenuGlyph.migrateSetting()
         MenuGlyph.shared.onFrame = { [weak self] img in
@@ -254,6 +291,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         startSnapMode()                 // the perch, a batch left from last time, test commands (SnapApp.swift)
         Dictation.shared.install()      // the dictation key (right ⌥ / Fn), history retention
+        RemoteServer.shared.install()   // the iPhone remote: listens once a phone is paired
+        RemoteBanner.start()            // while a device controls this Mac, a bar says which, with Disconnect
         // the setup assistant greets a first run itself: no second hello next to it
         let assisted = Onboarding.needed && ProcessInfo.processInfo.environment["BLURT_NO_ONBOARDING"] == nil
         MainActor.assumeIsolated { ModelDownloads.shared.resumeAtLaunch() }    // a download a quit or a crash cut short carries on
@@ -264,7 +303,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             postWelcome()
         } else {
             // a shortcut another app holds: the first line, and the way to change it (the reason is in Settings)
-            Hotkeys.shared.warnOnce { text in
+            let fnTaken = HotkeySettings.shared.dictationTaken && Capability.dictation.isOn ? 1 : 0
+            Hotkeys.shared.warnOnce(alsoTaken: fnTaken) { text in
                 var t = Island.Toast(text: text.components(separatedBy: "\n")[0], actionTitle: T("app.toast.change_shortcut")) {
                     AppEnvironment.settings?.show(pane: SettingsPane.shortcuts.rawValue)
                 }
@@ -275,7 +315,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // v1.0.5: the default shortcuts lost their ⇧ (⌥A, ⌥C, ⌥V…). Someone who used the ⌥⇧ ones is told once; a new
         // user never knew them
         if recordConfig()["hotkeys_v2"] == nil {
-            if recordConfig()["welcomed"] == nil || assisted {
+            // (it names ⌥A, ⌥C and ⌥V: only said while Cards and Screen Text are on, else just marked as told)
+            if recordConfig()["welcomed"] == nil || assisted || !Capability.cards.isOn || !Capability.screenText.isOn {
                 setRecordConfig("hotkeys_v2", true)
             } else {
                 var t = Island.Toast(text: T("app.toast.hotkeys_v2", hk(.snap), hk(.text), hk(.voice)),
@@ -304,15 +345,23 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// registered, and a shortcut that doesn't work named on the same line. Marked welcomed once it was seen.
     func postWelcome() {
         Task { @MainActor in
-            await DictationModels.shared.load()         // has dictation a speech model?
-            let d: WelcomeLine.Dictation = !Dictation.enabled ? .off : Dictation.shared.needsSetup ? .needsSetup
-                : DictationModels.shared.asrUnreadable ? .unknown : DictationModels.shared.dictationReady == false ? .noModel : .works
+            // only the keys of what is switched on (BlurtCore Capabilities, WelcomeLine): with Dictation off nothing of
+            // it is read or said
+            let off = Capability.off
+            if !off.contains(.dictation) { await DictationModels.shared.load() }         // has dictation a speech model?
+            // another Blurt has the key (a dev build next to the release): nothing to set up here — the key works
+            // there, and the conflicts below name it; a list that failed while online isn't "not set up" either
+            let models = DictationModels.shared
+            let d: WelcomeLine.Dictation = !Dictation.enabled ? .off : Dictation.shared.deferredTo != nil ? .works
+                : Dictation.shared.needsSetup ? .needsSetup
+                : models.asrUnreadable ? (models.asrFailure == .error ? .unreadable : .unknown)
+                : models.dictationReady == false ? .noModel : .works
             func working(_ a: HotAction) -> String? { Hotkeys.shared.state(a) == .ok ? hk(a) : nil }
             // counted as Settings → Shortcuts counts them: the dictation key another copy listens to is one of them
             let conflicts = Hotkeys.shared.conflicts.map { Hotkeys.shared.label($0) }
-                + (HotkeySettings.shared.dictationTaken ? [Dictation.keyShort.trimmingCharacters(in: .whitespaces)] : [])
+                + (HotkeySettings.shared.dictationTaken && !off.contains(.dictation) ? [Dictation.keyShort.trimmingCharacters(in: .whitespaces)] : [])
             let line = WelcomeLine.compose(dictation: d, dictationKey: Dictation.keyShort, snap: working(.snap),
-                                           record: working(.toggleRecord), conflicts: conflicts)
+                                           record: working(.toggleRecord), conflicts: conflicts, off: off)
             let text = Loc.format(Loc.string(line.key, table: "Main"), line.args)
             // one line, one button: with a more urgent button (turn dictation on, download its model) the shortcut
             // conflicts aren't squeezed in — those keys aren't advertised, and their own line comes at a later launch
@@ -325,6 +374,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 t = Island.Toast(text: text, actionTitle: T("app.toast.welcome_no_model.action")) { Dictation.getSpeechModel(from: "welcome") }
             case .setUpDictation?:
                 t = Island.Toast(text: text, actionTitle: T("app.toast.welcome_not_set_up.action")) { Onboarding.shared.show(step: 2) }
+            case .readModelsAgain?:
+                t = Island.Toast(text: text, actionTitle: T("app.toast.welcome_unreadable.action")) { Dictation.shared.refreshSpeechModels() }
+                t.icon = .warning
             case .changeShortcut?:
                 t = Island.Toast(text: text, actionTitle: T("app.toast.change_shortcut")) {
                     AppEnvironment.settings?.show(pane: SettingsPane.shortcuts.rawValue)
@@ -333,7 +385,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 t = Island.Toast(text: text, actionTitle: nil, action: nil)
             }
             t.seconds = 7
-            emit(["event": "welcome_line", "key": line.key, "dictation": "\(d)", "conflicts": line.conflicts])
+            emit(["event": "welcome_line", "key": line.key, "dictation": "\(d)", "conflicts": line.conflicts,
+                  "models_failure": models.asrFailure?.rawValue ?? NSNull(), "deferred_to": Dictation.shared.deferredTo.map { Int($0) } ?? NSNull()])
             LaunchMessages.shared.post(.welcome, t, shown: {
                 setRecordConfig("welcomed", true)
                 if saysConflicts { Hotkeys.shared.markWarned() }     // named here: no second line for them
@@ -390,6 +443,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard Config.shared.checkReadable() else { return }
             if Hotkeys.shared.reloadIfChanged() { emit(["event": "hotkeys_reloaded", "via": via, "taken": Hotkeys.shared.conflicts.map(\.rawValue)]) }
             Dictation.shared.reloadIfChanged()
+            CapabilityWatch.shared.look()          // a switch flipped in the file by hand, or by an agent
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in look("activate") }
         let t = Timer(timeInterval: 2, repeats: true) { _ in look("timer") }
@@ -499,7 +553,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         App.terminating = true
         guard resident else { return }
         stopOrganisers()
-        Housekeeping.atQuit()
         MainActor.assumeIsolated { ModelDownloads.shared.atQuit() }   // the setup ends now; the next launch carries on
         Hotkeys.shared.unpublish()
         let f = blurtHome.appendingPathComponent("app.json")
@@ -561,6 +614,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func startRecording(useLast: Bool) {
+        // ⌥C's crosshair is up: one screen picker at a time (as ⌥C refuses while the area picker is up)
+        if ScreenTextCopy.shared.picking { emit(["event": "record_refused", "why": "text_picker"]); return }
         if NoteBubble.shared.isOpen { NoteBubble.shared.commit() }
         guard !busy else { return }
         MissingFolder.warnIfCurrentMissing(recording: true)     // its folder is gone: this one goes to Unassigned
@@ -649,21 +704,57 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             snapper.takeEnded {}
             savedVideoOnly(dir, duration: dur)
         } else if autoProcess {
-            // its ⌥A snaps' words first (a few seconds at most): the run reads them with the rest
-            snapper.takeEnded { [weak self] in self?.process(dir, project: project?.id) }
-            // where its items go, how long that usually takes here, and the way to put them elsewhere (Refile)
-            Refile.offerRecording(dir, project: project?.id, usual: OrganizeProgress.usual(video: dur))
+            // an agent to organize it is checked before anything is said (the check was warmed when the take began):
+            // none usable → saved, not organized, and what to do about it; no job
+            let usual = OrganizeProgress.usual(video: dur)
+            agentUsable { [weak self] ok in
+                guard let self = self else { return }
+                guard ok else {
+                    snapper.takeEnded {}
+                    return Refile.savedNotOrganized(dir)
+                }
+                // its ⌥A snaps' words first (a few seconds at most): the run reads them with the rest
+                snapper.takeEnded { [weak self] in self?.process(dir, project: project?.id) }
+                // where its items go, how long that usually takes here, and the way to put them elsewhere (Refile)
+                Refile.offerRecording(dir, project: project?.id, usual: usual)
+            }
         } else if island.started {
             snapper.takeEnded {}
-            // the take's end already said "✓ 0:42" in place of the dot (RecordingDone): no second moment for one take
-            if !RecordingDone.saidRecently {
-                island.doneMoment(T("app.ear.saved", Island.clock(dur)), lead: .record, toast: T("app.toast.saved", Island.clock(dur)))
-            }
+            // Keep the Video Only: saved, with the way to it (the take's end said "✓ 0:42" in the ears already)
+            var t = Island.Toast(text: T("app.toast.saved", Island.clock(dur)), actionTitle: T("app.record.show_in_finder")) { App.revealVideo(dir) }
+            t.icon = .check
+            t.key = "record-saved"
+            t.seconds = 8
+            island.toast(t)
         } else {
             snapper.takeEnded {}
             toast(T("app.toast.saved", Island.clock(dur)), icon: .check)
         }
         refreshStatus()
+    }
+
+    /// Is an agent usable to organize in the background? The cached answer when one was usable a moment ago (no wait
+    /// at a take's end), else a check of every agent that wasn't ready. Tests: BLURT_TEST_AGENTS=none|ready; a stubbed
+    /// process (BLURT_TEST_PROCESS) counts as ready.
+    func agentUsable(_ then: @escaping (Bool) -> Void) {
+        let env = ProcessInfo.processInfo.environment
+        if env["BLURT_TEST_COMMANDS"] == "1", let t = env["BLURT_TEST_AGENTS"] { return then(t != "none") }
+        if env["BLURT_TEST_PROCESS"] != nil { return then(true) }
+        let hub = AgentHub.shared
+        let order = hub.order()
+        if order.contains(where: { hub.cached($0.id)?.state.usable == true }) { return then(true) }
+        hub.check(order, recheck: true) { st in then(st.contains { $0.state.usable }) }
+    }
+
+    /// A take's video selected in the Finder (tests: the event says what would be shown).
+    static func revealVideo(_ dir: URL) {
+        let video = dir.appendingPathComponent("recording.mp4")
+        let target = FileManager.default.fileExists(atPath: video.path) ? video : dir
+        if ProcessInfo.processInfo.environment["BLURT_TEST_COMMANDS"] == "1" {
+            emit(["event": "reveal_in_finder", "path": target.path])
+        } else {
+            RevealInFinder.show([target])
+        }
     }
 
     /// Save Video Only (BA-66): the take is kept and not organized; its video is shown in the Finder, to send to
@@ -677,7 +768,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if ProcessInfo.processInfo.environment["BLURT_TEST_COMMANDS"] == "1" {
                 emit(["event": "reveal_in_finder", "path": video.path])
             } else {
-                NSWorkspace.shared.activateFileViewerSelecting([video])
+                RevealInFinder.show([video])
             }
         }
         reveal()
@@ -849,7 +940,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             title = badge.count > 0
                 ? NSAttributedString(string: Loc.number(badge.count), attributes: [
                     .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
-                    .foregroundColor: badge.urgent ? BrandColor.attn : NSColor.labelColor])
+                    .foregroundColor: NSColor.labelColor])
                 : NSAttributedString(string: "")
             tip = badge.tooltip
             ax = badge.count > 0 ? T("app.status.ax_count", badge.tooltip) : T("app.name")
@@ -862,6 +953,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var shownTitle: NSAttributedString?
     private var shownAX: String?
+
+    /// Settings → General → "Show in menu bar" (app.menu_bar_icon, on by default; issue #32). Hidden, Blurt is still
+    /// reached by opening it again (Spotlight, Finder, the Dock: applicationShouldHandleReopen → the main window), the
+    /// menu's shortcut (popMenu, at the pointer) and the island. Takes effect at once and survives a relaunch.
+    static var showsMenuBarIcon: Bool { Config.shared["app.menu_bar_icon"] as? Bool ?? true }
+    func setMenuBarIcon(_ on: Bool) {
+        Config.shared.set("app.menu_bar_icon", on ? nil : false)
+        statusItem?.isVisible = on
+        emit(["event": "menu_bar_icon", "show": on])
+    }
 
     static let recordingImage = BlurtIcon.recordFill.image(size: 11, color: BrandColor.rec)
     static let pausedImage = BlurtIcon.pauseFill.image(size: 11, color: BrandColor.attn)
@@ -891,7 +992,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// out and the beak shut, 18 pt, a monochrome template image like every other menu-bar icon: macOS tints it for light,
     /// dark and highlighted bars, with pixels drawn for @1x and @2x. MenuGlyph moves it.
     static func makeMenuIcon() -> NSImage {
-        let img = MenuGlyph.shared.frame(.idle, 0) ?? BlurtIcon.blurt.image(size: 18)
+        let img = MenuGlyph.shared.frame(.idle, 0) ?? MenuGlyph.fallback(18)
         img.isTemplate = true
         img.accessibilityDescription = T("app.name")
         return img
@@ -940,7 +1041,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if #available(macOS 14.4, *) { d.subtitle = T("dictation.menu.set_up.subtitle") }
             menu.addItem(.separator())
         case .getModel?:
-            let size = MainActor.assumeIsolated { dm.dictationJob.map { modelSize($0.sizeMB) } }
+            let size = MainActor.assumeIsolated { dm.offerJob.map { modelSize($0.sizeMB) } }
             let d = add(T("dictation.menu.get_model"), #selector(mDictationGetModel))
             d.image = App.warningImage
             if #available(macOS 14.4, *) {
@@ -972,9 +1073,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // what waits for you (Open Blurt with the inbox's counts as its badge and subtitle, the cards, Recently Dragged
         // Out, Dictation History, running jobs), where new captures go, then the app (Settings, updates; Quit apart).
         // After-recording, the agent order, countdown, system audio, open at login, shortcuts and help live in Settings.
-        let record = add(T("app.menu.record"), #selector(mStart))
+        // …and only of the capabilities that are on (BlurtCore Capabilities.swift): one that is off has no row here
+        let recording = Capability.recording.isOn
+        let record = recording ? add(T("app.menu.record"), #selector(mStart)) : NSMenuItem()
         record.showHotkey(.toggleRecord)
-        if lastRegionFromConfig() != nil {
+        if recording, lastRegionFromConfig() != nil {
             // ⌥ turns the row into "Record the Last Area". AppKit only folds an alternate into the row above when both
             // have the same key equivalent, so it shares the record key and differs in the modifiers (⌥ alone).
             let last = add(T("app.menu.record_last"), #selector(mStartLast))
@@ -984,20 +1087,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             last.isAlternate = true
         }
         addSnapMenuItems(menu, recording: false)
-        menu.addItem(.separator())
+        if menu.items.last?.isSeparatorItem == false { menu.addItem(.separator()) }
 
         // what waits for you, and what is running — each opens the main window there (nothing opens by itself). One
         // row opens Blurt: with new items or items to verify it opens the inbox, the new count as its badge and the
         // verify count under it ("6 to verify") — never a second row that opens the same window.
         if AppEnvironment.mainWindow != nil {
             let badge = MenuBadge.shared
-            let waiting = badge.new > 0 || badge.verify > 0
+            let waiting = recording && (badge.new > 0 || badge.verify > 0)
             let open = add(T("app.menu.open"), waiting ? #selector(mOpenInbox) : #selector(mOpenMain))
             open.showHotkey(.openMain)
             open.image = App.menuSymbol("macwindow")
             if #available(macOS 14.4, *) {
-                if badge.new > 0 { open.badge = NSMenuItemBadge(string: T("main.inbox.new", badge.new)) }     // the window's own words ("9 new"), not the system's
-                if badge.verify > 0 { open.subtitle = T("main.inbox.verify", badge.verify) }
+                if waiting, badge.new > 0 { open.badge = NSMenuItemBadge(string: T("main.inbox.new", badge.new)) }     // the window's own words ("9 new"), not the system's
+                if waiting, badge.verify > 0 { open.subtitle = T("main.inbox.verify", badge.verify) }
             } else if waiting {
                 // (macOS 13–14.3: no subtitle) the counts in the title, as the window's subtitle says them
                 let counts = (badge.new > 0 ? [T("main.inbox.new", badge.new)] : []) + (badge.verify > 0 ? [T("main.inbox.verify", badge.verify)] : [])
@@ -1005,10 +1108,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         addWaitingMenuItems(menu)
-        if AppEnvironment.mainWindow != nil {
+        if AppEnvironment.mainWindow != nil, recording {
             for j in JobStore.shared.active.prefix(5) {
                 let i = add("\(JobLook.title(j)) · \(JobLook.status(j))", #selector(mOpenJob(_:)), obj: j.id)
-                i.image = App.menuSymbol(j.agent?.status == .waitingInput ? "exclamationmark.bubble" : JobLook.symbol(j))
+                i.image = App.menuSymbol(JobLook.symbol(j))
             }
         }
         menu.addItem(.separator())
@@ -1016,9 +1119,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // the current project (K2): where new captures go — the user's pick (recently used first), or none. The row
         // is the project itself (its folder, or Unassigned's tray) under a small "Project" heading; Unassigned leads
         // its submenu, then the projects, then the two ways to more.
+        // (the projects are where items are filed: with Recording off there are none, and no section here)
         let store = ProjectStore.shared
         let current = store.current
         let pItem: NSMenuItem
+        if recording {
         if #available(macOS 14.0, *) {
             menu.addItem(NSMenuItem.sectionHeader(title: T("app.menu.project_header")))
             pItem = NSMenuItem(title: current?.name ?? T("project.inbox"), action: nil, keyEquivalent: "")
@@ -1034,9 +1139,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         none.image = IslandGlyph.place(nil, size: 16)    // Unassigned, as the island and the sidebar (the tray is the Inbox)
         if !store.projects.isEmpty { pMenu.addItem(.separator()) }
         for p in store.projects.prefix(12) {
-            let i = add(p.name, #selector(mUseProject(_:)), to: pMenu, obj: p.id, on: store.currentID == p.id)
+            let i = add(ProjectLook.menuTitle(p.name), #selector(mUseProject(_:)), to: pMenu, obj: p.id, on: store.currentID == p.id)
             i.image = IslandGlyph.place(p, size: 16)
-            i.toolTip = (p.path.path as NSString).abbreviatingWithTildeInPath
+            i.toolTip = ProjectLook.menuTip(p)
         }
         pMenu.addItem(.separator())
         add(Loc.t("capture.menu.switch_project", table: "Capture"), #selector(mSwitchProject), to: pMenu).showHotkey(.project)
@@ -1045,6 +1150,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pItem.submenu = pMenu
         menu.addItem(pItem)
         menu.addItem(.separator())
+        }
 
         // without the Settings window (a stripped-down build) the shortcuts window is the only place left for ⌘,
         if AppEnvironment.settings != nil { add(T("menu.settings"), #selector(mSettings), key: ",") }
@@ -1071,6 +1177,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "mVideoOnly": "film", "mRestart": "arrow.counterclockwise", "mDiscard": "trash", "mSnap": "camera.viewfinder", "mVoice": "mic",
             "mText": "text.viewfinder", "mTranslate": "translate",
             "mLiveCaption": "captions.bubble", "mDictationHistory": "text.bubble", "mShowCards": "rectangle.stack",
+            "mCopyLastDictation": "doc.on.doc", "mPhone": "laptopcomputer.and.iphone",
             "mOpenMain": "macwindow", "mOpenInbox": "tray", "mSettings": "gearshape",
             "mShortcuts": "keyboard", "checkForUpdates:": "arrow.down.circle", "mQuit": "power",
             "mSwitchProject": "arrow.left.arrow.right", "mOpenFolder": "folder.badge.plus",

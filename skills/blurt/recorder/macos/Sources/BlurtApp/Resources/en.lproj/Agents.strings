@@ -1,0 +1,191 @@
+/* Agents table: Settings → Agents (the list, Organizing, the details and install sheets), the "to verify" notification, agent names. */
+
+/* Shared verbs */
+"agents.effort" = "Effort";
+"agents.effort.default" = "Agent’s default effort";
+"agents.effort.high" = "High";
+"agents.effort.low" = "Low";
+"agents.effort.max" = "Maximum";
+"agents.effort.medium" = "Medium";
+"agents.effort.xhigh" = "Extra high";
+"agents.processing.cards" = "Organizing cards";
+"agents.processing.cards.help" = "Organizes snaps and voice notes, and fills in item details.";
+"agents.processing.cheapest" = "Cheapest model";
+"agents.processing.cheapest_named" = "Cheapest model (%@)";
+"agents.processing.default" = "Agent’s default model";
+"agents.processing.default_named" = "Agent’s default model (%@)";
+"agents.processing.recording" = "Organizing recordings";
+"agents.processing.recording.help" = "Organizes recordings.";
+"common.cancel" = "Cancel";
+"common.done" = "Done";
+
+"agent.you" = "You";
+
+/* An item reached "to verify" (Peep says so in the island) */
+"verify.by" = "%@ marked it as fixed";
+"verify.by.wontfix" = "%@ suggests not doing it";
+"verify.by.none" = "%@ finished it";
+"verify.notification" = "Ready to verify: %@";
+
+/* Settings → Agents */
+"agents.check_again" = "Check Again";
+"agents.drag" = "Drag to reorder";
+"agents.install" = "Connect…";
+"agents.test" = "Test";
+"agents.test.help" = "Sends a one-line prompt to check it runs (uses a few tokens)";
+"agents.test.no_command" = "No command-line mode";
+"agents.test.ok" = "Works — replied in %@ s";
+"agents.test.timeout" = "Timed out";
+"agents.codex_trust" = "Codex trusts the projects it has worked in.";
+"agents.state.ready" = "Signed in";
+"agents.state.not_installed" = "Not installed";
+"agents.state.manual" = "Installed";
+"agents.state.installed" = "Installed";
+"agents.state.unchecked" = "Can’t check sign-in";
+"agents.state.unchecked.help" = "Sign-in is checked the first time it’s used.";
+"agents.state.manual.help" = "To use Blurt in %@, click Connect….";
+"agents.state.chat" = "Organizes in chat";
+"agents.state.chat.help" = "Say “Process my Blurt recordings” in %@ to organize recordings.";
+"agents.request" = "Process my Blurt recordings";
+"agents.request.copy" = "Copy";
+"agents.request.copied" = "Copied";
+"agents.move_up" = "Move Up";
+"agents.connected.help" = "Connected. It can find, read and update items.";
+"agents.not_connected.help" = "Not connected. Click Connect… to see what will change.";
+"agents.ask.header" = "Ask your agent";
+"agents.ask.footer" = "Agents can read your items in Blurt.";
+"agents.ask.copy" = "Copy";
+
+/* Install sheet */
+"install.title" = "Connect Blurt to %@";
+"install.title.applied" = "Blurt is connected to %@";
+"install.title.failed" = "Couldn’t fully connect to %@";
+"install.title.nothing" = "Blurt is already in %@";
+"install.benefit" = "%@ will be able to find, read and update your Blurt items.";
+"install.benefit.applied" = "%@ can now find, read and update your Blurt items.";
+"install.benefit.nothing" = "%@ can already find, read and update your Blurt items.";
+"install.benefit.failed" = "Some steps weren’t completed. The steps you need to do are marked below.";
+"install.footnote" = "Changes are made when you click Connect.";
+"install.next" = "Takes effect in new %@ sessions.";
+"install.confirm" = "Connect";
+"install.working" = "Connecting…";
+"install.details" = "Details";
+"install.copied" = "Copied";
+"install.group.in_place" = "Already set up";
+"install.row.add.skill" = "Add the Blurt skill";
+"install.row.add.mcp" = "Add the Blurt MCP server";
+"install.row.added.skill" = "Added the Blurt skill";
+"install.row.added.mcp" = "Added the Blurt MCP server";
+"install.row.failed.skill" = "Couldn’t add the Blurt skill";
+"install.row.failed.mcp" = "Couldn’t add the Blurt MCP server";
+"install.row.failed.detail" = "%@ reported an error. See Details for the command that was run.";
+"install.row.about.skill" = "%@ can work on Blurt items in every project";
+"install.row.about.mcp" = "Lets %@ read your items and report progress, in every project";
+"install.row.add.approve" = "Allow reading and marking items without asking";
+"install.row.added.approve" = "Allowed reading and marking items without asking";
+"install.row.in_place.approve" = "Reads and marks items without asking";
+"install.row.about.approve" = "%@ can mark, read and search your items without asking. Anything else still asks first.";
+"install.row.in_place.skill" = "Blurt skill";
+"install.row.in_place.mcp" = "Blurt MCP server";
+"install.row.exists" = "Already installed";
+"install.row.other_copy" = "Already installed, from %@";
+"install.row.conflict.title" = "Blurt skill not added";
+"install.row.conflict" = "%@ is a different skill with the same name. Rename or remove it, then connect again.";
+"install.row.manual.skill" = "Add the Blurt skill yourself";
+"install.row.manual.mcp" = "Add the Blurt MCP server yourself";
+"install.row.manual.none" = "This can’t be changed here. See %@’s documentation.";
+"agents.install.help" = "Install the Blurt skill and MCP in this agent";
+"agents.state.checking" = "Checking…";
+"agents.state.unknown" = "Installed · can’t check sign-in";
+"agents.state.configured" = "Installed · can’t check sign-in";
+"agents.state.logged_out" = "Not signed in";
+
+/* Install and test errors in words */
+"install.error" = "A settings file can’t be read, so nothing was changed.";
+"install.error.path" = "The format of %@ isn’t recognized, so it wasn’t changed.";
+"agents.test.failed" = "%@ didn’t pass the test. Run it in a terminal and check that it answers.";
+
+/* Settings → Agents (v0.9 redesign) */
+"agents.lead" = "Blurt uses the first agent that works, from the top.";
+"agents.in_use" = "In use";
+"agents.use" = "Use %@";
+"agents.use.on.help" = "When this is on, it can organize recordings and cards.";
+"agents.use.off.help" = "When this is off, it doesn’t organize recordings and cards.";
+"agents.sign_in" = "Sign In…";
+"agents.install_cli" = "Install…";
+"agents.get_app" = "Get %@…";
+"agents.more.named" = "More for %@";
+"agents.connect.menu" = "Connect Skill and MCP…";
+"agents.connected.menu" = "Skill and MCP Connected";
+"agents.move_down" = "Move Down";
+"agents.fix.sign_in_title" = "Sign in to %@";
+"agents.fix.install_title" = "Install %@";
+"agents.fix.run" = "Run this in a terminal:";
+"agents.fix.site" = "Download it from its site:";
+"agents.fix.then" = "Then come back and check again.";
+"agents.details.version" = "Version %@";
+"agents.details.model" = "Model";
+"agents.details.no_models" = "Choose a model in this agent’s settings.";
+"agents.details.models.note" = "Higher effort is slower and uses more tokens.";
+"agents.details.skill" = "Skill and MCP";
+"agents.details.connected" = "Connected";
+"agents.details.test" = "Test run";
+"agents.ask.line" = "Your agent can send items anywhere with its own tools, like Slack or Linear.";
+"agents.ask.examples" = "Examples…";
+"agents.ask.1" = "Bundle the checkout issues and post them to #web in Slack";
+"agents.ask.2" = "File this project’s to-do issues in Linear, with their screenshots";
+"agents.ask.3" = "Fix BA-12, then mark it for me to verify";
+"agents.details" = "Details…";
+"agents.missing" = "Not installed";
+"agents.organize.header" = "Background Organizing";
+"agents.organize.recording" = "Recordings";
+"agents.organize.cards" = "Snaps and voice notes";
+"agents.organize.footer" = "Higher effort is slower and uses more tokens.";
+"agents.organize.own" = "Set separately: %@";
+"agents.organize.follow" = "Same as all agents (%@)";
+"agents.organize.follow_plain" = "Same as all agents";
+"agents.organize.inherit" = "Default (%@)";
+"agents.organize.inherit.default" = "Agent’s default";
+"agents.organize.inherit.cheapest" = "Cheapest";
+"agents.details.more" = "Connection";
+
+/* Settings → Agents: section headings */
+"agents.header" = "Agents";
+
+/* Settings → Agents, v1.0.26: who organizes recordings, using Blurt in your agent, by hand, dragging cards */
+"agents.status.organizing" = "Recordings are organized by %@";
+"agents.status.none" = "Background organizing isn’t set up. Recordings are saved; say “Process my Blurt recordings” in a connected agent.";
+"agents.status.off" = "Recordings are saved, not organized.";
+"agents.use.header" = "Use Blurt in Your Agent";
+"agents.use.footer" = "Once connected, say “Process my Blurt recordings” in your agent.";
+"agents.conn.connected" = "Connected · used %@";
+"agents.conn.linked" = "Added · not used yet";
+"agents.conn.found" = "Not connected";
+"agents.conn.missing" = "Not installed";
+"agents.conn.anyway" = "Connect Anyway…";
+"agents.other" = "Other Agent…";
+"agents.other.detail" = "Set up by hand";
+"agents.manual.title" = "Other Agent";
+"agents.manual.lead" = "Add these to your agent’s settings, or copy the prompt and let the agent install them.";
+"agents.manual.skill" = "Blurt Skill";
+"agents.manual.open" = "Open Folder";
+"agents.manual.zip" = "Save as .zip…";
+"agents.manual.mcp" = "Blurt MCP Server";
+"agents.manual.command" = "Command";
+"agents.manual.args" = "Arguments";
+"agents.manual.prompt" = "Let Your Agent Install It";
+"agents.manual.copy_prompt" = "Copy Prompt";
+"agents.manual.test" = "Test";
+"agents.manual.waiting" = "Waiting for the agent to connect…";
+"agents.manual.connected" = "Connected · just now";
+"agents.manual.name" = "Name";
+"agents.manual.test.help" = "After your agent sets it up, click Test to check the connection.";
+"agents.manual.name.placeholder" = "e.g. Windsurf";
+"agents.manual.name.help" = "Shown in the list above.";
+"install.after" = "One more step: %@";
+"agents.manual.save" = "Add to List";
+"agents.organize.none" = "Needs a command-line agent such as Claude Code or Codex.";
+"agents.drop.header" = "Dragging Cards";
+"agents.drop.line" = "Cards dragged into %@ include the picture’s path and the note.";
+"agents.drop.edit" = "Edit…";
+"agents.copy" = "Copy";

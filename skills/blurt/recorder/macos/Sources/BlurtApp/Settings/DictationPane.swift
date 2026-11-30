@@ -5,14 +5,17 @@
 //   Dictation   on / off (the master: everything under it dims when off; the listener and when the key was last heard
 //               in another app are its tooltip) · Shortcut: the key, with Fn's "Use Fn only for dictation" in its
 //               menu · Start and stop: tap or hold / tap / hold (Esc and the voice note in its tooltip) · Double-tap to
-//               send · Microphone: Automatic / this Mac's / the default input · the start sound
+//               send · Structured / Translate trigger: double-tap (default) or single tap, both keys from one choice,
+//               a footnote saying what the gesture is · Microphone: Automatic / this Mac's / the default input · the
+//               start sound
 //   Style and words  Style: Verbatim (no polish) / Light / Structured / Auto (DictationStyleChoice: the polish key
 //               and the styles' default) · By kind of app: per category, apps set on their own, list suggestions,
 //               learning and the polish time limit folded under it (unfolded when a search lands in it) · Names and
 //               terms: Manage… (the Dictation page's Words tab), with reading the context and learning in its menu ·
 //               Translate: Chinese ↔ English / into English / into Chinese (⌘ while talking turns it on), whether the
 //               cloud model translates, the apps where every take is translated (DictationTranslating.swift)
-//   History and models  History: Open History…, with how long it is kept, the audio and Clear History… in its menu ·
+//   History and models  History: Clear History… (asking in a sheet) and Open History… · Keep dictations for: a
+//               popup (a shorter period asks before it deletes, in the same sheet) · the audio ·
 //               Models: the names in use, or what isn't on this Mac yet, in plain words — and always the one way on,
 //               a link to Settings → Speech, which chooses them and owns the one Download (DictationModels.swift)
 //   Advanced    folded at the foot (open while it is on): Show the Dictation Lab (record.dictation.lab), for developers
@@ -28,6 +31,7 @@ final class DictationSettings: ObservableObject {
     @Published var key = Dictation.key
     @Published var mode = Dictation.mode
     @Published var doubleTap = Dictation.doubleTapSend
+    @Published var modifierTap = Dictation.modifierTap
     @Published var timeout = Dictation.polishTimeout
     @Published var retention = Dictation.retentionDays
     @Published var keepAudio = Dictation.keepAudio
@@ -105,6 +109,8 @@ final class DictationSettings: ObservableObject {
     }
     func setStartSound(_ v: Bool) { startSound = v; save("sounds", v ? nil : false) }
     func setStopSound(_ v: Bool) { stopSound = v; save("stop_sound", v ? true : nil) }
+    @Published var onlyMyVoice = Dictation.onlyMyVoice
+    func setOnlyMyVoice(_ v: Bool) { onlyMyVoice = v; save("only_my_voice", v ? true : nil) }
     @Published var cancelKey = Dictation.cancelKey
     func setCancelKey(_ k: Dictation.CancelKey) { cancelKey = k; save("cancel_key", k == .esc ? nil : k.rawValue) }
 
@@ -119,11 +125,32 @@ final class DictationSettings: ObservableObject {
     func setKey(_ v: DictationTrigger.Key) { key = v; save("key", v.rawValue); refresh() }
     func setMode(_ v: DictationTrigger.Mode) { mode = v; save("mode", v.rawValue) }
     func setDoubleTap(_ v: Bool) { doubleTap = v; save("double_tap_send", v ? nil : false) }
+    /// ⇧ / ⌘ alone: double tap (the default) or single tap, both keys from one choice
+    func setModifierTap(_ v: DictationTrigger.ModifierTap) { modifierTap = v; save("modifier_tap", v == DictationTrigger.shippedModifierTap ? nil : v.rawValue) }
     func setFnCapture(_ v: Bool) { fnCapture = v; save("fn_capture", v ? nil : false); refresh() }
     func setTimeout(_ s: Double) { timeout = s; save("polish_timeout_ms", Int(s * 1000) == 3000 ? nil : Int(s * 1000)) }
+    /// The retention popup: a shorter period, or Don't keep, that would delete saved dictations asks first ("Delete 12
+    /// dictations?", Cancel the default) — before, the choice deleted them at once while Clear History… asked (the
+    /// founder, 2026-11-21). A longer one, or one that deletes nothing, applies at once.
+    func chooseRetention(_ d: Int) {
+        guard d != retention else { return }
+        let n = d < retention || d == 0 ? DictationHistory.shared.wouldPrune(days: d) : 0
+        guard n > 0, question == nil else { return setRetention(d) }
+        emit(["event": "dictation_retention_ask", "days": d, "count": n])
+        ask(DictationQuestion(title: TP("dictation.history.shorten.title", n),
+                              message: Self.paragraph(d == 0 ? T("dictation.history.shorten.off")
+                                                      : T("dictation.history.shorten.days", T("dictation.history.days", d)),
+                                                      T("dictation.history.clear.undo")),
+                              confirm: T("dictation.history.shorten.confirm"))) { [weak self] yes in
+            emit(["event": "dictation_retention", "days": d, "deleted": yes ? n : 0, "answer": yes ? "delete" : "cancel"])
+            if yes { self?.setRetention(d) } else { self?.objectWillChange.send() }      // the popup shows the old period again
+        }
+    }
+
     func setRetention(_ d: Int) {
         retention = d
         save("retention_days", d == 30 ? nil : d)
+        DictationHistory.shared.keepNothing = d == 0
         DispatchQueue.global(qos: .utility).async { DictationHistory.shared.prune(days: d) }
     }
     func setKeepAudio(_ v: Bool) { keepAudio = v; save("keep_audio", v ? nil : false) }
@@ -190,58 +217,341 @@ final class DictationSettings: ObservableObject {
         return h.load().filter { e in e.audio.map { fm.fileExists(atPath: h.resolve($0).path) } ?? false }.count
     }
 
-    /// The clear question while it shows: one at a time.
-    private(set) var asking: NSAlert?
-
-    /// Clear History…: an alert sheet on the Settings window, like System Settings' own — the app icon, the question,
-    /// what goes (the count; the recordings only when some are kept) and that it can't be undone, on its own line.
-    /// Cancel is the default (↩ and Esc both keep the history); Clear History is the red one and has to be clicked.
+    /// Clear History…: a sheet on the Settings window — the app icon, the question, then in one
+    /// short paragraph what goes (the count; the recordings only when some are kept) and that it can't be undone.
+    /// Cancel is the default (↩ and Esc both keep the history); Clear History has to be clicked.
     func askClear() {
         refresh()
         let n = historyCount
-        guard n > 0, asking == nil else { return }
+        guard n > 0, question == nil else { return }
         let audio = savedRecordings()
-        let a = NSAlert()
-        a.alertStyle = .warning
-        a.icon = NSApp.applicationIconImage
-        a.messageText = T("dictation.history.clear.title")
-        a.informativeText = TP(audio > 0 ? "dictation.history.clear.message_audio" : "dictation.history.clear.message", n)
-            + "\n" + T("dictation.history.clear.undo")
-        let cancel = a.addButton(withTitle: T("dictation.cancel"))       // first: the default (↩, drawn filled)
-        cancel.keyEquivalent = "\r"
-        let clear = a.addButton(withTitle: T("dictation.history.clear.confirm"))
-        clear.keyEquivalent = ""
-        // the system's quiet red (its own capsule; macOS 26 ignores a title colour or tint on alert buttons): next to
-        // the filled Cancel it never stands out (system.md: a destructive button is never the one that does)
-        clear.hasDestructiveAction = true
-        asking = a
         emit(["event": "dictation_clear_ask", "count": n, "recordings": audio])
-        // Esc answers Cancel as well: NSAlert gives Esc only to a Cancel that isn't also the ↩ default
-        let esc = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak a] e in
-            guard e.keyCode == 53, let a = a, e.window === a.window else { return e }
-            a.buttons.first?.performClick(nil)
+        ask(DictationQuestion(title: T("dictation.history.clear.title"),
+                              message: Self.paragraph(TP(audio > 0 ? "dictation.history.clear.message_audio" : "dictation.history.clear.message", n),
+                                                      T("dictation.history.clear.undo")),
+                              confirm: T("dictation.history.clear.confirm"))) { [weak self] yes in
+            emit(["event": "dictation_clear", "cleared": yes])
+            if yes { self?.clearHistory() }
+        }
+    }
+
+    // MARK: the page's one question at a time (DictationQuestionSheet)
+
+    /// The question showing (Clear History…, a shorter period), as a sheet on the Settings window.
+    @Published var question: DictationQuestion?
+    private var answered: ((Bool) -> Void)?
+    private var keys: Any?
+
+    /// Two sentences as one paragraph: a space between them in English, none in Chinese.
+    static func paragraph(_ a: String, _ b: String) -> String { a + (Loc.isChinese ? "" : " ") + b }
+
+    func ask(_ q: DictationQuestion, then: @escaping (Bool) -> Void) {
+        answered = then
+        question = q
+        // ↩ and Esc both answer Cancel, wherever the focus is in the sheet (a SwiftUI button takes only one of the two)
+        keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard [36, 53, 76].contains(e.keyCode), e.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+                  e.window?.sheetParent is SettingsWindow, let self = self, self.question != nil else { return e }
+            self.answer(false)
             return nil
         }
-        let done: (NSApplication.ModalResponse) -> Void = { [weak self] r in
-            if let m = esc { NSEvent.removeMonitor(m) }
-            guard let self = self else { return }
-            self.asking = nil
-            let yes = r == .alertSecondButtonReturn
-            emit(["event": "dictation_clear", "cleared": yes])
-            if yes { self.clearHistory() }
+    }
+
+    /// The answer, once: the sheet closes and the asker hears yes (the destructive button) or no (Cancel, ↩, Esc, or
+    /// the sheet closed any other way).
+    func answer(_ yes: Bool) {
+        if let k = keys { NSEvent.removeMonitor(k); keys = nil }
+        let then = answered
+        answered = nil
+        question = nil
+        then?(yes)
+    }
+}
+
+/// What a DictationQuestionSheet asks: the question, one short paragraph (what goes, that it can't be undone) and
+/// the destructive button's title.
+struct DictationQuestion: Identifiable {
+    let id = UUID()
+    var title: String
+    var message: String
+    var confirm: String
+}
+
+/// A question before something is deleted, as the island's Discard asks it (system.md §3.4): the app icon, the question
+/// in 15 pt semibold, one 12 pt secondary paragraph; Cancel on the right is the one filled default (the light accent,
+/// white title, ↩), the destructive answer left of it a plain button with its title in `err` — never the one that
+/// stands out.
+struct DictationQuestionSheet: View {
+    var q: DictationQuestion
+    var answer: (Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 14) {
+                Image(nsImage: NSApp.applicationIconImage ?? NSImage()).resizable().interpolation(.high)
+                    .frame(width: 48, height: 48)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(q.title).font(.system(size: 15, weight: .semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(q.message).font(.system(size: 12)).foregroundStyle(.secondary)
+                        .lineSpacing(1)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.top, 3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button { answer(true) } label: { Text(q.confirm).foregroundStyle(Color.brandErr) }
+                // white on the light accent in both appearances (≥ 4.5 : 1; the dark accent is 3.19 : 1, §9)
+                Button(T("dictation.cancel")) { answer(false) }
+                    .buttonStyle(.borderedProminent).tint(Color.settingsDefault)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .controlSize(.regular)
+            .padding(.top, 20)
         }
+        // the sheet's corners are round and wide (macOS 26): the buttons keep clear of them
+        .padding(.horizontal, 24).padding(.top, 22).padding(.bottom, 20)
+        .frame(width: 400)
         // test screenshots taken in the background: the sheet drawn as the user sees it, Cancel filled as the default
-        if SettingsTestKeyLook.on { SettingsTestKeyLook.apply(to: a.window) }
-        if let w = NSApp.windows.first(where: { $0 is SettingsWindow && $0.isVisible }) {
-            a.beginSheetModal(for: w, completionHandler: done)
-        } else { done(a.runModal()) }
+        .modifier(TestKeyLook(on: SettingsTestKeyLook.on))
+    }
+}
+
+/// Only my voice (issue #26, docs/design/voiceprint.md): the voice profile behind the switch. It is set up by reading a
+/// passage aloud (VoiceprintSheet), with the microphone dictation uses; the speech tools learn it (transcribe.py
+/// `voiceprint enroll`, the CLI — it may download the ~28 MB model, which the warm server never waits for) and it keeps
+/// learning from dictation. The switch only turns on with a profile in place. The profile stays on this Mac
+/// ($BLURT_HOME/voiceprint.json); the passage's recording is deleted once it is learned.
+@MainActor
+final class VoiceprintModel: ObservableObject {
+    enum Phase: Equatable { case idle, starting, recording, saving }
+    @Published var phase: Phase = .idle
+    @Published var enrolled = false
+    /// a profile an older voice model made: it can't be used until the passage is read again
+    @Published var stale = false
+    @Published var modelReady = false
+    /// the model is being downloaded (the sheet opened without it)
+    @Published var downloading = false
+    /// how much of the passage has been heard (0…1), for the sheet
+    @Published var progress: Double = 0
+    /// a failure to say in the sheet (already localized)
+    @Published var failed: String?
+    private var voice: NoteVoice?
+    private var ticker: Timer?
+    private var prepared: Task<Void, Never>?
+    /// the passage's recording (deleted once the speech tools have it)
+    static let wavURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("blurt-voiceprint.wav")
+    /// seconds of speech that make a good profile (the whole passage, read at an ordinary pace: ~15 s of audio); 6 is
+    /// about the least the speech tools accept; a minute ends the take whatever was said. Learning from dictation does
+    /// the rest, so a longer take isn't needed (nor harmful: its 5 s windows are averaged)
+    static let enough = 12.0, least = 6.0
+
+    var canFinish: Bool { phase == .recording && progress * Self.enough >= Self.least }
+
+    func refresh() {
+        request(["cmd": "vp_status"], cli: ["voiceprint", "status"], timeout: 30) { [weak self] r in
+            guard let self, let r, r["ok"] as? Bool == true else { return }
+            apply(r)
+        }
+    }
+
+    private func apply(_ r: [String: Any]) {
+        enrolled = r["enrolled"] as? Bool ?? false
+        stale = r["stale"] as? Bool ?? false
+        modelReady = r["model_ready"] as? Bool ?? false
+        // a profile deleted elsewhere (or never made): the switch can't stay on
+        if !enrolled, Dictation.onlyMyVoice { Config.shared.set("record.dictation.only_my_voice", nil) }
+    }
+
+    /// The sheet opened: the model comes down while the passage is read.
+    func prepare() {
+        failed = nil
+        guard !modelReady, prepared == nil else { return }
+        downloading = true
+        prepared = Task { [weak self] in
+            let r = try? await ScriptRunner.shared.json("transcribe.py", ["voiceprint", "prepare"], timeout: 600)
+            guard let self else { return }
+            downloading = false
+            prepared = nil
+            if let r, r["ok"] as? Bool == true { apply(r) } else if phase != .saving { failed = T("dictation.voiceprint.network") }
+        }
+    }
+
+    func start() {
+        failed = nil
+        progress = 0
+        let url = Self.wavURL
+        try? FileManager.default.removeItem(at: url)
+        let v = NoteVoice(url: url)
+        v.builtInMic = Dictation.useBuiltInMic          // the microphone dictation uses
+        v.silenceToEnd = .infinity                      // Done ends the take, not a pause between sentences
+        v.noSpeechTimeout = 8                           // …but a take nobody reads into ends itself
+        v.maxLength = 60
+        v.onEnd = { [weak self] e in Task { @MainActor in
+            guard let self, self.phase == .recording || self.phase == .starting else { return }
+            if e == .maxed { self.finish() } else { self.stopRecording(); self.failed = T("dictation.voiceprint.too_short") }
+        } }
+        phase = .starting
+        v.start { [weak self] ok in Task { @MainActor in
+            guard let self, self.phase == .starting else { return }
+            if ok { self.phase = .recording } else { self.stopRecording(); self.failed = T("dictation.voiceprint.mic_failed") }
+        } }
+        voice = v
+        ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in Task { @MainActor in
+            guard let self, let v = self.voice, self.phase == .recording else { return }
+            self.progress = min(1, v.speechSeconds / Self.enough)
+            // the passage is read (or the reader stopped after enough of it): no need to tap Done
+            if self.progress >= 1 || (self.canFinish && v.quietSeconds >= 2.5) { self.finish() }
+        } }
+    }
+
+    func cancel() {
+        stopRecording()
+        try? FileManager.default.removeItem(at: Self.wavURL)
+    }
+
+    private func stopRecording() {
+        ticker?.invalidate(); ticker = nil
+        voice?.stop(keep: false); voice = nil
+        phase = .idle
+    }
+
+    /// The passage is read: stop the microphone, learn the voice. `done` runs once it is learned.
+    var learned: (() -> Void)?
+    func finish() {
+        guard phase == .recording else { return }
+        ticker?.invalidate(); ticker = nil
+        let v = voice
+        voice = nil
+        v?.stop(keep: true)
+        phase = .saving
+        Task { [weak self] in
+            await self?.prepared?.value                 // one download at a time
+            let r = try? await ScriptRunner.shared.json("transcribe.py", ["voiceprint", "enroll", Self.wavURL.path], timeout: 600)
+            try? FileManager.default.removeItem(at: Self.wavURL)
+            guard let self else { return }
+            phase = .idle
+            guard let r, r["ok"] as? Bool == true else {
+                let code = (r?["code"] as? String) ?? "error"
+                failed = code == "too_short" ? T("dictation.voiceprint.too_short")
+                    : code == "network" || code == "model_missing" ? T("dictation.voiceprint.network")
+                    : T("dictation.voiceprint.failed", code)
+                return
+            }
+            apply(r)
+            emit(["event": "voiceprint_enrolled", "takes": r["takes"] ?? 0, "audio_s": r["audio_seconds"] ?? 0])
+            learned?()
+        }
+    }
+
+    func forget() {
+        request(["cmd": "vp_clear"], cli: ["voiceprint", "clear"], timeout: 15) { [weak self] r in
+            guard let self, let r, r["ok"] as? Bool == true else { return }
+            apply(r)
+        }
+    }
+
+    /// The warm speech server when one runs (no process start), else the CLI. The answer lands on the main actor;
+    /// nil = the tools couldn't run at all.
+    private func request(_ req: [String: Any], cli: [String], timeout: Double, done: @escaping @MainActor ([String: Any]?) -> Void) {
+        Task.detached {
+            var answer = WarmServer.running("asr-serve") ? WarmServer.call("asr-serve", req, timeout: timeout) : nil
+            if answer == nil { answer = try? await ScriptRunner.shared.json("transcribe.py", cli, timeout: timeout) }
+            await done(answer)
+        }
+    }
+}
+
+/// Reading the passage: the text, the microphone's level, how much has been heard; the model downloads meanwhile.
+struct VoiceprintSheet: View {
+    @ObservedObject var vp: VoiceprintModel
+    var close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(T("dictation.voiceprint.title")).font(.system(size: 15, weight: .semibold))
+            Text(T("dictation.voiceprint.read")).font(.system(size: 12)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(T("dictation.voiceprint.passage"))
+                .font(.system(size: 14)).lineSpacing(4)
+                .foregroundStyle(vp.phase == .recording ? Color.primary : Color.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .quaternaryLabelColor).opacity(0.5)))
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Image(systemName: vp.phase == .recording ? "mic.fill" : "mic")
+                    .foregroundStyle(vp.phase == .recording ? Color.brandAccent : Color.secondary)
+                    .frame(width: 14)
+                PassageBar(value: vp.progress).frame(height: 6)
+            }
+            Text(status).font(.system(size: 12))
+                .foregroundStyle(vp.failed != nil ? Color.brandAttnInk : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Text(T("dictation.voiceprint.private")).font(.system(size: 11)).foregroundStyle(.tertiary)
+                Spacer()
+                Button(T("dictation.voiceprint.cancel")) { vp.cancel(); close() }.keyboardShortcut(.cancelAction)
+                    .disabled(vp.phase == .saving)
+                switch vp.phase {
+                case .idle:
+                    Button(T("dictation.voiceprint.start")) { vp.start() }.keyboardShortcut(.defaultAction)
+                case .starting, .recording:
+                    Button(T("dictation.voiceprint.done")) { vp.finish() }.keyboardShortcut(.defaultAction)
+                        .disabled(!vp.canFinish)
+                case .saving:
+                    BrandSpinnerView().frame(width: 60)
+                }
+            }
+            .padding(.top, 4)
+        }
+        .padding(20)
+        .frame(width: 460)
+        .onAppear { vp.prepare() }
+        .onDisappear { if vp.phase != .saving { vp.cancel() } }
+    }
+
+    private var status: String {
+        if let f = vp.failed { return f }
+        switch vp.phase {
+        case .starting: return T("dictation.voiceprint.starting")
+        case .recording: return T("dictation.voiceprint.recording")
+        case .saving: return T(vp.downloading ? "dictation.voiceprint.downloading" : "dictation.voiceprint.saving", VoiceprintModel.modelMB)
+        case .idle: return vp.downloading ? T("dictation.voiceprint.downloading", VoiceprintModel.modelMB) : " "
+        }
+    }
+}
+
+extension VoiceprintModel {
+    /// the voice model's download size (transcribe.py VP_MB)
+    static let modelMB = 30
+}
+
+/// How much of the passage has been heard, in the brand accent (a native progress bar turns grey while the window
+/// isn't key — Settings shows without taking focus).
+private struct PassageBar: View {
+    var value: Double
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color(nsColor: .quaternaryLabelColor))
+                Capsule().fill(Color.brandAccent).frame(width: g.size.width * CGFloat(min(1, max(0, value))))
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: value)
     }
 }
 
 struct DictationPane: View {
-    /// tests: `dictation settings-scroll style|models|words|history|mic` (a screenshot of a row further down)
+    /// tests: `dictation settings-scroll style|models|words|history|mic|only_my_voice|voiceprint` (a screenshot of a row
+    /// further down; voiceprint: Only my voice's sheet)
     static let scrollRequest = Notification.Name("BlurtDictationPaneScroll")
     @StateObject var m = DictationSettings()
+    @StateObject var vp = VoiceprintModel()
+    @State var voiceSheet = false
     @StateObject var perms = Permissions()
     @ObservedObject var models = DictationModels.shared
     @ObservedObject var guide = PermissionGuide.shared
@@ -259,8 +569,14 @@ struct DictationPane: View {
             SettingsGroup("dictation.translation") { translateRows }
             SettingsGroup("dictation.data") {
                 historyRow
-                SettingToggle("dictation.keep_audio", isOn: Binding(get: { m.keepAudio }, set: { m.setKeepAudio($0) }),
-                              detail: T("dictation.history.keep_audio.detail.days", T("dictation.history.days", m.retention)))
+                // "Don't keep": nothing to keep the audio with — the switch shows off and can't be turned on
+                // one line under the title; the whole story (the text around the cursor, what Off does) is its tooltip
+                SettingToggle("dictation.keep_audio", isOn: Binding(get: { m.keepAudio && m.retention > 0 }, set: { m.setKeepAudio($0) }),
+                              detail: m.retention > 0 ? T("dictation.history.keep_audio.short", T("dictation.history.days", m.retention))
+                                  : T("dictation.history.keep_audio.short.off"),
+                              help: m.retention > 0 ? T("dictation.history.keep_audio.detail.days", T("dictation.history.days", m.retention))
+                                  : T("dictation.history.keep_audio.detail.off"))
+                    .disabled(m.retention == 0)
                 modelsRow
             }
 
@@ -276,6 +592,19 @@ struct DictationPane: View {
         .onReceive(NotificationCenter.default.publisher(for: DictationPane.scrollRequest)) { n in
             guard let id = n.object as? String else { return }
             if id == "style" { showByApp = true }
+            if id.hasPrefix("retention:"), let d = Int(id.dropFirst("retention:".count)) {   // tests: the popup's choice
+                nav.reveal("dictation.history_keep")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { m.chooseRetention(d) }
+                return
+            }
+            if id.hasPrefix("answer:") { m.answer(id == "answer:yes"); return }    // tests: `dictation clear click clear|cancel`
+            if id == "voiceprint-start" { vp.start(); return }     // tests: the sheet's Start Recording / Done
+            if id == "voiceprint-done" { vp.finish(); return }
+            if id == "voiceprint" {     // tests: `dictation settings-scroll voiceprint` — Only my voice's sheet
+                nav.reveal("dictation.only_my_voice")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { voiceSheet = true }
+                return
+            }
             if id == "clear" {      // tests: `dictation clear ask` — the History section in view, then the question
                 nav.reveal("dictation.history_saved")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { m.askClear() }
@@ -289,7 +618,11 @@ struct DictationPane: View {
             guard let id = r?.id else { return }
             if id == "dictation.by_app" || SettingsCatalog.entry(id)?.fold == "dictation.by_app" { showByApp = true }
         }
-        .onAppear { m.start(); perms.start() }
+        // Clear History…, a shorter period: the page's one question, as a sheet on the window
+        .sheet(item: Binding(get: { m.question }, set: { if $0 == nil, m.question != nil { m.answer(false) } })) { q in
+            DictationQuestionSheet(q: q) { m.answer($0) }
+        }
+        .onAppear { m.start(); perms.start(); vp.refresh() }
         .onDisappear { m.stop(); perms.stop() }
     }
 
@@ -317,15 +650,48 @@ struct DictationPane: View {
             }
             SettingToggle("dictation.double_tap", isOn: Binding(get: { m.doubleTap }, set: { m.setDoubleTap($0) }),
                           detail: T("dictation.settings.double_tap.key", Dictation.keyShort(m.key)), help: T("dictation.settings.double_tap.help"))
+            SettingRow("dictation.modifier_tap", detail: T("dictation.settings.modifier_tap.detail")) {
+                ChoicePopup(label: T("dictation.settings.modifier_tap"),
+                            choices: DictationTrigger.ModifierTap.allCases.map { ($0, T("dictation.mode.modifier.\($0.rawValue)")) },
+                            selection: Binding(get: { m.modifierTap }, set: { m.setModifierTap($0) }))
+            }
             SettingRow("dictation.mic") {
                 ChoicePopup(label: T("dictation.mic.section"),
                             choices: [(nil, T("dictation.mic.auto")), (true, T("dictation.mic.mac")), (false, T("dictation.mic.default"))],
                             selection: Binding(get: { m.micChoice }, set: { m.setMic($0) }))
             }
+            onlyMyVoiceRow
             SettingToggle("dictation.sounds", isOn: Binding(get: { m.startSound }, set: { m.setStartSound($0) }))
             SettingToggle("dictation.stop_sound", isOn: Binding(get: { m.stopSound }, set: { m.setStopSound($0) }))
         }
         .disabled(!m.enabled)
+    }
+
+    /// Only my voice: the switch, and beside it (once a voice is set up) Record Again / Delete. Turning it on without a
+    /// voice profile opens the passage to read; it turns on once the voice is learned.
+    @ViewBuilder var onlyMyVoiceRow: some View {
+        let label = T("dictation.only_my_voice")
+        SettingRow("dictation.only_my_voice",
+                   detail: T(vp.stale ? "dictation.only_my_voice.stale" : "dictation.only_my_voice.detail"),
+                   detailColor: vp.stale ? .brandAttnInk : nil) {
+            HStack(spacing: 6) {
+                RowMenu(label: T("dictation.voiceprint.more"), visible: vp.enrolled || vp.stale) {
+                    Button(T("dictation.voiceprint.again")) { voiceSheet = true }
+                    Button(T("dictation.voiceprint.delete"), role: .destructive) {
+                        m.setOnlyMyVoice(false)
+                        vp.forget()
+                    }
+                }
+                Toggle(label, isOn: Binding(get: { m.onlyMyVoice && vp.enrolled }, set: { on in
+                    if on && !vp.enrolled { voiceSheet = true } else { m.setOnlyMyVoice(on) }
+                }))
+                .labelsHidden().toggleStyle(BrandSwitchStyle(label: label))
+            }
+        }
+        .sheet(isPresented: $voiceSheet) {
+            VoiceprintSheet(vp: vp) { voiceSheet = false }
+                .onAppear { vp.learned = { m.setOnlyMyVoice(true); voiceSheet = false } }
+        }
     }
 
     /// The key's one line, only when there is something to say: another Fn dictation app running (attention), or
@@ -481,6 +847,10 @@ struct DictationPane: View {
                             selection: Binding(get: { m.styles.categories[c] }, set: { m.setStyle($0, for: c) }))
             }
         }
+        // the keys that change the style of one take, under the style rows (it was the time limit's description)
+        SettingsLine(padding: 8) {
+            Hint(hk(.reformat).isEmpty ? T("dictation.style.keys.no_hotkey") : T("dictation.style.keys", hk(.reformat)))
+        }
         if !m.styles.apps.isEmpty {
             SettingsLine(padding: 8) { Hint(T("dictation.style.apps")) }
             ForEach(m.styles.apps.keys.sorted(), id: \.self) { b in
@@ -498,8 +868,7 @@ struct DictationPane: View {
         }
         SettingToggle("dictation.suggest_lists", isOn: Binding(get: { m.suggestLists }, set: { m.setSuggestLists($0) }))
         SettingToggle("dictation.learn_styles", isOn: Binding(get: { m.learnStyles }, set: { m.setLearnStyles($0) }))
-        SettingRow("dictation.polish_timeout",
-                   detail: hk(.reformat).isEmpty ? T("dictation.style.keys.no_hotkey") : T("dictation.style.keys", hk(.reformat))) {
+        SettingRow("dictation.polish_timeout") {
             HStack(spacing: 6) {
                 Text(T("dictation.polish.seconds", seconds(m.timeout))).foregroundStyle(.secondary).monospacedDigit()
                 Stepper(T("dictation.polish.timeout"), value: Binding(get: { m.timeout }, set: { m.setTimeout($0) }), in: 1...10, step: 0.5)
@@ -526,23 +895,38 @@ struct DictationPane: View {
         }
     }
 
-    /// "9 saved · deleted after 30 days", Open History… — how long and the destructive Clear History… are in its
-    /// menu, never a button at rest; keeping the audio is the row under it.
-    var historyRow: some View {
-        SettingRow("dictation.history_saved", detail: T("dictation.history.summary", m.historyCount, T("dictation.history.days", m.retention)),
-                   hosts: ["dictation.history_keep"]) {
-            Menu {
-                SettingMenuPicker("dictation.history_keep", selection: Binding(get: { m.retention }, set: { m.setRetention($0) })) {
-                    ForEach([7, 30, 90, 365], id: \.self) { d in Text(T("dictation.history.days", d)).tag(d) }
-                }
-                Divider()
-                Button(T("dictation.history.clear"), role: .destructive) { m.askClear() }
+    /// "9 saved · deleted after 30 days" with Clear History… and Open History… side by side — both visible at rest (in a
+    /// menu, people looking for the history controls didn't find them; it asks first, in a sheet), and in the row's
+    /// context menu too. Then how long it is kept (or Don't keep, issue #36) as a visible popup — as Settings → Cards → History
+    /// (it was in Open History…'s menu, where people looking for it didn't find it). A period that would delete saved
+    /// dictations asks first (`chooseRetention`). Keeping the audio is the row under it.
+    @ViewBuilder var historyRow: some View {
+        SettingRow("dictation.history_saved", detail: m.retention == 0 ? T("dictation.history.summary.off")
+                       : T("dictation.history.summary", m.historyCount, T("dictation.history.days", m.retention))) {
+            HStack(spacing: 8) {
+                Button(T("dictation.history.clear")) { m.askClear() }
+                    .buttonStyle(SettingsOutlinedButtonStyle())
                     .disabled(m.historyCount == 0)
-            } label: {
-                Text(T("dictation.history.open"))
-            } primaryAction: { DictationHistoryWindow.shared.show() }
+                Button(T("dictation.history.open")) { DictationHistoryWindow.shared.show() }
+                    .buttonStyle(SettingsOutlinedButtonStyle())
+            }
             .fixedSize()
         }
+        .contextMenu {
+            Button(T("dictation.history.open")) { DictationHistoryWindow.shared.show() }
+            Divider()
+            historyItems
+        }
+        SettingRow("dictation.history_keep") {
+            ChoicePopup(label: T("dictation.history.keep"),
+                        choices: [7, 30, 90, 365].map { ($0, T("dictation.history.days", $0)) } + [(0, T("dictation.history.dont_keep"))],
+                        selection: Binding(get: { m.retention }, set: { m.chooseRetention($0) }), dividers: [4])
+        }
+    }
+
+    @ViewBuilder var historyItems: some View {
+        Button(T("dictation.history.clear"), role: .destructive) { m.askClear() }
+            .disabled(m.historyCount == 0)
     }
 
     // MARK: models (chosen in Settings → Speech)
@@ -568,15 +952,21 @@ struct DictationPane: View {
                     parts.append(T(asrHere || j.sizeMB <= 1 ? "dictation.models.small_missing" : "dictation.models.asr_missing"))
                 } else if jobs.contains(where: { $0.kind == .polish }) { parts.append(T("dictation.models.polish_missing")) }
                 let line = parts.joined(separator: " · ")
-                return line.prefix(1).uppercased(with: Loc.locale) + line.dropFirst()
-            case .ready: return modelNames
+                // the recogniser that is here has a measured wait even while polish's model is still to come
+                return DictationSpeedText.withMeasured(line.prefix(1).uppercased(with: Loc.locale) + line.dropFirst(),
+                                                       model: asrHere ? models.selectedASR?.id : nil)
+            case .ready: return DictationSpeedText.withMeasured(modelNames, model: models.selectedASR?.id)   // + this Mac's usual wait
             }
         }()
         return SettingRow("dictation.models", detail: detail) {
             switch s {
             case .loading: BrandSpinnerView()
-            case .missing: TextLinkButton(T("dictation.models.get_in_speech")) { SpeechPane.showDictationModels() }
-            case .coming, .ready: TextLinkButton(T("dictation.models.change")) { SpeechPane.showDictationModels() }
+            // a row's action is a bordered button, as Change… and Open History… two rows away; link ink is for links in
+            // running text (dogfood 2026-11-21)
+            case .missing: Button(T("dictation.models.get_in_speech")) { SpeechPane.showDictationModels() }
+                .buttonStyle(SettingsOutlinedButtonStyle())
+            case .coming, .ready: Button(T("dictation.models.change")) { SpeechPane.showDictationModels() }
+                .buttonStyle(SettingsOutlinedButtonStyle())
             }
         }
     }
@@ -588,7 +978,7 @@ struct DictationPane: View {
         let dl = ModelDownloads.shared
         let polish = m.style != .verbatim
         if models.asr == nil && models.polish == nil { return .loading }
-        let asrJob = models.dictationJob.flatMap { j in dl.queue.contains(j.id) ? j : nil }
+        let asrJob = models.queuedJob
             ?? dl.queue.pending.first { j in j.kind == .dictation && models.asr?.models.contains { $0.id == j.id } == true }
         if let j = asrJob ?? (polish ? dl.queue.pending.first { j in j.kind == .polish } : nil) { return .coming(j) }
         let missing = models.missingJobs(polish: polish)

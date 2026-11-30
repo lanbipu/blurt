@@ -45,19 +45,21 @@ describe("the item detail", () => {
     s.dispose();
   });
 
-  it("names agents from the doc, a desktop hand-off by its app, and never shows an id", async () => {
+  it("names agents from the doc, says a copied hand-off is with your agent, and never shows an id", async () => {
     const doc: ReviewDoc = {
       schema: 3,
-      agents: { claude: { name: "Claude Code", desktop: "Claude" }, opencode: { name: "OpenCode", desktop: null } },
+      agents: { claude: { name: "Claude Code" }, opencode: { name: "OpenCode" } },
       items: [
-        { id: "A-1", uid: "a1", kind: "issue", title: "x", state: "handed_off", work: { to: "session", agent: "opencode", job: "j-1" } },
-        { id: "A-2", uid: "a2", kind: "issue", title: "y", state: "handed_off", work: { to: "session", agent: "claude", job: "j-2" }, _work_runner: "desktop" },
+        { id: "A-1", uid: "a1", kind: "issue", title: "x", state: "handed_off", work: { to: "external", agent: null } },
+        // an item an old in-app session took: no session status, just its state
+        { id: "A-2", uid: "a2", kind: "issue", title: "y", state: "handed_off", work: { to: "session", agent: "claude", job: "j-2" } },
       ],
     };
     const s = new ReviewStore(host(doc), { lang: "zh" });
     await s.load();
-    expect(stateText(s, s.data.items[0])).toBe("已交给 OpenCode");
-    expect(stateText(s, s.data.items[1])).toBe("已交给 Claude 桌面端");
+    expect(stateText(s, s.data.items[0])).toBe("已交给 Agent");
+    expect(stateText(s, s.data.items[1])).toBe("已交给 Agent");
+    expect(agentName(s, "opencode")).toBe("OpenCode");
     expect(agentName(s, "zcode")).toBe("Agent");
     expect(agentName(s, null)).toBe("Agent");
     s.dispose();
@@ -90,16 +92,43 @@ describe("the item detail", () => {
     await s.load();
     expect(s.unreadable).toBe(true);
     const a = await render(s, <App store={s} onTheme={() => {}} />);
-    expect(a.el.textContent).toContain("读不出来");
+    expect(a.el.textContent).toContain("无法读取");
     expect(a.el.textContent).not.toContain("不在这里");
     a.done();
     s.dispose();
     const bad = new ReviewStore(host(() => { throw new Error("items.py load failed: exit 1: Traceback"); }), { lang: "zh" });
     await bad.load();
     const b = await render(bad, <App store={bad} onTheme={() => {}} />);
-    expect(b.el.textContent).toContain("事项没能加载");
+    expect(b.el.textContent).toContain("无法加载事项");
     expect(b.el.textContent).not.toMatch(/items\.py|Traceback|exit 1/);
     b.done();
     bad.dispose();
+  });
+});
+
+describe("the review page's focus view", () => {
+  it("shows a won't-do item as it is (with Reopen), never as an accepted Keep", async () => {
+    const doc: ReviewDoc = {
+      schema: 3,
+      items: [
+        { id: "IN-10", uid: "w1", kind: "issue", title: "Old idea", state: "wontfix" },
+        { id: "IN-11", uid: "n1", kind: "issue", title: "Fresh", state: "new" },
+      ],
+    };
+    const s = new ReviewStore(host(doc), { lang: "zh" });
+    await s.load();
+    const { Stage } = await import("../src/ui/Stage");
+    const { el, done } = await render(s, <Stage />);
+    const at = (uid: string) => act(() => s.go(s.data.items.findIndex((i) => i.uid === uid)));
+    await at("w1");
+    let keep = el.querySelector<HTMLButtonElement>("#keepBtn")!;
+    expect(keep.className).not.toMatch(/\bon\b/);
+    expect(keep.textContent).toContain("不做");
+    expect(keep.textContent).toContain("重新打开");
+    await at("n1");
+    keep = el.querySelector<HTMLButtonElement>("#keepBtn")!;
+    expect(keep.className).toContain("keep");
+    done();
+    s.dispose();
   });
 });

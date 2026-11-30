@@ -178,6 +178,23 @@ final class DictationHistoryTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: h.url, encoding: .utf8).contains("\"corrected\""))
     }
 
+    /// A shorter retention (or Don't keep) asks before it deletes: the count it asks about is what prune then deletes.
+    func testWouldPruneCountsWhatAShorterRetentionDeletes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dh-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let h = DictationHistory(url: dir.appendingPathComponent("history.jsonl"))
+        let now = Date()
+        h.append(entry("d-1", "today", now.timeIntervalSince1970 - 3600))
+        h.append(entry("d-10", "ten days", now.timeIntervalSince1970 - 10 * 86400))
+        h.append(entry("d-20", "twenty days", now.timeIntervalSince1970 - 20 * 86400))
+        XCTAssertEqual(h.wouldPrune(days: 30, now: now), 0)
+        XCTAssertEqual(h.wouldPrune(days: 7, now: now), 2)
+        XCTAssertEqual(h.wouldPrune(days: 0, now: now), 3)
+        XCTAssertEqual(h.load().count, 3)                                   // asking deletes nothing
+        XCTAssertEqual(h.prune(days: 7, now: now), 2)
+        XCTAssertEqual(h.load().map(\.id), ["d-1"])
+    }
+
     func testVocabularyFieldsSurvivePruneAndOldLinesStillRead() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dh-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -286,6 +303,22 @@ final class DictationHistoryTests: XCTestCase {
         // the next launch finds it kept: no second row
         h.prune(days: 30)
         XCTAssertEqual(h.load().count, 1)
+    }
+
+    /// Esc while listening keeps what was said for Retry (#54) — never when nothing was said, never for the double
+    /// tap's own cancel, never when the history keeps no recordings ("Don't keep", Keep Recordings off).
+    func testCancelKeepsWhatWasSaidOnlyWhereRecordingsAreKept() {
+        XCTAssertTrue(DictationHistory.keepsCancelled(heardSpeech: true, quietly: false, keepAudio: true, retentionDays: 30))
+        XCTAssertFalse(DictationHistory.keepsCancelled(heardSpeech: false, quietly: false, keepAudio: true, retentionDays: 30))
+        XCTAssertFalse(DictationHistory.keepsCancelled(heardSpeech: true, quietly: true, keepAudio: true, retentionDays: 30))
+        XCTAssertFalse(DictationHistory.keepsCancelled(heardSpeech: true, quietly: false, keepAudio: false, retentionDays: 30))
+        XCTAssertFalse(DictationHistory.keepsCancelled(heardSpeech: true, quietly: false, keepAudio: true, retentionDays: 0))
+        // the row it leaves is one awaiting Retry, like a failed take
+        let e = DictationEntry(id: "c", time: Date(), app: nil, bundle: nil, duration: 3, raw: "", polished: nil, text: "",
+                               model: nil, fellBack: false, reason: DictationHistory.cancelledReason, insert: "none",
+                               audio: "audio/c.wav")
+        XCTAssertTrue(DictationHistory.awaitsRetry(e))
+        XCTAssertTrue(DictationHistory.cancelledReason.hasPrefix("asr_failed"))
     }
 
     /// Dogfood: a 213 s take with one window fallen back was labelled "typed as spoken" although most was polished.

@@ -5,7 +5,7 @@
   • every key the Swift code looks up by name (T("…"), TP("…"), Loc.t / Loc.plural) is in its table, and every
     key-like literal anywhere in the code (a key held in a variable first) is in a table;
   • the .strings files parse the way Foundation reads them, and every plural has an "other" form;
-  • the shared words of K10 (kind.*, state.*, action.*, session.*, project.*, handoff.*) are all in Common.
+  • the shared words of K10 (kind.*, state.*, action.*, project.*, handoff.*) are all in Common.
 
   uv run --with pytest pytest tests/test_l10n.py -q
 """
@@ -26,11 +26,10 @@ STATES = ["new", "todo", "handed_off", "in_progress", "to_verify", "done", "wont
 ACTIONS = ["keep", "hand_off", "done", "send_back", "take_back", "reopen", "restore", "wontfix", "discard"]
 COMMON = ["kind.issue", "kind.idea", "kind.note", "kind.task", *[f"state.{s}" for s in STATES], "state.menu",
           "state.handed_off.session", "state.handed_off.external", *[f"action.{a}" for a in ACTIONS],
-          *[f"action.{a}.hint" for a in ACTIONS], "action.done.hint_verify", "session.running",
-          "session.waiting_input", "session.turn_done", "session.exited", "session.error", "project.inbox",
+          *[f"action.{a}.hint" for a in ACTIONS], "action.done.hint_verify", "project.inbox",
           "project.open_folder", "handoff.copy_instruction", "handoff.copy_full"]  # v0.9: no "auto" project, no auto-sort
-JOB_TYPES = ["record", "snap", "voice", "process", "route", "agent"]
-JOB_STEPS = ["capture", "finalize", "listen", "transcribe", "file", "prepare", "write", "frames", "route", "launch", "work", "finish"]
+JOB_TYPES = ["record", "snap", "voice", "process", "route"]  # no "agent": the in-app agent sessions are gone
+JOB_STEPS = ["capture", "finalize", "listen", "transcribe", "file", "prepare", "write", "frames", "route"]
 
 
 CALL = re.compile(r"\b(?:(TP?)|Loc\.(?:t|plural|string|has))\(")
@@ -104,7 +103,8 @@ def table_of(key: str) -> str:
     """Strings.swift's rule for T() / TP()."""
     head = key.split(".")[0]
     return "Main" if head in ("main", "menu", "app", "notify") else "Settings" if head in ("settings", "onboarding") \
-        else "Dictation" if head == "dictation" else "Common"
+        else "Dictation" if head == "dictation" else "Home" if head in ("home", "feature") else "Cards" if head == "cards" \
+        else "Phone" if head in ("phone", "viewer", "remote") else "Common"
 
 
 def keys(table: str, lang: str) -> dict:
@@ -133,17 +133,26 @@ def table_keys() -> dict:
 NOT_KEY_HEADS = {"list"}
 
 
+def settings_ids() -> set:
+    """The Settings catalog's row and section ids ("<pane>.<name>", e.g. "remote.relay.address"): ids, not keys — their
+    words are settings.<…> and settings.kw.<id> (SettingsCatalogTests checks those), so a pane named like a table's key
+    head (remote.*, the host's strings in Phone) doesn't make its ids read as keys."""
+    cat = (SOURCES / "BlurtCore" / "SettingsCatalog.swift").read_text(encoding="utf-8")
+    return set(re.findall(r'\b(?:row|sec)\("([a-z][a-z0-9_.]*)"', cat))
+
+
 def unknown_keys(sources: dict, have: dict) -> list:
     """Literals anywhere in `sources` that read like a key of our tables (a table's key head, three or more parts,
     written whole) but are missing from `have[lang]` — "file: key (lang)", sorted."""
     heads = {k.split(".")[0] for ks in have.values() for k in ks} - NOT_KEY_HEADS
+    ids = settings_ids()
     out = set()
     for name, code in sources.items():
         for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', code):
             s = m.group(1)
             if s.count(".") < 2 or s.split(".")[0] not in heads or not KEYISH.match(s) or "\\(" in s \
-                    or s.endswith((".", "_")):
-                continue        # not a key, or a glued piece (the scan above refuses those)
+                    or s.endswith((".", "_")) or s in ids:
+                continue        # not a key, or a glued piece (the scan above refuses those), or a setting's id
             out |= {f"{name}: {s} ({lang})" for lang in LANGS if s not in have[lang]}
     return sorted(out)
 
@@ -209,8 +218,6 @@ class Tables(unittest.TestCase):
             "Hotkeys.swift": {'"capture.keys.reserved\\(pick)"': ["capture.keys.reserved", "capture.keys.reserved_pick"],
                               '"capture.keys.reserved_menu\\(pick)"': ["capture.keys.reserved_menu",
                                                                        "capture.keys.reserved_menu_pick"]},
-            "SessionNotifier.swift": {'"notify.many.\\(kind)"': [f"notify.many.{s}" for s in
-                                                                 ("running", "waiting_input", "turn_done", "exited", "error")]},
             "ItemCells.swift": {'"kind.\\(k)"': common, '"state.\\(s)"': common},
             "StatusRing.swift": {'"state.\\(state)"': common},
             "StateMenu.swift": {'"action.\\(action).hint"': common, '"action.\\(action)"': common},

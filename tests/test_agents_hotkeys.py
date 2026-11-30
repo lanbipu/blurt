@@ -55,14 +55,6 @@ class Order(unittest.TestCase):
         self.assertEqual(d["run"], ["exec", "{prompt}"])
         self.assertEqual(d["status"]["args"], ["login", "status"])
 
-    def test_live_drafts_follow_the_same_order(self):
-        import live
-        with mock.patch.object(live.shutil, "which", side_effect=lambda n: f"/bin/{n}"):
-            self.assertEqual([a for a, _ in live.Drafter._agents({"agents": ["codex", "kimi", "claude"]})], ["codex", "claude"])
-            self.assertEqual([a for a, _ in live.Drafter._agents({"agents": ["codex"], "live_drafts_agent": "claude"})],
-                             ["claude", "codex"])
-            self.assertEqual([a for a, _ in live.Drafter._agents({})], ["claude", "codex"])
-
 
 class Login(unittest.TestCase):
     def setUp(self):
@@ -145,11 +137,11 @@ class Failures(unittest.TestCase):
         self.assertEqual(agents.classify(log), "network")
 
     def test_reason(self):
-        self.assertEqual(agents.failure_reason("auth", "Codex", "run `codex login`", "en"), "Codex's login has expired: run `codex login`")
-        self.assertIn("限流", agents.failure_reason("quota", "Codex", lang="zh"))
+        self.assertEqual(agents.failure_reason("auth", "Codex", "run `codex login`", "en"), "Codex's sign-in has expired: run `codex login`")
+        self.assertIn("额度", agents.failure_reason("quota", "Codex", lang="zh"))
         # an agent with no fix in its definition: never a sentence ending on a bare colon (dogfood-2 W25)
-        self.assertEqual(agents.failure_reason("auth", "FakeOrg", "", "zh"), "FakeOrg 登录失效了")
-        self.assertEqual(agents.failure_reason("auth", "FakeOrg", "", "en"), "FakeOrg's login has expired")
+        self.assertEqual(agents.failure_reason("auth", "FakeOrg", "", "zh"), "FakeOrg 的登录已失效")
+        self.assertEqual(agents.failure_reason("auth", "FakeOrg", "", "en"), "FakeOrg's sign-in has expired")
         self.assertEqual(agents.failure_reason(None, "Kimi Code", lang="en", code=3), "Kimi Code didn't finish (exit 3)")
 
 

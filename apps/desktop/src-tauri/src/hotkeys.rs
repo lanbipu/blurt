@@ -10,7 +10,9 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
@@ -18,10 +20,15 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut}
 
 use crate::settings;
 
-/// `_common.HOTKEY_ACTIONS` (K7 adds `voice` — a voice note — and `project` — the project switcher).
-pub const ACTIONS: [&str; 9] = ["record", "menu", "pause", "snap", "marker", "pen", "stop", "voice", "project"];
+/// `_common.HOTKEY_ACTIONS` (K7 adds `voice` — a voice note — and `project` — the project switcher; `text` / `translate`
+/// are Copy Text from Screen and its translation, the Mac's ⌥C / ⌥T). As on the Mac (1.0.7) there is no marker key — the
+/// snap key snaps without pausing while recording; `menu` opens the window (a tray menu can't
+/// be opened from a key), the Mac's "Open the Blurt window". docs/design/windows-parity/settings.md.
+/// `reformat`: reformat the last dictation (Verbatim → Light → Structured, with Undo; the Mac's ⌥L, Alt+Shift+L here).
+/// `pen` (recording.md §4.6): latches the recording pen on / off, the Mac's ⌥D — registered only while recording.
+pub const ACTIONS: [&str; 12] = ["record", "menu", "pause", "snap", "stop", "pen", "voice", "project", "cards", "text", "translate", "reformat"];
 /// Registered whenever the app runs; the others only while recording (they'd steal keys from other apps otherwise).
-pub const RESIDENT: [&str; 5] = ["record", "menu", "snap", "voice", "project"];
+pub const RESIDENT: [&str; 9] = ["record", "menu", "snap", "voice", "project", "cards", "text", "translate", "reformat"];
 
 fn default_key(a: &str) -> &'static str {
     match a {
@@ -33,6 +40,10 @@ fn default_key(a: &str) -> &'static str {
         "pen" => "D",
         "voice" => "V",
         "project" => "O",
+        "text" => "C",
+        "translate" => "T",
+        "cards" => "H",
+        "reformat" => "L",
         _ => "S",
     }
 }
@@ -303,6 +314,56 @@ pub struct Hotkeys {
     /// "plugin" | "portal" | "portal-pending" | "manual" (Wayland without portal)
     pub mode: Mutex<String>,
     recording: Mutex<bool>,
+    /// a shortcut field in Settings is recording keys: ours stand down so the keys reach it (the Mac's
+    /// `Hotkeys.shared.suspended`, HotkeySettings.swift); the count tells a stale resume from the current one
+    suspended: AtomicBool,
+    suspend_gen: AtomicU64,
+}
+
+static MAIN: OnceLock<std::thread::ThreadId> = OnceLock::new();
+/// The dictation key the GlobalShortcuts portal bound ("Menu", "Ctrl+Alt+Space"…) — Linux without `/dev/input`; None
+/// elsewhere, or before the portal answered. Settings shows it in place of the right-Alt choice.
+pub static DICTATE_LABEL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// GNOME's trigger description ("Press <Shift><Alt>c", "<Control><Alt>space", "Menu") as the app writes keys
+/// ("Shift+Alt+C", "Ctrl+Alt+Space", "Menu"). Anything it doesn't recognise stays as GNOME said it.
+pub fn pretty_trigger(s: &str) -> String {
+    let t = s.trim();
+    let t = t.strip_prefix("Press ").unwrap_or(t).trim();
+    let mut parts: Vec<String> = vec![];
+    let mut rest = t;
+    while let Some(r) = rest.strip_prefix('<') {
+        let Some(end) = r.find('>') else { return s.trim().to_string() };
+        parts.push(match r[..end].to_ascii_lowercase().as_str() {
+            "shift" => "Shift".into(),
+            "alt" | "mod1" => "Alt".into(),
+            "control" | "ctrl" | "primary" => "Ctrl".into(),
+            "super" | "meta" | "mod4" => "Super".into(),
+            other => other.to_string(),
+        });
+        rest = &r[end + 1..];
+    }
+    let key = rest.trim();
+    if key.is_empty() {
+        return s.trim().to_string();
+    }
+    let mut cs = key.chars();
+    let first = cs.next().unwrap();
+    parts.push(if key.chars().count() == 1 { key.to_uppercase() } else { first.to_uppercase().collect::<String>() + cs.as_str() });
+    parts.join("+")
+}
+
+pub fn dictate_label() -> Option<String> {
+    DICTATE_LABEL.lock().unwrap().clone()
+}
+
+/// Called once from setup (which runs on the main thread).
+pub fn mark_main_thread() {
+    let _ = MAIN.set(std::thread::current().id());
+}
+
+fn on_main() -> bool {
+    MAIN.get().is_none_or(|id| *id == std::thread::current().id())
 }
 
 /// Which action a pressed shortcut belongs to.
@@ -313,7 +374,31 @@ pub fn action_for(app: &AppHandle, sc: &Shortcut) -> Option<String> {
 }
 
 /// (Re)register for the current config and recording state. Returns the status rows.
+///
+/// Deadlock-free by construction: it always runs on the main thread (a call from another thread is handed over and
+/// waited for), so two applies never interleave and the plugin's register / unregister — which run their work on the
+/// main thread — never wait on it; and no Hotkeys lock is held across a plugin call or the emit (listeners run inline
+/// and read the rows: the tray, the island).
 pub fn apply(app: &AppHandle, recording: Option<bool>) -> Vec<Value> {
+    if !on_main() {
+        let (tx, rx) = mpsc::channel();
+        let h = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                let _ = tx.send(apply_here(&h, recording));
+            })
+            .is_ok()
+        {
+            if let Ok(rows) = rx.recv_timeout(Duration::from_secs(10)) {
+                return rows;
+            }
+        }
+        return rows(app);
+    }
+    apply_here(app, recording)
+}
+
+fn apply_here(app: &AppHandle, recording: Option<bool>) -> Vec<Value> {
     let h = app.state::<Hotkeys>();
     if let Some(r) = recording {
         *h.recording.lock().unwrap() = r;
@@ -321,19 +406,22 @@ pub fn apply(app: &AppHandle, recording: Option<bool>) -> Vec<Value> {
     let rec = *h.recording.lock().unwrap();
     let cfg = settings::read_config();
     let combos = from_config(&cfg);
+    // a capability that is off holds none of its keys (capabilities.rs): they go back to the other apps
+    let disabled = crate::capabilities::disabled_hotkeys(&crate::capabilities::off(&cfg), rec);
     let gs = app.global_shortcut();
     // drop what we hold, then register again in action order (the first of two duplicates wins)
-    {
-        let mut reg = h.registered.lock().unwrap();
-        for (_, s) in reg.drain() {
-            let _ = gs.unregister(s);
-        }
+    let held: Vec<Shortcut> = h.registered.lock().unwrap().drain().map(|(_, s)| s).collect();
+    for s in held {
+        let _ = gs.unregister(s);
     }
+    let suspended = h.suspended.load(Ordering::SeqCst);
     let wayland = is_wayland();
     if wayland && h.mode.lock().unwrap().is_empty() {
         *h.mode.lock().unwrap() = "portal-pending".into();
+        // the portal binds once per launch: an off capability's keys are left out then; one turned off later stays
+        // bound until the next launch, and `crate::dispatch` refuses it meanwhile
         #[cfg(target_os = "linux")]
-        portal::start(app.clone(), combos.clone());
+        portal::start(app.clone(), combos.iter().filter(|(a, _)| !disabled.contains(a)).cloned().collect());
     }
     if !wayland {
         *h.mode.lock().unwrap() = "plugin".into();
@@ -341,20 +429,27 @@ pub fn apply(app: &AppHandle, recording: Option<bool>) -> Vec<Value> {
     let mode = h.mode.lock().unwrap().clone();
     let mut seen: HashMap<String, &str> = HashMap::new();
     let mut rows = Vec::new();
-    let mut status = h.status.lock().unwrap();
+    // the status lock is taken only to store the rows at the end: registering may wait on the main thread, and the
+    // tray reads the rows there (hotkeys://changed → tray::menu → rows) — holding it across either deadlocks
+    let mut fresh: Vec<(String, Value)> = Vec::new();
     for (a, c) in &combos {
-        let active = RESIDENT.contains(a) || rec;
+        let off = disabled.contains(a);
+        let active = (RESIDENT.contains(a) || rec) && !off;
         let mut row = json!({"action": a, "active": active, "default": format!("opt+shift+{}", default_key(a))});
         let Some(c) = c else {
             row["result"] = json!("off");
             row["spec"] = json!("off");
             row["label"] = json!("");
+            fresh.push((a.to_string(), row.clone()));
             rows.push(row);
             continue;
         };
         row["spec"] = json!(c.spec());
         row["label"] = json!(c.label());
-        if let Some(first) = seen.get(&c.spec()) {
+        if off {
+            // its capability is off: not registered, its keys kept for when it is back (never a duplicate of another)
+            row["result"] = json!("disabled");
+        } else if let Some(first) = seen.get(&c.spec()) {
             row["result"] = json!("duplicate");
             row["of"] = json!(first);
         } else if let Some(name) = system_conflict(c) {
@@ -363,12 +458,14 @@ pub fn apply(app: &AppHandle, recording: Option<bool>) -> Vec<Value> {
             row["name"] = json!(name);
         } else {
             seen.insert(c.spec(), a);
-            if *a == "pen" {
-                row["result"] = json!("unsupported"); // the pen overlay is macOS-only for now (WP8 brings overlays)
-            } else if wayland {
+            if wayland {
                 row["result"] = json!(if mode == "portal" { "portal" } else if mode == "manual" { "manual" } else { "pending" });
             } else if !active {
                 row["result"] = json!("idle");
+            } else if suspended {
+                // standing down while a shortcut field records: shown as it was, registered again on resume
+                let was = h.status.lock().unwrap().get(*a).and_then(|r| r["result"].as_str().map(str::to_owned));
+                row["result"] = json!(was.filter(|r| r != "off" && r != "idle").unwrap_or_else(|| "ok".into()));
             } else {
                 match c.to_shortcut() {
                     Some(sc) if gs.register(sc).is_ok() => {
@@ -380,11 +477,65 @@ pub fn apply(app: &AppHandle, recording: Option<bool>) -> Vec<Value> {
                 }
             }
         }
-        status.insert(a.to_string(), row.clone());
+        fresh.push((a.to_string(), row.clone()));
         rows.push(row);
     }
+    // every action gets its current row, "off" included (a cleared key must not keep showing its old one)
+    *h.status.lock().unwrap() = fresh.into_iter().collect();
     let _ = app.emit("hotkeys://changed", json!(rows));
     rows
+}
+
+/// A key held for a moment, outside the user's shortcuts (the recording pen's Esc while it is latched): registered
+/// under `action` (dispatched like any hotkey) until called again with None. A re-`apply` drops it.
+pub fn transient(app: &AppHandle, action: &str, key: Option<&str>) {
+    let h = app.state::<Hotkeys>();
+    let gs = app.global_shortcut();
+    // never hold `registered` across a plugin call: those wait on the main thread, whose hotkey handler reads it
+    let old = h.registered.lock().unwrap().remove(action);
+    if let Some(old) = old {
+        let _ = gs.unregister(old);
+    }
+    if let Some(sc) = key.and_then(|k| Code::from_str(k).ok()).map(|c| Shortcut::new(None, c)) {
+        if gs.register(sc).is_ok() {
+            h.registered.lock().unwrap().insert(action.to_string(), sc);
+        }
+    }
+}
+
+/// A shortcut field in Settings starts (`on`) or stops recording keys. While it records, Blurt's own global hotkeys
+/// stand down, so pressing the key another action holds reaches the field (and the "Swap with …?" question) instead
+/// of firing it — the Mac's HotkeySettings. A field that never says it stopped (a crash, a reload) is resumed when
+/// the main window loses the keyboard or after a minute.
+pub fn suspend(app: &AppHandle, on: bool) {
+    let h = app.state::<Hotkeys>();
+    if h.suspended.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    let g = h.suspend_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    apply(app, None);
+    if on {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+            if app.state::<Hotkeys>().suspend_gen.load(Ordering::SeqCst) == g {
+                suspend(&app, false);
+            }
+        });
+    }
+}
+
+pub fn suspended(app: &AppHandle) -> bool {
+    app.state::<Hotkeys>().suspended.load(Ordering::SeqCst)
+}
+
+/// Every key back to its default in one write (Settings' Restore Defaults; the Mac's `restoreDefaults()`): set one
+/// at a time, a swapped pair refuses each other's default as a duplicate.
+pub fn reset(app: &AppHandle) -> Result<Vec<Value>, String> {
+    if settings::read_config().pointer("/record/hotkeys").is_some() {
+        settings::merge(json!({"record": {"hotkeys": null}}))?;
+    }
+    Ok(apply(app, None))
 }
 
 pub fn rows(app: &AppHandle) -> Vec<Value> {
@@ -465,11 +616,17 @@ pub fn fire(app: &AppHandle, action: &str) {
 }
 
 #[cfg(target_os = "linux")]
-mod portal {
+pub mod portal {
     use super::*;
     use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
     use ashpd::desktop::CreateSessionOptions;
     use futures_util::StreamExt;
+
+    /// shortcuts down now (the portal's auto-repeat sends Activated again and again while one is held)
+    static HELD: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    /// each shortcut's last release, on the portal's clock
+    static RELEASED: std::sync::Mutex<std::collections::BTreeMap<String, std::time::Duration>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
 
     fn describe(a: &str) -> &'static str {
         match a {
@@ -481,20 +638,47 @@ mod portal {
             "stop" => "Finish recording",
             "voice" => "Voice note",
             "project" => "Switch project",
-            _ => "Pen",
+            "dictate" => "Dictate (hold to talk, or tap to start and stop)",
+            "text" => "Copy text from the screen",
+            "translate" => "Translate text on the screen",
+            "reformat" => "Reformat the last dictation",
+            "cards" => "Show cards",
+            "pen" => "Pen",
+            // an action added later without a name here: its id, never another action's name
+            a => Box::leak(a.to_string().into_boxed_str()),
         }
+    }
+
+    /// Tells the portals which app this is (a host app has no Flatpak id): before any other portal call on the
+    /// connection, or the dialogs can't name Blurt and GNOME's shortcuts have no app to file under. Once per process.
+    pub async fn register_host_app() {
+        static DONE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        DONE.get_or_init(|| async {
+            if let Ok(id) = ashpd::AppID::try_from("dev.blurt.desktop") {
+                if let Err(e) = ashpd::register_host_app(id).await {
+                    eprintln!("blurt: portal registry: {e}");
+                }
+            }
+        })
+        .await;
     }
 
     pub fn start(app: AppHandle, combos: Vec<(&'static str, Option<Combo>)>) {
         tauri::async_runtime::spawn(async move {
             let res: Result<(), ashpd::Error> = async {
+                register_host_app().await;
                 let gs = GlobalShortcuts::new().await?;
                 let session = gs.create_session(CreateSessionOptions::default()).await?;
-                let triggers: Vec<(String, Option<String>)> = combos
+                let mut triggers: Vec<(String, Option<String>)> = combos
                     .iter()
                     .filter(|(a, _)| *a != "pen")
                     .map(|(a, c)| (a.to_string(), c.as_ref().map(Combo::xdg_trigger)))
                     .collect();
+                // the dictation key, when no keyboard can be read directly (dictation/keys_linux.rs)
+                #[cfg(dict)]
+                if !crate::dictation::keys::evdev_available() {
+                    triggers.push(("dictate".into(), Some(crate::dictation::keys::portal_trigger().into())));
+                }
                 let new: Vec<NewShortcut> = triggers
                     .iter()
                     .map(|(a, t)| NewShortcut::new(a.as_str(), describe(a)).preferred_trigger(t.as_deref()))
@@ -503,28 +687,59 @@ mod portal {
                 let labels: HashMap<String, String> =
                     bound.shortcuts().iter().map(|s| (s.id().to_string(), s.trigger_description().to_string())).collect();
                 *app.state::<Hotkeys>().mode.lock().unwrap() = "portal".into();
+                *DICTATE_LABEL.lock().unwrap() = labels.get("dictate").map(|l| pretty_trigger(l));
                 {
                     let h = app.state::<Hotkeys>();
                     let mut st = h.status.lock().unwrap();
                     for (a, l) in &labels {
                         if let Some(r) = st.get_mut(a) {
                             r["result"] = json!("portal");
-                            r["label"] = json!(l);
+                            r["label"] = json!(pretty_trigger(l));
                         }
                     }
                 }
                 let _ = app.emit("hotkeys://changed", json!(rows(&app)));
                 let mut stream = gs.receive_activated().await?;
+                let mut ups = gs.receive_deactivated().await?;
                 let _keep = (&gs, &session);
-                while let Some(ev) = stream.next().await {
-                    let a = ev.shortcut_id().to_string();
-                    let app2 = app.clone();
-                    let _ = app.run_on_main_thread(move || fire(&app2, &a));
+                loop {
+                    tokio::select! {
+                        Some(ev) = stream.next() => {
+                            let a = ev.shortcut_id().to_string();
+                            // the two signals come on separate streams: a repeat sent just before the release can
+                            // arrive after it — anything not newer than the last release of that key is stale
+                            if RELEASED.lock().unwrap().get(&a).is_some_and(|t| ev.timestamp() <= *t) {
+                                continue;
+                            }
+                            if a == "dictate" {
+                                #[cfg(dict)]
+                                crate::dictation::keys::portal_key(true);
+                                continue;
+                            }
+                            // held: the portal repeats Activated every 30 ms; one press is one action
+                            if !HELD.lock().unwrap().insert(a.clone()) {
+                                continue;
+                            }
+                            let app2 = app.clone();
+                            let _ = app.run_on_main_thread(move || fire(&app2, &a));
+                        }
+                        Some(ev) = ups.next() => {
+                            let a = ev.shortcut_id().to_string();
+                            HELD.lock().unwrap().remove(&a);
+                            RELEASED.lock().unwrap().insert(a.clone(), ev.timestamp());
+                            if a == "dictate" {
+                                #[cfg(dict)]
+                                crate::dictation::keys::portal_key(false);
+                            }
+                        }
+                        else => break,
+                    }
                 }
                 Ok(())
             }
             .await;
-            if res.is_err() {
+            if let Err(e) = &res {
+                eprintln!("blurt: global shortcuts portal: {e}");
                 *app.state::<Hotkeys>().mode.lock().unwrap() = "manual".into();
                 let h = app.state::<Hotkeys>();
                 let mut st = h.status.lock().unwrap();
@@ -562,6 +777,15 @@ mod tests {
         assert_eq!(spec("off"), None);
         assert_eq!(spec("alt+R+T"), None);
         assert_eq!(spec("alt+F21"), None);
+    }
+
+    #[test]
+    fn gnome_triggers_read_as_keys() {
+        assert_eq!(super::pretty_trigger("Press <Shift><Alt>c"), "Shift+Alt+C");
+        assert_eq!(super::pretty_trigger("<Control><Alt>space"), "Ctrl+Alt+Space");
+        assert_eq!(super::pretty_trigger("Menu"), "Menu");
+        assert_eq!(super::pretty_trigger("Press <Primary>t"), "Ctrl+T");
+        assert_eq!(super::pretty_trigger("<odd"), "<odd");
     }
 
     #[test]

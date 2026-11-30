@@ -58,11 +58,15 @@ final class DictationTake {
     var cancelled = false
     /// Esc came while it polished: it goes in as heard (DictationStream.skipPolish)
     var skippedPolish = false
+    /// "Still polishing… Type Now" was said for it
+    var slowSaid = false
     var result: DictationStream.Result?
     /// recognition failed with this (DictationASRFailure.code): kept for Retry
     var failure: String?
     /// the mic's levels while it listened: "nothing heard" names a silent mic by them (NothingHeard)
     var levels: [Float] = []
+    /// the mic it listened with (Dictation.micName as it stopped): a phone's, or one of this Mac's
+    var mic: String?
     /// what ⇧ / ⌘ switched while it listened: remembered for its app once the text is in (DictationRemembering)
     var switches: DictationSwitches?
 
@@ -113,8 +117,13 @@ extension Dictation {
         take.stream.setContext(take.context)
         take.stream.onStage = { [weak self, weak take] stage in
             guard let self = self, let take = take, !take.cancelled else { return }
+            let was = take.stage
             take.stage = stage == "polish" ? .polishing : .transcribing
             self.updatePhase()
+            // the way out follows the stage: a take that was slow to recognise said "Esc to cancel"; once it only
+            // waits for polish, the island says so with "Type now" (2026-11-23: a busy GPU made both slow, and the
+            // only line shown was the one that throws the take away)
+            if was != .polishing, take.stage == .polishing { self.slowPolishHint(take) }
         }
         updatePhase()
         take.stream.finish(keyUp: take.keyUp, structure: take.structure, onlyForLists: take.style?.style == .auto,
@@ -126,14 +135,58 @@ extension Dictation {
         DispatchQueue.main.asyncAfter(deadline: .now() + Dictation.slowAfter) { [weak self, weak take] in
             guard let self = self, let take = take, self.takes[take.id] === take, !take.cancelled, take.result == nil,
                   take.failure == nil else { return }
+            if take.stage == .polishing, take.slowSaid { return }     // the polish hint is up already
             emit(["event": "dictation_slow", "id": take.id, "stage": take.stage.rawValue])
-            self.toast(take.stage == .polishing ? "dictation.toast.slow.polish" : "dictation.toast.slow.asr", Dictation.cancelKey.label,
-                       key: Dictation.slowToastKey, seconds: 60)
+            if take.stage == .polishing { take.slowSaid = true; self.showSlowPolish() }
+            else { self.toast("dictation.toast.slow.asr", Dictation.cancelKey.label, key: Dictation.slowToastKey, seconds: 60) }
         }
     }
 
     /// How long after the stop a take still on its way says so (and how to cancel it).
     static let slowAfter = 3.0
+    /// How long polish may take before the island offers to type the take as heard (the usual polish is 0.1–0.4 s).
+    static let slowPolishAfter = 1.0
+
+    /// A take has just reached polish: once it has waited `slowPolishAfter` there (or at once, when it was already slow to
+    /// recognise), the island offers to type it as heard.
+    private func slowPolishHint(_ take: DictationTake) {
+        let late = CACurrentMediaTime() - take.keyUp >= Dictation.slowAfter
+        DispatchQueue.main.asyncAfter(deadline: .now() + (late ? 0 : Dictation.slowPolishAfter)) { [weak self, weak take] in
+            guard let self = self, let take = take, self.takes[take.id] === take, !take.cancelled, take.result == nil,
+                  take.failure == nil, take.stage == .polishing, !take.skippedPolish else { return }
+            emit(["event": "dictation_slow", "id": take.id, "stage": "polishing", "late": late])
+            take.slowSaid = true
+            self.showSlowPolish()
+        }
+    }
+
+    /// "Still polishing… Esc types it as heard · Type Now": the button (or a click on the line) does what Esc does.
+    private func showSlowPolish() {
+        let fmt = Loc.string("dictation.toast.slow.polish", table: "Dictation")
+        var t = Island.Toast(text: String(format: fmt, locale: Loc.locale, Dictation.cancelKey.label),
+                             actionTitle: Loc.string("dictation.toast.slow.polish.now", table: "Dictation"),
+                             action: { [weak self] in self?.skipPolishing(via: "island") })
+        t.seconds = 60
+        t.icon = .keyboard
+        t.key = Dictation.slowToastKey
+        island.toast(t)
+    }
+
+    /// The takes still polishing go in as heard, without waiting for the polish (DictationStream.skipPolish). Returns
+    /// their ids.
+    @discardableResult
+    func skipPolishing(via: String) -> [String] {
+        var ids: [String] = []
+        for id in queue.ids where id != queue.delivering {
+            guard let t = takes[id], t.stage == .polishing, t.result == nil, t.failure == nil, !t.skippedPolish else { continue }
+            t.skippedPolish = true
+            t.stream.skipPolish()
+            ids.append(id)
+            emit(["event": "dictation_polish_skip", "id": id, "via": via])
+        }
+        if !ids.isEmpty { island.dropToasts(key: Dictation.slowToastKey) }
+        return ids
+    }
 
     /// A take's text is in (or recognition failed, or there were no words).
     private func landed(_ take: DictationTake, _ r: DictationStream.Result) {
@@ -151,7 +204,7 @@ extension Dictation {
             }
             LiveTranscript.shared.end(session: take.liveSession)
             leave(take)
-            toastNothing(levels: take.levels)       // the mic it listened with, and Change Mic…
+            toastNothing(levels: take.levels, mic: .some(take.mic))       // the mic it listened with, and Change Mic…
             emit(["event": "dictation_text", "id": take.id, "ok": false, "asr_ms": r.timing["asr_ms"] ?? 0])
             return
         }
@@ -231,13 +284,13 @@ extension Dictation {
         return stopped
     }
 
-    /// How long "Cancelled" offers Undo for takes stopped on their way.
+    /// How long "Cancelled" offers Undo — for takes stopped on their way, and for one Esc stopped while it listened.
     static let undoSeconds = 5.0
 
     /// "Cancelled", with Undo when takes on their way were stopped (they go on as if Esc hadn't come).
     func toastCancelled(_ stopped: [String]) {
         guard !stopped.isEmpty else { return toast("dictation.toast.cancelled", key: Dictation.cancelToastKey, seconds: 1.2) }
-        island.toast(Loc.t("dictation.toast.cancelled", table: "Dictation"), key: Dictation.cancelToastKey,
+        island.toast(Loc.t("dictation.toast.cancelled", table: "Dictation"), key: Dictation.cancelToastKey, icon: .keyboard,
                      seconds: Dictation.undoSeconds,
                      actionTitle: Loc.t("dictation.toast.undo", table: "Dictation"), action: { [weak self] in
             guard let self = self else { return }
@@ -247,6 +300,19 @@ extension Dictation {
 
     // MARK: recognition failed
 
+    /// A history row with no text, only the take's recording, waiting for Retry: recognition failed, or the take was
+    /// cancelled while it listened (`DictationHistory.cancelledReason`). Retry finds the take in `failedTakes`, else
+    /// rebuilds it from this row (`historyTake`).
+    func appendAwaitingRetry(id: String, started: Date, front: NSRunningApplication?, bundle: String?, duration: Double,
+                             reason: String, wav: URL) {
+        let b = bundle ?? front?.bundleIdentifier
+        DictationHistory.shared.append(DictationEntry(id: id, time: started, app: AppNames.name(for: b, running: front), bundle: b,
+                                                      duration: duration, raw: "", polished: nil, text: "", model: nil,
+                                                      fellBack: false, reason: reason, insert: "none",
+                                                      audio: "audio/\(wav.lastPathComponent)"))
+        DictationHistoryWindow.shared.reloadIfOpen()
+    }
+
     /// The speech model couldn't recognise the take: its audio stays, a history row says so, the island says what
     /// failed — with Retry, or Download… when there is no model.
     private func recognitionFailed(_ take: DictationTake, _ f: DictationASRFailure) {
@@ -255,12 +321,8 @@ extension Dictation {
             emit(["event": "dictation_send", "result": "skipped", "why": "asr_failed", "after": "paste"])
         }
         LiveTranscript.shared.end(session: take.liveSession)
-        let e = DictationEntry(id: take.id, time: take.started, app: AppNames.name(for: take.bundle ?? take.front?.bundleIdentifier, running: take.front),
-                               bundle: take.bundle ?? take.front?.bundleIdentifier, duration: take.duration, raw: "",
-                               polished: nil, text: "", model: nil, fellBack: false, reason: "asr_failed:\(f.code)",
-                               insert: "none", audio: "audio/\(take.wav.lastPathComponent)")
-        DictationHistory.shared.append(e)
-        DictationHistoryWindow.shared.reloadIfOpen()
+        appendAwaitingRetry(id: take.id, started: take.started, front: take.front, bundle: take.bundle, duration: take.duration,
+                            reason: "asr_failed:\(f.code)", wav: take.wav)
         take.failure = f.code
         failedTakes[take.id] = take
         // only the last few stay in memory (an older one is retried from the history)
@@ -280,15 +342,21 @@ extension Dictation {
     }
 
     /// "Recognition failed · recording kept" (or "too slow"), with Retry.
-    private func toastFailed(_ id: String, _ f: DictationASRFailure) {
+    func toastFailed(_ id: String, _ f: DictationASRFailure) {
         MenuGlyph.shared.error()          // Peep shakes its head in the menu bar: a real failure (the audio is kept)
         // the plain reason (DictationASRFailure.line): a cloud key that didn't work opens Settings — Retry would only
         // fail the same way (the take stays in the history for a Retry once the key is fixed)
         let line = f.line
-        island.toast(Loc.t(line.key, table: "Dictation"), key: Dictation.failedToastKey(id), seconds: 8,
+        // the first failure of a run says where Retry is once this line has gone (Retry Last Dictation, Home)
+        var text = Loc.t(line.key, table: "Dictation")
+        if line.retryHelps, !Dictation.retryLaterSaid {
+            Dictation.retryLaterSaid = true
+            text += "\n" + Loc.t("dictation.toast.retry_later", table: "Dictation")
+        }
+        island.toast(text, key: Dictation.failedToastKey(id), icon: .warning, seconds: 8,
                      actionTitle: Loc.t(line.retryHelps ? "dictation.toast.retry" : "dictation.toast.asr_cloud_key.action", table: "Dictation"),
                      action: { [weak self] in
-            if line.retryHelps { self?.retry(id, via: "island") } else { AppEnvironment.settings?.show(pane: "speech/speech.cloud") }
+            if line.retryHelps { self?.retry(id, via: "island") } else { AppEnvironment.settings?.show(pane: "speech/speech.services") }
         })
     }
 
@@ -326,7 +394,7 @@ extension Dictation {
                 t.secondTitle = Loc.t("dictation.toast.no_model.cloud", table: "Dictation")
                 t.second = {
                     emit(["event": "dictation_no_model_cloud"])
-                    AppEnvironment.settings?.show(pane: "speech/speech.cloud")
+                    AppEnvironment.settings?.show(pane: "speech/speech.services")
                 }
                 t.key = Dictation.modelToastKey
                 t.icon = .warning
@@ -373,9 +441,14 @@ extension Dictation {
     }
 
     /// Retry a take whose recognition failed (the island's button, the history's): the whole recording again, then
-    /// pasted like any take — into the app in front then (from the history: always copied).
-    func retry(_ id: String, via: String) {
-        let take = failedTakes.removeValue(forKey: id) ?? cancelledTakes.removeValue(forKey: id) ?? historyTake(id)
+    /// pasted like any take — into the app in front then (from the history: always copied). `copy`: only onto the
+    /// clipboard, also when the take is still in memory (the menu bar's Retry Last Dictation, Home's row: by then the
+    /// user may be anywhere).
+    func retry(_ id: String, via: String, copy: Bool = false) {
+        let live = copy ? nil : (failedTakes[id] ?? cancelledTakes[id])
+        failedTakes[id] = nil
+        cancelledTakes[id] = nil
+        let take = live ?? historyTake(id)
         island.dropToasts(key: Dictation.failedToastKey(id))      // its Retry is being done
         guard let take = take, FileManager.default.fileExists(atPath: take.wav.path) else {
             emit(["event": "dictation_retry", "id": id, "result": "no_audio", "via": via])
@@ -390,6 +463,9 @@ extension Dictation {
         emit(["event": "dictation_retry", "id": id, "via": via])
         take.stream.retry(structure: take.structure, translate: take.translate) { [weak self] r in self?.landed(take, r) }
     }
+
+    /// The first failure of this run said where Retry is afterwards.
+    static var retryLaterSaid = false
 
     /// A failed take from the history (after a relaunch): its audio, today's settings, no app to paste into.
     private func historyTake(_ id: String) -> DictationTake? {
@@ -429,7 +505,7 @@ extension Dictation {
         let fromHistory = take.frontKey == DictationTake.historyKey
         let appChanged = !fromHistory && take.frontKey != currentFrontKey
         // the app the text goes into: the one in front now when it changed (tests keep the take's: `dictation style app`)
-        let app = appChanged && !DictationInsert.testMode ? NSWorkspace.shared.frontmostApplication : take.front
+        let app = appChanged && !DictationInsert.testMode ? DictationFrontApp.current : take.front
         // where the text goes in, read just before pasting: the field the watch then follows for the user's fixes, and
         // the text on either side of the cursor the dictation is fitted into (DictationFit: the words that repeat the
         // field go, punctuation and spacing follow the sentence). A field whose text can't be read (WeChat) gets the
@@ -493,7 +569,8 @@ extension Dictation {
             // audio, never the text around the cursor
             let labKeep = Dictation.labKeepNext > 0
             if labKeep { Dictation.set("lab_keep_next", Dictation.labKeepNext - 1) }
-            let keep = Dictation.keepAudio || labKeep
+            // "Don't keep" (retention 0): no entry, so no recording either
+            let keep = (Dictation.keepAudio && Dictation.retentionDays > 0) || labKeep
             if !keep { try? FileManager.default.removeItem(at: take.wav) }
             var entry = DictationEntry(id: id, time: take.started, app: AppNames.name(for: bundle, running: app),
                                        bundle: bundle, duration: take.duration, raw: r.asrText, polished: r.polished, text: text,
@@ -512,7 +589,8 @@ extension Dictation {
                 entry.pieces = r.pieces.compactMap(DictationPieceRecord.init(json:))
                 entry.windows = r.windows.compactMap(DictationWindowRecord.init(json:))
             }
-            DictationHistory.shared.append(entry)
+            if !r.voiceDropped.isEmpty { entry.voiceDropped = r.voiceDropped }
+            DictationHistory.shared.append(entry, always: labKeep)
             if !terms.isEmpty { DispatchQueue.global(qos: .utility).async { DictationVocabulary.shared.recordHits(terms) } }
             if result == .pasted, let f = field, let loc = at { DictationWatch.shared.start(field: f, inserted: text, location: loc) }
             // reformat-last's material: the versions, and where the text went (only while it stays untouched) — the
@@ -539,7 +617,7 @@ extension Dictation {
                 // copied (and, after a double tap, not sent: said in the same line); a plain copy is done, so it
                 // carries the ok check as every done line
                 if let k = line.copyKey {
-                    self.toast(k, key: Dictation.toastKey, seconds: line.copySeconds, icon: line.checked ? .check : nil)
+                    self.toast(k, key: Dictation.toastKey, seconds: line.copySeconds, icon: line.checked ? .check : .warning)
                 }
             case .notSent:
                 self.sendSkipped(nil)               // nothing went in: "Not sent"
@@ -559,10 +637,10 @@ extension Dictation {
             case .noField:
                 self.keepText(text, id: id)
             case .none:
-                // ⇧ (or Fn+⇧, the island) asked for a list and the structuring pass fell back: say so, or it looks
+                // ⇧ (or the island) asked for a list and the structuring pass fell back: say so, or it looks
                 // as if ⇧ did nothing (issue #14: the reason was only in the history)
                 if take.explicit?.style == .structured, r.structureReason != nil {
-                    self.toast("dictation.toast.no_list", key: Dictation.toastKey, seconds: 3)
+                    self.toast("dictation.toast.no_list", key: Dictation.toastKey, seconds: 3, icon: .warning)
                     emit(["event": "dictation_no_list", "id": id, "reason": r.structureReason ?? ""])
                 }
             }
@@ -616,13 +694,13 @@ extension Dictation {
     func sendSkipped(_ why: String?) {
         switch why {
         case "no_accessibility"?:
-            island.toast(Loc.t("dictation.toast.not_sent.ax", table: "Dictation"), key: Dictation.toastKey,
+            island.toast(Loc.t("dictation.toast.not_sent.ax", table: "Dictation"), key: Dictation.toastKey, icon: .warning,
                          actionTitle: Loc.t("dictation.toast.set_up", table: "Dictation"), action: {
                 Dictation.shared.openSetup(from: "island")
             })
-        case "secure_input"?: toast("dictation.toast.not_sent.secure", key: Dictation.toastKey, seconds: 3)
-        case "not_pasted"?: toast("dictation.toast.not_sent.copied", key: Dictation.toastKey, seconds: 3)
-        default: toast("dictation.toast.not_sent", key: Dictation.toastKey, seconds: 2.4)
+        case "secure_input"?: toast("dictation.toast.not_sent.secure", key: Dictation.toastKey, seconds: 3, icon: .warning)
+        case "not_pasted"?: toast("dictation.toast.not_sent.copied", key: Dictation.toastKey, seconds: 3, icon: .warning)
+        default: toast("dictation.toast.not_sent", key: Dictation.toastKey, seconds: 2.4, icon: .warning)
         }
     }
 
@@ -668,6 +746,16 @@ extension Dictation {
         var tips = Config.shared["app.dictation_tips"] as? [String: Int] ?? [:]
         tips["takes", default: 0] += 1
         Config.shared.set("app.dictation_tips", tips)
+        // macOS's recogniser hears one language (AppleSpeech: no detection): the language it listened in, with the
+        // way to change it — first, so a take heard in the wrong language is never put down to polish (dogfood 1.1.0:
+        // a Chinese take on an English Mac came out as pinyin-like English under "No polish model downloaded"). The
+        // polish line waits for a later take. Once a day for each language, so a change of language is said too.
+        if r.asrModel == AppleSpeech.modelID, let code = r.language, !code.isEmpty, Dictation.onceADay("apple_language.\(code)") {
+            emit(["event": "dictation_notice", "notice": "apple_language", "language": code])
+            let name = Loc.locale.localizedString(forLanguageCode: code) ?? code
+            return notice("dictation.toast.apple_language", name, button: "dictation.toast.apple_language.change", icon: .languages,
+                          action: { AppEnvironment.settings?.show(pane: "speech/speech.language") })
+        }
         // the polish model isn't there: the words went in as said, and the style control isn't what ran
         if Dictation.polishOn, polishModel == nil, take.style?.base.polishes ?? true, Dictation.onceADay("polish_missing") {
             emit(["event": "dictation_notice", "notice": "polish_missing"])
@@ -709,10 +797,13 @@ extension Dictation {
     }
 
     /// `button`: "Download…" when it opens Settings, "Download" when the download just starts (the speech model).
-    private func notice(_ key: String, button: String, action: @escaping () -> Void) {
+    /// `icon`: the line's mark (every dictation line has one: the attention triangle for what was missing or refused).
+    private func notice(_ key: String, _ args: CVarArg..., button: String, icon: BlurtIcon = .warning, action: @escaping () -> Void) {
         // not a reply to what the user just did: it waits behind any reply (ToastQueue's passive lines)
-        var t = Island.Toast(text: Loc.t(key, table: "Dictation"),
+        let fmt = Loc.string(key, table: "Dictation")
+        var t = Island.Toast(text: args.isEmpty ? fmt : String(format: fmt, locale: Loc.locale, arguments: args),
                              actionTitle: Loc.t(button, table: "Dictation"), action: action)
+        t.icon = icon
         t.seconds = 6
         t.key = Dictation.noticeToastKey
         t.passive = true
@@ -742,7 +833,7 @@ extension Dictation {
             let m = DictationModels.shared
             Task { @MainActor in
                 if m.asr == nil { await m.load() }
-                guard let j = job ?? m.dictationJob else {
+                guard let j = job ?? m.offerJob else {
                     emit(["event": "dictation_get_model", "kind": "asr", "from": source, "model": NSNull()])
                     return SpeechPane.showDictationModels()
                 }

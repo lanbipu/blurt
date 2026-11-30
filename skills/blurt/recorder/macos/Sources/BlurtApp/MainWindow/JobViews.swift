@@ -1,29 +1,23 @@
 // Jobs in the main window (K4): the "Running" section above the list ("In Progress" is the items' place) — one row per
 // running job on the item rows' grid (kind icon, the spinner in the state ring's column, title, how far in the time
-// column; agent sessions with their status), plus organising that failed in the last week until it is retried or
+// column), plus organising that failed in the last week until it is retried or
 // dismissed (JobFailures) — and the detail page of a job: what it does to what and when it started, one control (Stop,
 // ⌘., while it runs; Try Again when it failed) with ⋯ for Show Log / Show in Finder / Dismiss, one progress bar with
 // the elapsed time, its steps in an inset group with each one's time, the items written so far; its reason in words
 // (JobError.reason, else the code's sentence — never the raw message), who organised it when another agent stood in.
-// An agent session's detail is its title and status line, then its terminal pane (whose header carries Stop, Open in
-// Terminal, Show Log…): no steps above it. Nothing here opens anything by itself: rows are clicked.
+// Nothing here opens anything by itself: rows are clicked.
 import AppKit
 import SwiftUI
 import BlurtCore
 
 enum JobLook {
-    /// "Organising · Pricing walkthrough", "Claude Code · BA-12, BA-13"
+    /// "Organising · Pricing walkthrough"
     static func title(_ j: Job) -> String {
-        let what: String
-        if j.type == .agent, let a = j.agent {
-            what = AgentNames.name(a.agent)
-        } else {
-            what = T("job.type.\(j.type.rawValue)")
-        }
+        let what = T("job.type.\(j.type.rawValue)")
         // AI fill-in: a process job without a capture batch — its own title says what it is ("Organizing · AI
         // fill-in" said it twice, and wrongly)
         if j.type == .process, j.session == nil, let t = j.title, !t.isEmpty { return t }
-        let detail = j.title ?? j.agent?.windowName.map { $0.replacingOccurrences(of: ",", with: ", ") } ?? j.session.map { sessionLabel($0) }
+        let detail = j.title ?? j.session.map { sessionLabel($0) }
         return detail.map { "\(what) · \($0)" } ?? what
     }
 
@@ -31,7 +25,7 @@ enum JobLook {
     /// captured ("口喷鸡还在整理今天 19:40 的内容。") — never the job's own title, which starts with "整理" again.
     static func quitTitle(_ j: Job) -> String {
         if let s = j.session, let t = batchTitle(s) { return T("app.quit.organizing.title", t) }
-        if let s = j.session { return T("app.quit.organizing.title_at", sessionLabel(s)) }
+        if let s = j.session { return T("app.quit.organizing.title_at", sessionLabel(s, inSentence: true)) }
         return T("app.quit.organizing.title_n", 1)
     }
 
@@ -44,8 +38,9 @@ enum JobLook {
         return nil
     }
 
-    /// A session dir's batch title, else its time stamp as a date.
-    static func sessionLabel(_ dir: URL) -> String {
+    /// A session dir's batch title, else its time stamp as a date. inSentence: the date goes inside a sentence
+    /// ("…what you captured yesterday at 08:36"), so its relative word isn't capitalised.
+    static func sessionLabel(_ dir: URL, inSentence: Bool = false) -> String {
         if let t = batchTitle(dir) { return t }
         let name = dir.lastPathComponent
         let f = DateFormatter()
@@ -53,15 +48,13 @@ enum JobLook {
         f.dateFormat = "yyyyMMdd-HHmmss"
         // never the folder's own name: when it was made, else just "a capture"
         let made = (try? FileManager.default.attributesOfItem(atPath: dir.path)[.creationDate]) as? Date
-        return (f.date(from: String(name.prefix(15))) ?? made).map(Loc.dateTime) ?? T("main.job.capture")
+        return (f.date(from: String(name.prefix(15))) ?? made).map(inSentence ? Loc.dateTimeInSentence : Loc.dateTime) ?? T("main.job.capture")
     }
 
     /// A failed job's reason in words, naming its agent when it has one: the detail and the failure notification say
     /// the same thing.
     static func errorText(_ j: Job) -> String? {
-        // it quit at its own folder-trust question: no error, and nothing was started
-        if j.stoppedAtTrust, let a = j.agent { return T("main.job.error.stopped_trust", AgentNames.name(a.agent)) }
-        return j.error.map { errorText($0, agent: (j.agent?.agent ?? j.usage?.agent).map(AgentNames.name)) }
+        j.error.map { errorText($0, agent: j.usage?.agent.map(AgentNames.name) ?? agentName(j)) }
     }
 
     /// A failed job's reason in words: its hint, else the sentence composed when it failed (which agent, why, the fix
@@ -75,36 +68,15 @@ enum JobLook {
         return T(key)
     }
 
-    /// What it is doing now: a session in the session list's words (AgentSessionRow.stateText), else the current step.
+    /// What it is doing now: the current step.
     static func status(_ j: Job) -> String {
-        if j.agent != nil { return AgentSessionRow.stateText(j) }
         if j.state == .failed { return T("job.state.failed") }
         if let s = j.currentStep { return T("job.step.\(s.id)") }
         return T("job.state.\(j.state.rawValue)")
     }
 
     static func statusColor(_ j: Job) -> NSColor {
-        if j.state == .failed || j.agent?.status == .error { return BrandColor.err }
-        // a session: the same ink as its mark and its header (attention whenever it is the user's move)
-        if let m = sessionMark(j) {
-            return m == .waiting ? BrandColor.attnInk : m == .failed ? BrandColor.err : .secondaryLabelColor
-        }
-        return .secondaryLabelColor
-    }
-
-    /// A session's mark when the sessions model hasn't listed it yet (the same rule as AgentSessionRow.mark).
-    static func sessionMark(_ j: Job) -> SessionMark? {
-        guard let a = j.agent else { return nil }
-        if j.isActive {
-            if a.stalled { return .waiting }
-            switch a.status {
-            case .running: return .working
-            case .waitingInput, .turnDone: return .waiting
-            case .error: return .failed
-            case .exited: return .idle
-            }
-        }
-        return j.state == .failed ? .failed : .idle
+        j.state == .failed ? BrandColor.err : .secondaryLabelColor
     }
 
     static func symbol(_ j: Job) -> String {
@@ -114,7 +86,6 @@ enum JobLook {
         case .voice: return "waveform"
         case .process: return "sparkles"
         case .route: return "arrow.triangle.branch"
-        case .agent: return "apple.terminal"
         }
     }
 }
@@ -129,9 +100,9 @@ extension JobLook {
     }
 
     /// How far a running job is, 0…1: what it reports, else its steps (the running one's own share counted in). The
-    /// list row and the detail say this one number. nil for an agent session or a job that isn't running.
+    /// list row and the detail say this one number. nil for a job that isn't running.
     static func fraction(_ j: Job) -> Double? {
-        guard j.isActive, j.type != .agent else { return nil }
+        guard j.isActive else { return nil }
         if let p = j.progress { return min(max(p, 0), 1) }
         let s = steps(j)
         guard !s.isEmpty else { return nil }
@@ -143,7 +114,7 @@ extension JobLook {
     /// What it is doing now, as a status ("Preparing…", "正在写入事项…"): the step's name reads as a heading, this as
     /// what is happening.
     static func doing(_ j: Job) -> String {
-        guard j.agent == nil, j.isActive, let s = j.currentStep else { return status(j) }
+        guard j.isActive, let s = j.currentStep else { return status(j) }
         switch s.id {
         case "prepare": return T("main.job.doing.prepare")
         case "transcribe": return T("main.job.doing.transcribe")
@@ -155,7 +126,7 @@ extension JobLook {
 
     /// The list row's right-hand text: how far (one number) while it runs, else its status.
     static func rowStatus(_ j: Job) -> String {
-        if j.agent == nil, j.isActive { return fraction(j).map { Loc.percent($0) } ?? doing(j) }
+        if j.isActive { return fraction(j).map { Loc.percent($0) } ?? doing(j) }
         return status(j)
     }
 
@@ -163,11 +134,7 @@ extension JobLook {
     static func detailTitle(_ j: Job) -> String {
         if j.type == .process, let s = j.session {
             if let t = batchTitle(s) { return T("main.job.title.organizing", t) }
-            return T("main.job.title.organizing_at", sessionLabel(s))
-        }
-        // a session: the item it works on (the pane's header under it names the agent and its state)
-        if j.type == .agent, let row = MainActor.assumeIsolated({ SessionsModel.shared.row(j.id) }), let first = row.items.first {
-            return row.items.count > 1 ? TL("session.items.more", first.title, row.items.count - 1) : first.title
+            return T("main.job.title.organizing_at", sessionLabel(s, inSentence: true))
         }
         return title(j)
     }
@@ -382,13 +349,14 @@ final class JobsSection: NSView {
             text.append(NSAttributedString(attachment: a))
         }
         header.label.attributedStringValue = text
+        header.onTitle = true          // on the title column, as the list's own section headers are
         header.toolTip = folds ? jobs.map { JobLook.title($0) }.joined(separator: "\n") : nil
         setAccessibilityLabel(Self.headerText(jobs))
         stack.addArrangedSubview(header)
         header.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        // what needs the user first: an agent waiting for an answer, then failures, then the rest by age
+        // what needs the user first: failures, then the rest by age
         let ordered = jobs.sorted { a, b in
-            func rank(_ j: Job) -> Int { j.agent?.status == .waitingInput ? 0 : j.state == .failed ? 1 : 2 }
+            func rank(_ j: Job) -> Int { j.state == .failed ? 0 : 1 }
             return rank(a) != rank(b) ? rank(a) < rank(b) : a.created > b.created
         }
         var keep: [String: JobRow] = [:]
@@ -511,8 +479,6 @@ final class JobRow: NSView {
     let icon = NSImageView()
     let mark = NSImageView()
     let spinner = TrackedSpinner(size: 14)
-    /// An agent session's mark in the icon column: the one set the session list and header use (SessionStatusMark).
-    private var sessionMark: NSHostingView<SessionStatusMark>?
     let title = NSTextField(labelWithString: "")
     let status = NSTextField(labelWithString: "")
     private var hover = false { didSet { needsDisplay = true } }
@@ -541,51 +507,32 @@ final class JobRow: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func set(_ j: Job, project: String?) {
-        var name = JobLook.title(j)
+        let name = JobLook.title(j)
         let t = NSMutableAttributedString()
-        if j.type == .agent, let row = SessionsModel.shared.row(j.id), let first = row.items.first {
-            // a session on the item rows' grid: the item's key and title (the agent is said in the status column)
-            name = row.items.count > 1 ? TL("session.items.more", first.title, row.items.count - 1) : first.title
-            t.append(NSAttributedString(string: first.id + "  ", attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: Look.titleFont.pointSize - 1, weight: .regular),
-                .foregroundColor: NSColor.secondaryLabelColor]))
-            t.append(NSAttributedString(string: name, attributes: [.font: Look.titleFont, .foregroundColor: NSColor.labelColor]))
-            title.toolTip = first.id + "  " + name
-        } else {
-            t.append(NSAttributedString(string: name, attributes: [.font: Look.titleFont, .foregroundColor: NSColor.labelColor]))
-            if let p = project {
-                t.append(NSAttributedString(string: "  ·  \(p)", attributes: [.font: Look.titleFont, .foregroundColor: NSColor.secondaryLabelColor]))
-            }
-            title.toolTip = name
+        t.append(NSAttributedString(string: name, attributes: [.font: Look.titleFont, .foregroundColor: NSColor.labelColor]))
+        if let p = project {
+            t.append(NSAttributedString(string: "  ·  \(p)", attributes: [.font: Look.titleFont, .foregroundColor: NSColor.secondaryLabelColor]))
         }
+        title.toolTip = name
         title.attributedStringValue = t
-        status.stringValue = j.agent.map { AgentNames.name($0.agent) + " · " + JobLook.rowStatus(j) } ?? JobLook.rowStatus(j)
-        status.textColor = JobLook.statusColor(j)
-        status.font = j.agent == nil && JobLook.fraction(j) != nil ? Look.monoSub : Look.subFont
-        let waiting = j.agent?.status == .waitingInput
-        let busy = j.state == .running && j.type != .agent
+        // a failure is already said by the header and the red mark: its time column says when, like an item's
+        let failed = j.state == .failed
+        status.stringValue = failed ? Loc.listDate(j.ended ?? j.created) : JobLook.rowStatus(j)
+        status.textColor = failed ? .secondaryLabelColor : JobLook.statusColor(j)
+        status.font = JobLook.fraction(j) != nil ? Look.monoSub : Look.subFont
+        let busy = j.state == .running
         aiWorking = busy && (j.type == .process || j.type == .route)
         if aiWorking, working.superview == nil { addSubview(working) }
         updateWorking()
-        _ = waiting
-        if j.type == .agent, let m = SessionsModel.shared.row(j.id)?.mark ?? JobLook.sessionMark(j) {
-            let v = sessionMark ?? NSHostingView(rootView: SessionStatusMark(mark: m, size: 12))
-            v.rootView = SessionStatusMark(mark: m, size: 12)
-            if sessionMark == nil { sessionMark = v; addSubview(v) }
-            icon.image = nil
-        } else {
-            sessionMark?.removeFromSuperview()
-            sessionMark = nil
-            icon.image = Look.symbol(JobLook.symbol(j), name, size: 13)
-            icon.contentTintColor = .secondaryLabelColor
-        }
+        icon.image = Look.symbol(JobLook.symbol(j), name, size: 13)
+        icon.contentTintColor = .secondaryLabelColor
         busy ? spinner.startAnimation() : spinner.stopAnimation()
         spinner.setAccessibilityLabel(JobLook.doing(j))
         // a failure says so in the state column too, in the error colour (the words are on the right)
         mark.image = j.state == .failed ? Look.symbol("xmark.circle.fill", T("job.state.failed"), size: 13) : nil
         mark.contentTintColor = BrandColor.err
         needsLayout = true
-        setAccessibilityLabel("\(name), \(status.stringValue)")
+        setAccessibilityLabel("\(name), \(JobLook.rowStatus(j))")
     }
 
     private func updateWorking() { working.set(active: aiWorking && !selected) }
@@ -595,7 +542,6 @@ final class JobRow: NSView {
         grid = ListGrid.of(self)
         let h = bounds.height
         icon.frame = NSRect(x: grid.icon, y: (h - 18) / 2, width: 18, height: 18)
-        sessionMark?.frame = NSRect(x: grid.icon + 3, y: (h - 12) / 2, width: 12, height: 12)
         if let ring = grid.ring {
             spinner.frame = NSRect(x: ring - 7, y: (h - 14) / 2, width: 14, height: 14)
             mark.frame = NSRect(x: ring - 9, y: (h - 18) / 2, width: 18, height: 18)
@@ -688,16 +634,19 @@ class GroupRow: NSView {
 
 /// The detail column for a job: what it does to what and when it started, one control (Stop while it runs, Try
 /// Again when it failed) with ⋯ for the rest, how far it is (one bar, one number, the time so far), its steps in an
-/// inset group with each one's time, and the items it has written so far. Agent sessions show their title and status
-/// line, then the terminal (P3) below.
+/// inset group with each one's time, and the items it has written so far.
 final class JobDetailView: NSView {
-    var onAction: ((String) -> Void)?           // "log", "retry", "dismiss", "items", "item:<uid>", "stop", "external"
+    var onAction: ((String) -> Void)?           // "log", "retry", "dismiss", "items", "item:<uid>", "stop"
     private let stack = NSStackView()
     private let headerRow = NSView()
     private let header = NSTextField(labelWithString: "")
     private let controls = NSStackView()
     private let sub = NSTextField(labelWithString: "")
     private let error = NSTextField(wrappingLabelWithString: "")
+    /// A recording's failed run: its way forward and the recording's own buttons, all in sight (no ⋯)
+    private let recControls = NSStackView()
+    /// the recording this run organises (nil: not a recording's run)
+    private var rec: Recordings.Row?
     private let progress = NSView()
     private let bar = FlatProgressBar()
     private let doing = NSTextField(labelWithString: "")
@@ -707,9 +656,6 @@ final class JobDetailView: NSView {
     private let itemsTitle = NSTextField(labelWithString: "")
     private let itemsCard = GroupCard()
     private(set) var job: Job?
-    /// The terminal pane for agent jobs (AppEnvironment.terminal), or a note that it isn't available.
-    let terminalBox = NSView()
-    private var terminal: TerminalPaneHosting?
     private var ticker: Timer?
     /// The running step's time label and when it started, for the ticker.
     private var runningStep: (label: NSTextField, start: Date)?
@@ -772,24 +718,24 @@ final class JobDetailView: NSView {
         stack.spacing = 6
         // the title's line on the list's first line ("Running · 1"): one top under the toolbar for both columns
         stack.edgeInsets = NSEdgeInsets(top: 3, left: 24, bottom: 16, right: 24)
-        let full: [NSView] = [headerRow, sub, error, progress, stepsTitle, stepsCard, itemsTitle, itemsCard]
+        recControls.orientation = .horizontal
+        recControls.spacing = 8
+        recControls.alignment = .centerY
+        let full: [NSView] = [headerRow, sub, error, recControls, progress, stepsTitle, stepsCard, itemsTitle, itemsCard]
         for v in full { stack.addArrangedSubview(v) }
         stack.setCustomSpacing(1, after: headerRow)
         stack.setCustomSpacing(18, after: sub)
         stack.setCustomSpacing(18, after: error)
+        stack.setCustomSpacing(24, after: recControls)
         stack.setCustomSpacing(24, after: progress)
         stack.setCustomSpacing(8, after: stepsTitle)
         stack.setCustomSpacing(24, after: stepsCard)
         stack.setCustomSpacing(8, after: itemsTitle)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        terminalBox.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
-        addSubview(terminalBox)
         pins = [
             stack.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor), stack.leadingAnchor.constraint(equalTo: leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            terminalBox.topAnchor.constraint(equalTo: stack.bottomAnchor), terminalBox.leadingAnchor.constraint(equalTo: leadingAnchor),
-            terminalBox.trailingAnchor.constraint(equalTo: trailingAnchor), terminalBox.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor), stack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor),
         ]
         NSLayoutConstraint.activate(pins)
         for v in full { v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -48).isActive = true }
@@ -816,33 +762,32 @@ final class JobDetailView: NSView {
     static func subtitle(_ j: Job, projectName: String?) -> String {
         var parts: [String] = []
         let start = j.started ?? j.created
-        // an agent session: the pane header below carries its project, state and branch — said once, not twice
-        if j.type != .agent {
-            if let p = projectName { parts.append(p) }
-            parts.append(T("main.job.started", Loc.relative(start)))
-            if let end = j.ended, !j.isActive { parts.append(T("main.job.took", JobLook.clock(end.timeIntervalSince(start)))) }
-            if let o = organizerText(j) { parts.append(o) } else if j.isActive, let a = JobLook.agentName(j) { parts.append(a) }
-        }
+        if let p = projectName { parts.append(p) }
+        parts.append(T("main.job.started", Loc.relative(start)))
+        if let end = j.ended, !j.isActive { parts.append(T("main.job.took", JobLook.clock(end.timeIntervalSince(start)))) }
+        if let o = organizerText(j) { parts.append(o) } else if j.isActive, let a = JobLook.agentName(j) { parts.append(a) }
         if let u = j.usage, let t = usageText(u) { parts.append(t) }
         return parts.joined(separator: "  ·  ")
     }
 
     func show(_ j: Job, projectName: String?) {
-        let sameJob = job?.id == j.id
         job = j
-        let agent = j.type == .agent
-        header.stringValue = JobLook.detailTitle(j)
+        // a recording's run is the recording's: "Recording · 3:12 · what was said first", its state word (未完成, never
+        // 失败), its buttons
+        rec = RecordingLook.row(of: j)
+        header.stringValue = rec.map(RecordingLook.detailTitle) ?? JobLook.detailTitle(j)
         header.toolTip = header.stringValue
         sub.stringValue = Self.subtitle(j, projectName: projectName)
+        if let r = rec, r.state.job == j.id { sub.stringValue = RecordingLook.stateText(r) + "  ·  " + sub.stringValue }
         sub.isHidden = sub.stringValue.isEmpty
-        stack.setCustomSpacing(agent ? 8 : 18, after: sub)
+        stack.setCustomSpacing(18, after: sub)
 
-        // why it ended: the session pane says it for an agent; a stop the user made is said quietly, not in red
-        if !agent, JobLook.stopped(j) {
+        // why it ended: a stop the user made is said quietly, not in red
+        if JobLook.stopped(j) {
             error.stringValue = T("main.job.stopped")
             error.textColor = .secondaryLabelColor
             error.isHidden = false
-        } else if !agent, let why = JobLook.errorText(j) {
+        } else if let why = rec != nil ? RecordingLook.failureText(j) : JobLook.errorText(j) {
             error.stringValue = why
             error.textColor = BrandColor.err
             error.isHidden = false
@@ -850,7 +795,7 @@ final class JobDetailView: NSView {
 
         // how far: one bar, one number, the time so far — only while it runs
         let fraction = JobLook.fraction(j)
-        progress.isHidden = agent || !j.isActive
+        progress.isHidden = !j.isActive
         bar.isHidden = fraction == nil
         bar.value = fraction ?? 0
         doing.stringValue = JobLook.doing(j) + (fraction.map { "  " + Loc.percent($0) } ?? "")
@@ -862,11 +807,10 @@ final class JobDetailView: NSView {
         ticker = nil
         startTicker()
         tick()
-        attachTerminal(j, sameJob: sameJob)
     }
 
     private func startTicker() {
-        guard ticker == nil, window != nil, let j = job, j.isActive, j.type != .agent else { return }
+        guard ticker == nil, window != nil, let j = job, j.isActive else { return }
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(t, forMode: .common)
         ticker = t
@@ -894,8 +838,11 @@ final class JobDetailView: NSView {
 
     private func showControls(_ j: Job) {
         controls.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        // an agent session: its terminal pane's header carries Stop, Open in Terminal, Show Log…
-        guard j.type != .agent else { return }
+        recControls.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        recControls.isHidden = true
+        if let r = rec, j.state == .failed, !j.dismissed, r.state.job == j.id {
+            return showRecordingControls(j, r)
+        }
         let canRetry = (j.state == .failed || JobLook.stopped(j)) && j.type == .process && (j.session != nil || !j.items.isEmpty)
         var more: [(String, String)] = []
         if JobStop.canStop(j) {
@@ -911,8 +858,11 @@ final class JobDetailView: NSView {
             b.hPad = 12
             b.radius = 6
             controls.addArrangedSubview(b)
-            if j.state == .failed, !j.dismissed { more.append((T("main.job.dismiss"), "dismiss")) }
+            // a signed-out agent: the way to sign in, next to Try Again; Dismiss in sight, not behind ⋯
+            if j.state == .failed, j.error?.code == "auth" { controls.addArrangedSubview(plain(T("main.job.sign_in"), "agents")) }
+            if j.state == .failed, !j.dismissed { controls.addArrangedSubview(plain(T("main.job.dismiss"), "dismiss")) }
         } else if j.state == .failed, !j.dismissed {
+            if j.error?.code == "auth" { controls.addArrangedSubview(plain(T("main.job.sign_in"), "agents")) }
             controls.addArrangedSubview(plain(T("main.job.dismiss"), "dismiss"))
         } else if j.state == .done, !j.items.isEmpty {
             controls.addArrangedSubview(plain(TP("main.job.show_items", j.items.count), "items"))
@@ -928,6 +878,25 @@ final class JobDetailView: NSView {
             menu.addItem(i)
         }
         controls.addArrangedSubview(MenuButton(menu: menu, label: T("main.job.more")))
+    }
+
+    /// A recording's failed run, by what can be done now: an agent usable → Retry; none → Set Up an Agent… (and what to
+    /// say to one). Then Play Video, Show in Finder, Show Log, Dismiss — one primary, the rest plain, all in sight.
+    private func showRecordingControls(_ j: Job, _ r: Recordings.Row) {
+        let can = RecordingLook.agent != false
+        let primary = BrandButton(title: can ? T("action.retry") : T("home.recording.set_up_agent"), target: self, action: #selector(tap(_:)))
+        primary.identifier = .init(can ? "retry" : "setup")
+        primary.fontSize = 12
+        primary.hPad = 12
+        primary.radius = 6
+        var views: [NSView] = [primary]
+        if !can { views.append(plain(RecordingLook.label(.copyRequest), "copy_request")) }
+        if r.facts.video != nil { views.append(plain(T("main.rec.play"), "play")) }
+        views.append(plain(T("action.reveal_in_finder"), "reveal"))
+        if logURL(j) != nil { views.append(plain(T("main.job.show_log"), "log")) }
+        views.append(plain(T("main.job.dismiss"), "dismiss"))
+        for v in views { recControls.addArrangedSubview(v) }
+        recControls.isHidden = false
     }
 
     private func plain(_ title: String, _ action: String) -> NSButton {
@@ -950,10 +919,6 @@ final class JobDetailView: NSView {
 
     private func showSteps(_ j: Job) {
         runningStep = nil
-        let show = j.type != .agent
-        stepsTitle.isHidden = !show
-        stepsCard.isHidden = !show
-        guard show else { return }
         let times = JobLook.stepTimes(j)
         let stopped = JobLook.stopped(j)
         var rows: [NSView] = []
@@ -974,7 +939,7 @@ final class JobDetailView: NSView {
 
     private func showItems(_ j: Job) {
         let producing = j.type == .process || j.type == .route
-        let show = j.type != .agent && (!j.items.isEmpty || (producing && (j.isActive || j.state == .done)))
+        let show = (!j.items.isEmpty || (producing && (j.isActive || j.state == .done)))
         itemsTitle.isHidden = !show
         itemsCard.isHidden = !show
         guard show else { return }
@@ -1003,36 +968,6 @@ final class JobDetailView: NSView {
         itemsCard.set(rows)
     }
 
-    private func attachTerminal(_ j: Job, sameJob: Bool) {
-        guard j.type == .agent else {
-            terminal?.viewController.view.removeFromSuperview()
-            terminal?.attach(job: nil)
-            terminalBox.isHidden = true
-            return
-        }
-        terminalBox.isHidden = false
-        if let host = AppEnvironment.terminal {
-            if terminal == nil { terminal = host.makePane() }
-            guard let t = terminal else { return }
-            if t.viewController.view.superview !== terminalBox {
-                terminalBox.subviews.forEach { $0.removeFromSuperview() }
-                let v = t.viewController.view
-                v.translatesAutoresizingMaskIntoConstraints = false
-                terminalBox.addSubview(v)
-                NSLayoutConstraint.activate([v.topAnchor.constraint(equalTo: terminalBox.topAnchor), v.bottomAnchor.constraint(equalTo: terminalBox.bottomAnchor),
-                                             v.leadingAnchor.constraint(equalTo: terminalBox.leadingAnchor), v.trailingAnchor.constraint(equalTo: terminalBox.trailingAnchor)])
-            }
-            if !sameJob { t.attach(job: j.id) }
-        } else if terminalBox.subviews.isEmpty {
-            let note = EmptyStateView()
-            note.show(symbol: "apple.terminal", title: T("main.job.no_terminal"), message: T("main.job.no_terminal.detail"))
-            note.translatesAutoresizingMaskIntoConstraints = false
-            terminalBox.addSubview(note)
-            NSLayoutConstraint.activate([note.topAnchor.constraint(equalTo: terminalBox.topAnchor), note.bottomAnchor.constraint(equalTo: terminalBox.bottomAnchor),
-                                         note.leadingAnchor.constraint(equalTo: terminalBox.leadingAnchor), note.trailingAnchor.constraint(equalTo: terminalBox.trailingAnchor)])
-        }
-    }
-
     @objc func tap(_ b: NSButton) { b.identifier.map { run($0.rawValue) } }
     @objc func menuTap(_ i: NSMenuItem) { (i.representedObject as? String).map(run) }
 
@@ -1040,7 +975,11 @@ final class JobDetailView: NSView {
         guard let j = job else { return }
         switch action {
         case "log": if let u = logURL(j) { NSWorkspace.shared.open(u) }
-        case "reveal": if let s = j.session { NSWorkspace.shared.activateFileViewerSelecting([s]) }
+        case "reveal":
+            if let r = rec { RecordingLook.run(.reveal, r) } else if let s = j.session { NSWorkspace.shared.activateFileViewerSelecting([s]) }
+        case "play": if let r = rec { RecordingLook.run(.play, r) }
+        case "setup": if let r = rec { RecordingLook.run(.setUpAgent, r) }
+        case "copy_request": if let r = rec { RecordingLook.run(.copyRequest, r) }
         default: onAction?(action)
         }
     }

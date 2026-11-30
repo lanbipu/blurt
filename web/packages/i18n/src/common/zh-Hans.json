@@ -7,7 +7,7 @@
   "state.todo": "要做",
   "state.handed_off": "已交给 Agent",
   "state.handed_off.session": "已交给 {agent}",
-  "state.handed_off.external": "已复制给你的 Agent",
+  "state.handed_off.external": "已交给 Agent",
   "state.in_progress": "进行中",
   "state.to_verify": "待验证",
   "state.done": "已完成",
@@ -16,8 +16,8 @@
   "state.menu": "更改状态",
   "action.keep": "标为要做",
   "action.keep.hint": "移出待处理并标为要做",
-  "action.hand_off": "交给 Agent…",
-  "action.hand_off.hint": "在口喷鸡里运行，或复制指令",
+  "action.hand_off": "复制指令给 Agent",
+  "action.hand_off.hint": "复制指令，粘贴到 Claude Code、Codex 或任何 Agent",
   "action.done": "标为完成",
   "action.done.hint": "已处理",
   "action.done.hint_verify": "确认已修复",
@@ -57,7 +57,7 @@
   "job.type.agent": "Agent 会话",
   "job.step.capture": "采集",
   "job.step.finalize": "保存录屏",
-  "job.step.listen": "收音",
+  "job.step.listen": "录音",
   "job.step.transcribe": "转写语音",
   "job.step.file": "归档",
   "job.step.prepare": "准备工作",
@@ -66,5 +66,5 @@
   "job.step.route": "归类",
   "job.step.launch": "启动",
   "job.step.work": "处理中",
-  "job.step.finish": "收尾"
+  "job.step.finish": "正在完成"
 }

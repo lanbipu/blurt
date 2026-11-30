@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skills" / "blurt" / "scripts"
@@ -87,8 +88,8 @@ class Guard(unittest.TestCase):
         self.check("send me the logs from yesterday", "Send me the logs from yesterday. Hope this helps!", "chatty")
 
     def test_translation_is_caught(self):
-        self.check("帮我把下面这段话翻译成英文", "Please translate the following paragraph into English.", "translated")
-        self.check("我们的API现在response time大概是两百毫秒", "我们的 API 现在响应时间大概是两百毫秒。", "translated")
+        self.check("帮我把下面这段话翻译成英文", "Please translate the following paragraph into English.", "script_swap")
+        self.check("我们的API现在response time大概是两百毫秒", "我们的 API 现在响应时间大概是两百毫秒。", "script_swap")
 
     def test_a_long_mixed_take_is_not_translated_by_a_dropped_filler(self):
         # dogfood: a 79 s zh/en take lost an English filler in one place and gained 的/了 in others — counted over the
@@ -97,7 +98,7 @@ class Guard(unittest.TestCase):
                "再看 dashboard 上面的数字 如果还是不行就回滚 我们明天 standup 的时候再讨论一下 具体谁来跟进这个 issue")
         out = ("那我们先看一下这个 feature 现在的状态，就是 deploy 之后 latency 有点高了。然后我觉得可以先把 cache 加上，"
                "再看 dashboard 上面的数字的变化，如果还是不行就回滚。我们明天 standup 的时候再讨论一下具体谁来跟进这个 issue。")
-        self.assertNotEqual(polish.guard(raw, polish.clean_output(out))["reason"], "translated")
+        self.assertNotEqual(polish.guard(raw, polish.clean_output(out))["reason"], "script_swap")
 
     def test_light_never_lists(self):
         raw = "明天要做三件事第一跑测试第二写文档第三提交代码"
@@ -492,6 +493,19 @@ class FakeEngine(polish.Engine):
 
 
 class EngineLight(unittest.TestCase):
+    def test_no_local_fallback_keeps_the_clouds_reason(self):
+        """Windows has no local polish model: a cloud failure is the answer (offline), not "model_missing"."""
+        from unittest import mock
+        e = FakeEngine("不该用到")
+        failed = {"ok": True, "text": "今天开会", "fell_back": True, "reason": "cloud_network", "ms": 5}
+        with mock.patch.object(polish, "cloud_polish", return_value=failed):
+            r = e.polish("今天开会", None, 3, [], None, None, {"provider": "deepseek"}, local_fallback=False)
+        self.assertEqual((r["fell_back"], r["reason"], r["cloud_error"], e.asked), (True, "cloud_network", "cloud_network", []))
+        with mock.patch.object(polish, "cloud_polish", return_value=failed):
+            r = e.polish("今天开会", None, 3, [], None, None, {"provider": "deepseek"})
+        self.assertEqual(r["cloud_error"], "cloud_network")     # the Mac: the local model then, the cloud's code kept
+        self.assertEqual(len(e.asked), 1)
+
     def test_the_model_gets_the_words_as_said(self):
         """No pass in front of the model rewrites what was said: a self-correction reaches it as heard."""
         e = FakeEngine(lambda t: t + "。")
@@ -770,7 +784,7 @@ class ServeWhileLoading(unittest.TestCase):
     def test_what_needs_no_model_is_answered_at_once_and_a_wait_is_load_time(self):
         # throttle() would lower the whole test runner's priority (and with it pytest's own output was lost)
         saved = (polish.Engine, polish.ensure_mlx, polish.throttle)
-        polish.Engine, polish.ensure_mlx, polish.throttle = self.Slow, (lambda: None), (lambda _p=None: {})
+        polish.Engine, polish.ensure_mlx, polish.throttle = self.Slow, (lambda: None), (lambda _p=None, serve=False: {})
         args = argparse.Namespace(preload=True, model_id="fake", priority=None, idle=600, exit_after=1800, parent=None)
         th = threading.Thread(target=lambda: polish.cmd_serve(args), daemon=True)
         try:
@@ -799,6 +813,35 @@ class ServeWhileLoading(unittest.TestCase):
         finally:
             polish.Engine, polish.ensure_mlx, polish.throttle = saved
         self.assertFalse(polish.SERVE_FILE.exists())
+
+
+class Priority(unittest.TestCase):
+    """The warm server is what someone waits for after key-up (2026-11-26: at utility on a Mac whose cores were busy,
+    130 characters took 10–21 s to polish against 1–3 s)."""
+
+    def level(self, config=None, **kw):
+        import transcribe
+        seen = []
+        saved = (transcribe.apply_priority, polish.dictation_config)
+        transcribe.apply_priority, polish.dictation_config = (lambda lv: seen.append(lv) or {}), (lambda: config or {})
+        try:
+            with mock.patch.dict(os.environ):       # throttle() sets the thread caps
+                polish.throttle(**kw)
+        finally:
+            transcribe.apply_priority, polish.dictation_config = saved
+        return seen[0]
+
+    def test_serve_runs_at_the_speech_servers_priority(self):
+        import transcribe
+        self.assertEqual(self.level(serve=True), transcribe.limits()["priority"]["note"])
+        self.assertEqual(self.level(serve=True), "user-initiated")
+
+    def test_run_and_eval_stay_at_utility(self):
+        self.assertEqual(self.level(), "utility")
+
+    def test_the_setting_and_the_flag_win(self):
+        self.assertEqual(self.level({"polish_priority": "utility"}, serve=True), "utility")
+        self.assertEqual(self.level({"polish_priority": "utility"}, priority="default", serve=True), "default")
 
 
 if __name__ == "__main__":
@@ -874,7 +917,8 @@ class Translate(unittest.TestCase):
     def test_speech_drops_fillers_only_when_asked(self):
         self.assertIn("hesitations", polish.translate_system("en", spoken=True))
         self.assertIn("Translate it into English.", polish.translate_system("en", spoken=True))
-        self.assertIn("Translate it into Simplified Chinese.", polish.translate_system("zh"))
+        self.assertIn("Translate it into Simplified Chinese (简体中文). Write the whole answer in Simplified Chinese", polish.translate_system("zh"))
+        self.assertIn("Translate it into Japanese (日本語).", polish.translate_system("ja"))
 
     def test_words_go_in_a_line_of_their_own(self):
         m = polish.translate_messages("用 tmux 跑一下", "en", ["tmux"])

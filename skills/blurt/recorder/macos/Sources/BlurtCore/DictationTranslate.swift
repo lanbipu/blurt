@@ -23,6 +23,7 @@
 // record.dictation.translate = {"target": "auto" | "en" | "zh" | …, "cloud": true, "apps": [bundle ids],
 //                               "asked": [bundle ids]}  (one dictionary: bundle ids have dots)
 import Foundation
+import NaturalLanguage
 
 /// A translate target in Settings (dictation's "⌘ translates into", ⌥T's "⌥T translates into"): Auto — your own
 /// language ↔ the other one (TranslateAutoPair), the model picks the direction — or one language.
@@ -106,6 +107,46 @@ public struct TranslateAutoPair: Equatable {
     public var request: String { other.map { "auto:\(home.rawValue)|\($0.rawValue)" } ?? home.rawValue + "|keep" }
 }
 
+/// ⌥T's direction from the text itself (2026-11-16). Asking the model to pick the direction ("text in H into O, anything
+/// else into H") failed on the local model: it gave English back as English and put Japanese into English, while the
+/// same model asked for one language translated every case. So the language is identified first, by Apple's language
+/// identifier (a statistical model over the whole text, not word lists), and the model is asked for one language.
+public enum TranslateDirection {
+    /// What ⌥T does with a text: ask the model for `request`, or nothing — the text is in the target already.
+    public enum Plan: Equatable {
+        case send(String)
+        case already(DictationTranslateTarget)
+    }
+
+    /// How sure the identifier must be before the app picks the direction itself; below it the model decides (Auto's
+    /// pair request), as before.
+    public static let sure = 0.6
+
+    /// The language a text is mostly in, when the identifier is sure: its code ("zh-Hans", "en", "ja", "th" …), else nil.
+    public static func language(of text: String) -> String? {
+        let r = NLLanguageRecognizer()
+        r.processString(String(text.prefix(2000)))
+        guard let (lang, p) = r.languageHypotheses(withMaximum: 1).first, p >= sure, lang != .undetermined else { return nil }
+        return lang.rawValue
+    }
+
+    /// `detected`: language(of:) of the text. Auto: text in home → other (none: already in home); text in any other
+    /// language → home; not sure → the pair's request. A fixed X: text in X → already (Chinese into Traditional is
+    /// still a translation); anything else, or not sure → "X|keep".
+    public static func plan(_ setting: DictationTranslateTarget, detected: String?, pair: TranslateAutoPair) -> Plan {
+        let family = detected.map { DictationTranslateTarget.of($0)?.family ?? DictationTranslateRoute.family($0) }
+        switch setting {
+        case .auto:
+            guard let f = family else { return .send(pair.request) }
+            if f == pair.home.family { return pair.other.map { .send($0.rawValue) } ?? .already(pair.home) }
+            return .send(pair.home.rawValue)
+        default:
+            if let f = family, f == setting.family, setting != .zhHant { return .already(setting) }
+            return .send(family == nil ? setting.request(auto: pair) : setting.rawValue)
+        }
+    }
+}
+
 public struct DictationTranslateConfig: Equatable {
     /// "⌘ translates into" (dictation's own; ⌥T has ScreenTranslateConfig)
     public var target: DictationTranslateTarget = .auto
@@ -140,12 +181,17 @@ public struct DictationTranslateConfig: Equatable {
     public func startsOn(bundle: String?) -> Bool { bundle.map(apps.contains) ?? false }
 }
 
-/// ⌥T's own settings (record.screen_text.translate, 2026-10-30): "⌥T translates into" and its cloud switch — reading
-/// usually goes the other way from writing, so they aren't dictation's.
+/// ⌥T's own settings (record.screen_text.translate, 2026-10-30): "⌥T translates into", its cloud switch, and how the
+/// translation is shown (copy by default, or in place over the selected area). Reading usually goes the other way from
+/// writing, so they aren't dictation's.
 public struct ScreenTranslateConfig: Equatable {
     public var target: DictationTranslateTarget = .auto
     /// the cloud model translates when one is set up
     public var cloud = true
+    /// how ⌥T shows the translation: `.copy` (default, copies/pastes) or `.inPlace` (overlay over the selected area)
+    public var displayMode: ScreenTranslateDisplayMode = .copy
+    /// which translation engine ⌥T uses: `.model` (default, cloud/local model) or `.apple` (macOS 15+ on-device fast NMT)
+    public var engine: ScreenTranslateEngine = .model
 
     public init() {}
 
@@ -153,12 +199,17 @@ public struct ScreenTranslateConfig: Equatable {
         guard let o = json else { return }
         target = (o["target"] as? String).flatMap(DictationTranslateTarget.init) ?? .auto
         cloud = o["cloud"] as? Bool ?? true
+        displayMode = (o["display"] as? String).flatMap(ScreenTranslateDisplayMode.init) ?? .copy
+        engine = (o["engine"] as? String).flatMap(ScreenTranslateEngine.init) ?? .model
     }
 
-    /// Always written (the key's presence says the migration happened): {"cloud": …} and the target when not Auto.
+    /// Always written (the key's presence says the migration happened): {"cloud": …}, target when not Auto,
+    /// display when not Copy, engine when not Model.
     public var json: [String: Any] {
         var o: [String: Any] = ["cloud": cloud]
         if target != .auto { o["target"] = target.rawValue }
+        if displayMode != .copy { o["display"] = displayMode.rawValue }
+        if engine != .model { o["engine"] = engine.rawValue }
         return o
     }
 

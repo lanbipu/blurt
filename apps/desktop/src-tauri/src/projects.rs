@@ -124,12 +124,41 @@ pub fn add(runner: &Runner, path: &str) -> Result<Value, String> {
     runner.run("projects.py", &["add".into(), path.into()], None, Duration::from_secs(30)).map_err(String::from)
 }
 
+/// Locate…: is the folder the user picked for project `id` that project's folder, moved or renamed? Its store says
+/// whose it is (`.blurt/store.json` "project", the Mac's ProjectStore.locatePick): "same", "other" (another
+/// project's), "empty" (no Blurt store there).
+pub fn locate_pick(folder: &Path, id: &str) -> &'static str {
+    match settings::read_json(&folder.join(".blurt").join("store.json")) {
+        Some(v) if v["project"].as_str() == Some(id) => "same",
+        Some(v) if v["project"].is_string() => "other",
+        _ => "empty",
+    }
+}
+
 pub fn use_project(runner: &Runner, id: &str) -> Result<Value, String> {
     runner.run("projects.py", &["use".into(), id.into()], None, Duration::from_secs(20)).map_err(String::from)
 }
 
 pub fn set(runner: &Runner, id: &str, patch: &Value) -> Result<Value, String> {
     runner.run("projects.py", &["set".into(), id.into(), "--json".into(), patch.to_string()], None, Duration::from_secs(20)).map_err(String::from)
+}
+
+/// The user's order (the sidebar, dragged): these first, in this order — ⌘5–⌘9 follow it; using a project never
+/// reorders (projects.py order).
+pub fn order(runner: &Runner, ids: &[String]) -> Result<Value, String> {
+    let mut args = vec!["order".to_string()];
+    args.extend(ids.iter().cloned());
+    runner.run("projects.py", &args, None, Duration::from_secs(20)).map_err(String::from)
+}
+
+/// Remove from Blurt (the folder and its items stay): the answer carries the entry as it was, for `restore`.
+pub fn remove(runner: &Runner, id: &str) -> Result<Value, String> {
+    runner.run("projects.py", &["remove".into(), id.into()], None, Duration::from_secs(20)).map_err(String::from)
+}
+
+/// Undo of `remove`: exactly what it answered goes back (name, key, settings, place in the list, current or not).
+pub fn restore(runner: &Runner, removed: &Value) -> Result<Value, String> {
+    runner.run("projects.py", &["restore".into(), "--json".into(), removed.to_string()], None, Duration::from_secs(20)).map_err(String::from)
 }
 
 /// `YYYYMMDD-HHMMSS`, local time (the session dir names every host uses).
@@ -158,6 +187,17 @@ fn unique(p: PathBuf) -> PathBuf {
 /// The open shots batch of the capture store (the newest `<ts>-shots` session nobody has processed yet), or a new one.
 pub fn shots_session(reg: &Registry) -> (Option<String>, PathBuf) {
     let (project, store) = reg.capture_store();
+    (project, open_shots_session(&store))
+}
+
+/// The open shots batch of Unassigned (the inbox store), whatever the current project: where things dropped on the
+/// island hang (drag-drop.md §3 — "hang it" is what was asked, not "file it").
+pub fn inbox_shots_session() -> PathBuf {
+    open_shots_session(&paths::inbox_store())
+}
+
+/// `store`'s newest shots batch still collecting, else a new one's path.
+fn open_shots_session(store: &Path) -> PathBuf {
     let dir = store.join("sessions");
     let open = std::fs::read_dir(&dir)
         .ok()
@@ -167,7 +207,7 @@ pub fn shots_session(reg: &Registry) -> (Option<String>, PathBuf) {
         .map(|e| e.path())
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().ends_with("-shots")) && is_open_batch(p))
         .max();
-    (project, open.unwrap_or_else(|| unique(dir.join(format!("{}-shots", timestamp())))))
+    open.unwrap_or_else(|| unique(dir.join(format!("{}-shots", timestamp()))))
 }
 
 /// A shots session still collecting: no agent has written its items yet.

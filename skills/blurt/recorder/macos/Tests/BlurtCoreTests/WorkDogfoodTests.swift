@@ -1,36 +1,10 @@
-// dogfood-2 (work): the hand-off is checked before its panel opens (HandOffCheck), an organising failure is put on
-// the step it belongs to (OrganizeSteps), a job's reason for people is kept apart from its raw message (JobError),
-// and sessions.py's refusals carry what the app needs to say them in words (SessionsError).
+// dogfood-2 (work): an organising failure is put on the step it belongs to (OrganizeSteps), a job's reason for people
+// is kept apart from its raw message (JobError), and scan findings are said once.
 import Foundation
 import XCTest
 @testable import BlurtCore
 
 final class WorkDogfoodTests: XCTestCase {
-    typealias I = HandOffCheck.Item
-
-    func testHandOffIsCheckedBeforeThePanelOpens() {
-        let none: (String) -> Bool = { _ in false }
-        // W30: everything discarded — a reason (with Restore), never a bare beep
-        XCTAssertEqual(HandOffCheck.block([I(itemID: "HS-1", state: "discarded", projectID: "p")], isLive: none), .discarded)
-        // to verify / done / won't do: reopen first
-        XCTAssertEqual(HandOffCheck.block([I(itemID: "HS-1", state: "done", projectID: "p")], isLive: none), .finished(state: "done"))
-        XCTAssertEqual(HandOffCheck.block([I(itemID: "HS-1", state: "to_verify", projectID: "p")], isLive: none), .finished(state: "to_verify"))
-        // W33: in progress with a session still going → that session (never the panel with a raw bad_transition)
-        let live = [I(itemID: "HS-2", state: "in_progress", projectID: "p", job: "j-1")]
-        XCTAssertEqual(HandOffCheck.block(live, isLive: { $0 == "j-1" }), .withSession(itemID: "HS-2", job: "j-1"))
-        // …and with a session that is over: it may go again (sessions.py takes it back first)
-        XCTAssertNil(HandOffCheck.block(live, isLive: none))
-        XCTAssertNil(HandOffCheck.block([I(itemID: "HS-3", state: "handed_off", projectID: "p", job: "j-9")], isLive: none))
-        // a file that can't be read comes first; projects as before
-        XCTAssertEqual(HandOffCheck.block([I(itemID: "A-4", state: "new", projectID: "p", unreadable: true)], isLive: none), .unreadable)
-        XCTAssertEqual(HandOffCheck.block([I(itemID: "A-1", state: "new", projectID: "a"), I(itemID: "B-1", state: "todo", projectID: "b")],
-                                          isLive: none), .mixedProjects)
-        XCTAssertEqual(HandOffCheck.block([I(itemID: "IN-1", state: "new", projectID: "inbox")], isLive: none), .needsProject)
-        XCTAssertNil(HandOffCheck.block([I(itemID: "A-1", state: "new", projectID: "a"), I(itemID: "A-2", state: "discarded", projectID: "b")],
-                                        isLive: none))      // discarded ones are left out, not counted against the rest
-        XCTAssertNil(HandOffCheck.block([], isLive: none))
-    }
-
     func testAnOrganisingFailureIsPutOnItsOwnStep() {
         // W25: login, quota, network and model failures are the agent's, not transcription's
         for c in ["auth", "quota", "network", "model"] {
@@ -49,6 +23,50 @@ final class WorkDogfoodTests: XCTestCase {
         XCTAssertEqual(OrganizeSteps.onFailure(failureClass: nil, transcribed: false).map(\.step), ["transcribe"])
     }
 
+    /// #107: on a Mac without ffmpeg, `transcribe.py run` stopped on the missing ffprobe, the agent wrote an empty
+    /// batch, and the job said done with no items. Without the recording's words that is a failure; with them, or where
+    /// no words were expected, an empty batch is an honest "nothing to file".
+    func testAnEmptyBatchWithoutTheWordsIsAFailure() {
+        XCTAssertTrue(OrganizeSteps.emptyBatchFailed(captures: false, shots: false, videoOnly: false, transcribed: false))
+        // the words are there (an empty transcript counts): nothing to file
+        XCTAssertFalse(OrganizeSteps.emptyBatchFailed(captures: false, shots: false, videoOnly: false, transcribed: true))
+        // no words to miss: a few captures, a shots session, a video kept without its mic
+        XCTAssertFalse(OrganizeSteps.emptyBatchFailed(captures: true, shots: false, videoOnly: false, transcribed: false))
+        XCTAssertFalse(OrganizeSteps.emptyBatchFailed(captures: false, shots: true, videoOnly: false, transcribed: false))
+        XCTAssertFalse(OrganizeSteps.emptyBatchFailed(captures: false, shots: false, videoOnly: true, transcribed: false))
+    }
+
+    func testAMissingToolsLineIsReadFromTheRunsOutput() {
+        let plain = OrganizeSteps.missingTool(in: "exit code 1\nERROR: ffprobe not found on PATH. Install it first: brew install ffmpeg\n")
+        XCTAssertEqual(plain?.tool, "ffprobe")
+        XCTAssertEqual(plain?.install, "brew install ffmpeg")
+        // quoted in an agent's log: the \n that ends the line there is not part of the hint
+        let quoted = OrganizeSteps.missingTool(in: "stderr: \"ERROR: ffmpeg not found on PATH. Install it first: winget install Gyan.FFmpeg\\n\"\n")
+        XCTAssertEqual(quoted?.tool, "ffmpeg")
+        XCTAssertEqual(quoted?.install, "winget install Gyan.FFmpeg")
+        XCTAssertNil(OrganizeSteps.missingTool(in: "exit code 1\nnothing about a tool\n"))
+    }
+
+    /// Nothing was filed and a script's line says which tool this Mac hasn't got: that is the failure, whether the agent
+    /// stopped there (no batch) or went on to an empty one, and whether or not the words got there first.
+    func testAMissingToolIsWhyNothingWasFiledHoweverTheRunEnded() {
+        let line = "transcribe.py run /Users/a/r/recording.mp4\n  exited 1\n  ERROR: ffprobe not found on PATH. Install it first: brew install ffmpeg\n"
+        let tool = OrganizeSteps.EmptyRun.missingTool(tool: "ffprobe", install: "brew install ffmpeg")
+        for batch in [false, true] {
+            for transcribed in [false, true] {
+                XCTAssertEqual(OrganizeSteps.emptyRun(hasBatch: batch, output: line, captures: false, shots: false, videoOnly: false,
+                                                       transcribed: transcribed), tool)
+            }
+        }
+        // no tool missing: an empty batch without the words is the failure; no batch at all is for the run's output to say
+        XCTAssertEqual(OrganizeSteps.emptyRun(hasBatch: true, output: "exit code 1\n", captures: false, shots: false, videoOnly: false,
+                                               transcribed: false), .noTranscript)
+        XCTAssertNil(OrganizeSteps.emptyRun(hasBatch: false, output: "exit code 1\n", captures: false, shots: false, videoOnly: false, transcribed: false))
+        // the words were there, or none were expected: nothing to file is an honest result
+        XCTAssertNil(OrganizeSteps.emptyRun(hasBatch: true, output: "", captures: false, shots: false, videoOnly: false, transcribed: true))
+        XCTAssertNil(OrganizeSteps.emptyRun(hasBatch: true, output: "", captures: true, shots: false, videoOnly: false, transcribed: false))
+    }
+
     func testAJobKeepsItsReasonForPeopleApartFromItsRawMessage() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("blurt-workdf-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -65,30 +83,6 @@ final class WorkDogfoodTests: XCTestCase {
         // the first agent did it: nothing to say
         XCTAssertNil(try XCTUnwrap(JobFold.job(["id": "j-2", "type": "process", "state": "done", "created": "2026-10-25T10:00:00+08:00",
                                                       "organizer": ["agent": "claude", "instead_of": []]])).organizer)
-    }
-
-    func testSessionsRefusalsCarryWhatTheAppSays() {
-        let e = SessionsError(json: ["ok": false, "code": "auth", "error": "Claude Code isn't logged in — run claude",
-                                     "agent": "claude", "fix": "在终端运行 claude，然后输入 /login"], fallback: "failed")
-        XCTAssertEqual(e.code, "auth")
-        XCTAssertEqual(e.agent, "claude")
-        XCTAssertEqual(e.fix, "在终端运行 claude，然后输入 /login")
-        let busy = SessionsError(json: ["ok": false, "code": "already_dispatched", "job": "j-1", "id": "HS-2"], fallback: "failed")
-        XCTAssertEqual(busy.job, "j-1")
-        XCTAssertEqual(busy.itemID, "HS-2")
-        XCTAssertEqual(SessionsError(json: [:], fallback: "missing_dependency").code, "missing_dependency")
-        XCTAssertNil(SessionsError(json: ["fix": "", "id": ""], fallback: "x").fix)
-    }
-
-    func testTakenBackNoteReadsRightForOneItemAndIsNotACheckmark() {
-        let one = DispatchWarning(code: "taken_back", jobs: [], items: ["U1"])
-        let two = DispatchWarning(code: "taken_back", jobs: [], items: ["U1", "U2"])
-        XCTAssertEqual(one.noteKey, "warning.taken_back.one")
-        XCTAssertEqual(two.noteKey, "warning.taken_back")
-        XCTAssertEqual(one.symbol, "info.circle")
-        XCTAssertEqual(DispatchWarning(code: "no_git", jobs: [], items: []).symbol, "info.circle")
-        XCTAssertEqual(DispatchWarning(code: "draft_confirmed", jobs: [], items: ["U1"]).symbol, "checkmark.circle")
-        XCTAssertEqual(DispatchWarning(code: "draft_confirmed", jobs: [], items: ["U1"]).noteKey, "warning.draft_confirmed")
     }
 
     func testScanFindingsAreSaidOncePerRunAndSkippedFilesToo() {

@@ -73,7 +73,7 @@ final class VoiceInput {
     private var heardSpeech = false
     /// this take's live transcript (LiveTranscript's session)
     private var liveSession = 0
-    /// Structured for this note (⇧ alone, or the island's list mark): its words go through the structuring pass
+    /// Structured for this note (⇧ double-tapped, or the island's list mark): its words go through the structuring pass
     private(set) var structured = false
     private var lone = LoneShift()
     private var keyMonitors: [Any] = []
@@ -140,7 +140,7 @@ final class VoiceInput {
 
     // MARK: Structured
 
-    /// ⇧ alone while it listens, or the island's list mark: Structured for this note, or back. The island's ear says
+    /// ⇧ double-tapped while it listens, or the island's list mark: Structured for this note, or back. The island's ear says
     /// which; a line explains it the first couple of times (record.voice.style_hint_shown).
     func toggleStructured(via: String) {
         guard active else { return }
@@ -162,6 +162,10 @@ final class VoiceInput {
     /// A key or mouse event while the note listens (dictation's listener, or this note's own monitors).
     func keyEvent(_ e: DictationTrigger.Event) {
         guard active else { return }
+        // the same gesture a dictation has: ⇧ twice (or once, when the user chose single in Settings)
+        lone.mode = Dictation.modifierTapShift
+        lone.doubleTapWindow = Dictation.modifierDoubleTapWindow
+        lone.cooldown = Dictation.modifierCooldown
         if lone.handle(e) { toggleStructured(via: "shift") }
     }
 
@@ -201,8 +205,24 @@ final class VoiceInput {
 
     // MARK: listening
 
+    /// The iPhone app: the next note is heard through the phone (RemoteMicFeed), when the phone uses its own microphone. Taken by the
+    /// next start; told when that note is over.
+    var phoneFeed: RemoteMicFeed?
+    private var heardThroughPhone = false
+
+    /// The phone couldn't have its microphone for the note it just asked for (a call has it), or was set not to use it:
+    /// a note that has heard nothing from it yet starts again with this Mac's microphone, without a sound or a word.
+    func phoneMicUnavailable() {
+        guard active, heardThroughPhone, let v = voice, v.firstAudioAfter == nil else { return }
+        heardThroughPhone = false               // the phone has let it go already
+        finish(keep: false, via: "no_mic")      // dropped quietly: nothing was heard
+        start()
+    }
+
     private func start() {
         island.foldForActivity()
+        let feed = phoneFeed
+        phoneFeed = nil
         guard !active else { return }
         // one listener at a time: dictation has the microphone (and Esc) until it is done
         if Dictation.shared.phase == .listening {
@@ -216,6 +236,8 @@ final class VoiceInput {
         let url = b.dir.appendingPathComponent("shots/\(ShotBatch.name(k)).wav")
         let v = NoteVoice(url: url)
         v.inject = ProcessInfo.processInfo.environment["BLURT_TEST_MIC_WAV"] ?? ProcessInfo.processInfo.environment["BLURT_NOTE_WAV"]
+        v.phoneFeed = feed
+        heardThroughPhone = feed != nil
         let pauseEnds = VoiceInput.endOnPause
         v.silenceToEnd = pauseEnds ? silence : .infinity
         v.noSpeechTimeout = pauseEnds ? 8 : 20
@@ -226,7 +248,7 @@ final class VoiceInput {
             if self.levels.count > 120 { self.levels.removeFirst(self.levels.count - 120) }
         }
         v.onSpeech = { [weak self] in self?.heardSpeech = true }
-        v.onFirstAudio = { [weak self] in if self?.voice === v { DictationSound.start.play() } }     // as dictation's
+        v.onFirstAudio = { [weak self, weak v] in if let v = v, self?.voice === v, DictationSound.start.play() { v.cueStarted() } }     // as dictation's
         v.onEnd = { [weak self] e in
             guard let self = self, self.voice === v else { return }
             if e == .maxed { island.toast(Loc.t("capture.voice.maxed", table: "Capture", Island.clock(self.maxSeconds)), actionTitle: nil, action: nil) }
@@ -254,7 +276,6 @@ final class VoiceInput {
         startedAt = Date()
         active = true
         watchKeys()
-        Dictation.shared.updateShiftFilter()
         Self.warmSpeechModel()
         if !NoteBubble.shared.isOpen { registerHotkey(.voiceEsc, key: kVK_Escape, mods: 0) }
         escCancels = true
@@ -293,8 +314,13 @@ final class VoiceInput {
     /// dictation: its own model (record.dictation.asr_model / the recommended one) — a running server is asked to
     /// load it, a new one preloads it.
     static func warmSpeechModel(dictation: Bool = false) {
-        // macOS's recogniser runs in this process (AppleSpeech): no speech server to start, no memory held
-        if AppleSpeech.forNotes { return }
+        // macOS's recogniser runs in this process (AppleSpeech): no speech server to start, no memory held — except
+        // for dictation with only my voice on, which the server judges (vp_gate): started without a speech model
+        if AppleSpeech.forNotes {
+            guard dictation, Dictation.onlyMyVoice, !WarmServer.running("asr-serve"), server?.isRunning != true else { return }
+            server = WarmSpawn.start("transcribe.py", ["serve", "--no-download"], server: "asr-serve")
+            return
+        }
         if dictation && WarmServer.running("asr-serve") {
             // a run file can name a server that will never answer (stuck since an app long gone, or ours hung): the
             // key-down asks it, and one that is stuck is replaced — on a relaunch too (v0.9 dogfood: every take
@@ -478,6 +504,10 @@ final class VoiceInput {
 
     private func finish(keep: Bool, ended: Bool = false, via: String) {
         guard active, let v = voice, let b = batch else { return }
+        if heardThroughPhone {
+            heardThroughPhone = false
+            RemoteMicFeed.shared.onListen?(false)
+        }
         let dur = v.elapsed
         // BlurtCore VoiceKeep: a note the user ended is kept when it lasted and wasn't digital silence, even if the room
         // hid the speech from the endpointer — the speech model decides (no words → kept as audio, "Retry")
@@ -504,7 +534,6 @@ final class VoiceInput {
         holding = false
         releaseEsc()
         unwatchKeys()
-        Dictation.shared.updateShiftFilter()
         let structure = structured
         emit(["event": "voice_end", "kept": kept, "duration": (dur * 100).rounded() / 100, "via": via,
               "pieces": st?.count ?? 0, "heard_speech": heardSpeech, "peak_db": Double((v.peakDB * 10).rounded() / 10),
@@ -518,7 +547,8 @@ final class VoiceInput {
         if kept {
             if project.isInbox {
                 // a card: it shows the words heard so far at once, then its own (CardNote.heard) — the panel goes now,
-                // where it is, instead of lingering over the card row
+                // where it is, instead of lingering over the card row; the last piece's words go to the card only
+                st?.onLive = nil
                 LiveTranscript.shared.end(session: live, after: 0.3)
             } else {
                 // filed: the words stay a moment once the last piece is in
@@ -733,10 +763,13 @@ final class VoiceNoteStream {
             let r = VoiceInput.transcribePiece(url, prior: DictationStitch.joinPieces(windowTexts, pauses: wgaps))
             try? FileManager.default.removeItem(at: url)
             let again = (r?["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !again.isEmpty { text = again }        // nothing back: the pieces' own text, never worse than before
+            // nothing back, or an answer that lost what the pieces heard (a language half of a mixed window): the
+            // pieces' own text, never worse than before
+            let lost = again.isEmpty ? nil : DictationStitch.rehearLoss(said: said, answer: again)
+            if !again.isEmpty, lost == nil { text = again }
             emit(["event": "voice_rehear", "id": id, "pieces": pieces.count, "ms": Int((CACurrentMediaTime() - t0) * 1000),
                   "audio_s": (Double(samples.count) / NoteVoice.rate * 100).rounded() / 100, "ok": !again.isEmpty,
-                  "changed": !again.isEmpty && again != said])
+                  "changed": !again.isEmpty && lost == nil && again != said, "lost": lost ?? NSNull()])
         }
         windowTexts.append(text)
         windowLast.append(pieces.upperBound - 1)

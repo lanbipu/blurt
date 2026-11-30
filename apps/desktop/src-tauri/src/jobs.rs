@@ -1,10 +1,11 @@
-//! Jobs — everything that is happening (contract K4): recordings, snaps, voice notes, sorting, filing, agent sessions.
+//! Jobs — everything that is happening (contract K4): recordings, snaps, voice notes, sorting, filing.
 //! `$BLURT_HOME/jobs/<id>.json` is written only by the job's owner; anyone else appends to `<id>.events.jsonl`, and
 //! every reader folds those events over the json the same way (here, `jobs.py`, and the macOS JobStore), so a job's
 //! state is current even while its owner isn't running.
 //!
-//! The app owns record / snap / voice / process jobs ([`JobWriter`]); sessions.py owns agent jobs, projects.py route
-//! jobs. [`transitions`] turns two snapshots into what deserves a word to the user (the K4 reminder rules are applied
+//! The app owns record / snap / voice / process jobs ([`JobWriter`]); projects.py owns route jobs. Agent jobs older
+//! versions left behind (in-app agent sessions, gone) aren't listed.
+//! [`transitions`] turns two snapshots into what deserves a word to the user (the K4 reminder rules are applied
 //! by the caller: never open anything, system notifications only when Blurt isn't in front).
 
 use std::collections::{BTreeSet, HashMap};
@@ -42,8 +43,8 @@ pub fn id_of(p: &Path) -> Option<String> {
     name.starts_with("j-").then(|| name.split('.').next().unwrap_or("").to_string()).filter(|s| !s.is_empty())
 }
 
-/// K4's fold: events in order; a step replaces the one with its id, `status` goes to agent.status / status_at /
-/// status_source, `state` and `progress` replace, `items` are added to the set.
+/// K4's fold: events in order; a step replaces the one with its id, `state` and `progress` replace, `items` are added
+/// to the set.
 pub fn fold(mut job: Value, events: &str) -> Value {
     for line in events.lines() {
         let Ok(e) = serde_json::from_str::<Value>(line.trim()) else { continue };
@@ -63,14 +64,6 @@ pub fn fold(mut job: Value, events: &str) -> Value {
                 },
                 None => job["steps"] = json!([step]),
             }
-        }
-        if let Some(st) = e.get("status") {
-            if !job.get("agent").is_some_and(Value::is_object) {
-                job["agent"] = json!({});
-            }
-            job["agent"]["status"] = st.clone();
-            job["agent"]["status_at"] = t.clone();
-            job["agent"]["status_source"] = e.get("source").cloned().unwrap_or(Value::Null);
         }
         if let Some(s) = e.get("state") {
             job["state"] = s.clone();
@@ -127,7 +120,83 @@ pub fn list(active_only: bool, limit: usize) -> Vec<Value> {
         .filter_map(|p| id_of(&p))
         .collect();
     ids.sort_unstable_by(|a, b| b.cmp(a));
-    ids.iter().filter_map(|id| load(id)).filter(|j| !active_only || is_active(j)).take(limit).collect()
+    ids.iter()
+        .filter_map(|id| load(id))
+        .filter(|j| j["type"] != "agent" && (!active_only || is_active(j)))
+        .take(limit)
+        .collect()
+}
+
+/// How long a failed organising job stays listed (the Mac's JobFailures.keep): a recording whose organising failed
+/// has no items to reach it from, so it waits for a Retry or a Dismiss.
+pub const FAILURE_KEEP_SECS: i64 = 7 * 24 * 3600;
+
+fn time_of(v: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    v.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+}
+
+/// The failures still waiting (BlurtCore JobFailures.waiting): organising or routing that failed in the last week, not
+/// dismissed, and not replaced by a later run for the same recording (or the same items).
+pub fn waiting_failures(jobs: &[Value], now: chrono::DateTime<chrono::FixedOffset>) -> Vec<String> {
+    let created = |j: &Value| time_of(&j["created"]);
+    jobs.iter()
+        .filter(|j| {
+            j["state"] == "failed" && matches!(j["type"].as_str(), Some("process" | "route")) && j["dismissed"] != json!(true)
+                && time_of(&j["ended"]).or_else(|| created(j)).is_some_and(|t| (now - t).num_seconds() < FAILURE_KEEP_SECS)
+        })
+        .filter(|j| {
+            let items: BTreeSet<&str> = j["items"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            !jobs.iter().any(|o| {
+                o["id"] != j["id"] && o["type"] == j["type"] && created(o) > created(j)
+                    && match j["session"].as_str() {
+                        Some(s) => o["session"].as_str().is_some_and(|x| paths::normalize(Path::new(x)) == paths::normalize(Path::new(s))),
+                        None => !items.is_empty() && o["items"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<BTreeSet<_>>() == items,
+                    }
+            })
+        })
+        .filter_map(|j| j["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The main window's jobs: the newest `limit`, and every failure still waiting however old it is in that count —
+/// those carry `"waiting": true` (the list shows them until Retry or Dismiss).
+pub fn list_for_window(limit: usize) -> Vec<Value> {
+    let all = list(false, usize::MAX);
+    let now = chrono::Local::now().fixed_offset();
+    let waiting: BTreeSet<String> = waiting_failures(&all, now).into_iter().collect();
+    all.into_iter()
+        .enumerate()
+        .filter(|(i, j)| *i < limit || j["id"].as_str().is_some_and(|id| waiting.contains(id)))
+        .map(|(_, mut j)| {
+            let id = j["id"].as_str().unwrap_or("").to_string();
+            if waiting.contains(&id) {
+                j["waiting"] = json!(true);
+            }
+            // its output, for Show Log (process jobs the app ran)
+            let log = paths::jobs_dir().join(format!("{id}.log"));
+            if log.is_file() {
+                j["log"] = json!(log.to_string_lossy());
+            }
+            j
+        })
+        .collect()
+}
+
+/// Dismiss a failed job: it leaves the list (the Mac's JobFiles.rewrite → dismissed). Only an ended job, whose owner
+/// writes it no more.
+pub fn dismiss(id: &str) -> Result<(), String> {
+    if !id.starts_with("j-") || id.contains(['/', '\\', '.']) {
+        return Err(format!("not a job: {id}"));
+    }
+    let p = paths::jobs_dir().join(format!("{id}.json"));
+    let mut job: Value = serde_json::from_slice(&std::fs::read(&p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if load(id).is_some_and(|j| is_active(&j)) {
+        return Err("running".into());
+    }
+    job["dismissed"] = json!(true);
+    let tmp = paths::jobs_dir().join(format!(".{id}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&job).unwrap_or_default()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
 }
 
 /// A job the app owns (record / snap / voice / process). Every change rewrites `<id>.json` atomically, after
@@ -203,8 +272,23 @@ impl JobWriter {
         self.save();
     }
 
+    /// One more field on the job (`organizer`: who organised it instead of whom).
+    pub fn set(&self, key: &str, value: Value) {
+        self.job.lock().unwrap()[key] = value;
+        self.save();
+    }
+
     pub fn set_captures(&self, n: &[u64]) {
         self.job.lock().unwrap()["captures"] = json!(n);
+        self.save();
+    }
+
+    /// Captures filed straight into a project (capture.rs file_now: captures.py, no agent, 0 tokens): the island says
+    /// "Filed to X" itself, so its end is no "Organized" news.
+    pub fn mark_filed(&self) {
+        let mut job = self.job.lock().unwrap();
+        job["filed"] = json!(true);
+        drop(job);
         self.save();
     }
 
@@ -223,6 +307,7 @@ impl JobWriter {
                     s["state"] = json!(match (state, s["state"].as_str()) {
                         ("done", Some("running")) => "done",
                         ("done", _) => "skipped",
+                        ("cancelled", _) => "skipped", // stopped (Stop, quitting): nothing failed
                         _ => "failed",
                     });
                     s["ended"] = json!(now);
@@ -245,8 +330,6 @@ pub enum Notice {
     /// a sorting job finished: n items wait for review
     Sorted { job: String, title: Option<String>, items: usize, long: bool },
     Failed { job: String, kind: String, code: String, long: bool },
-    /// an agent session asks for the user / finished a turn / exited
-    Agent { job: String, agent: String, status: String, items: Vec<String> },
 }
 
 fn secs_between(a: &Value, b: &Value) -> f64 {
@@ -268,7 +351,7 @@ pub fn transitions(prev: &HashMap<String, Value>, now: &[Value]) -> Vec<Notice> 
         let long = secs_between(&j["started"], &j["ended"]) >= 20.0;
         if before["state"] != j["state"] {
             match (kind.as_str(), state) {
-                ("process", "done") => out.push(Notice::Sorted {
+                ("process", "done") if j["filed"] != json!(true) => out.push(Notice::Sorted {
                     job: id.clone(),
                     title: j["title"].as_str().map(str::to_owned),
                     items: j["items"].as_array().map_or(0, Vec::len),
@@ -283,28 +366,8 @@ pub fn transitions(prev: &HashMap<String, Value>, now: &[Value]) -> Vec<Notice> 
                 _ => {}
             }
         }
-        if kind == "agent" {
-            let st = j.pointer("/agent/status").and_then(Value::as_str).unwrap_or("");
-            let was = before.pointer("/agent/status").and_then(Value::as_str).unwrap_or("");
-            if st != was && matches!(st, "waiting_input" | "turn_done" | "exited") {
-                out.push(Notice::Agent {
-                    job: id.clone(),
-                    agent: j.pointer("/agent/id").and_then(Value::as_str).unwrap_or("agent").to_string(),
-                    status: st.to_string(),
-                    items: window_items(j),
-                });
-            }
-        }
     }
     out
-}
-
-/// The item ids an agent window works on (its tmux window name, `BA-12,BA-13`), for notices and the island.
-pub fn window_items(j: &Value) -> Vec<String> {
-    j.pointer("/agent/tmux/name")
-        .and_then(Value::as_str)
-        .map(|n| n.split(',').map(str::to_owned).collect())
-        .unwrap_or_default()
 }
 
 /// Ids of jobs whose files changed (the watcher's paths).
@@ -315,6 +378,9 @@ pub fn changed_ids(paths: &[PathBuf]) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests that point BLURT_HOME somewhere of their own run one at a time.
+    static HOME: Mutex<()> = Mutex::new(());
 
     #[test]
     fn ids_and_files() {
@@ -328,18 +394,15 @@ mod tests {
 
     #[test]
     fn fold_follows_k4() {
-        let job = json!({"id": "j", "type": "agent", "state": "running", "items": ["u1"],
-            "steps": [{"id": "launch", "state": "done"}, {"id": "work", "state": "pending"}], "agent": {"status": "running"}});
+        let job = json!({"id": "j", "type": "process", "state": "running", "items": ["u1"],
+            "steps": [{"id": "prepare", "state": "done"}, {"id": "work", "state": "pending"}]});
         let ev = [
-            r#"{"t":"2026-10-22T10:00:01+08:00","source":"hook","event":"Notification","status":"waiting_input"}"#,
             r#"{"t":"2026-10-22T10:00:02+08:00","source":"items","event":"step","step":{"id":"work","state":"running","progress":0.5},"items":["u2","u1"]}"#,
             "not json",
-            r#"{"t":"2026-10-22T10:00:03+08:00","source":"tmux","event":"pane-dead","status":"exited","state":"done","progress":1}"#,
+            r#"{"t":"2026-10-22T10:00:03+08:00","source":"items","event":"done","state":"done","progress":1}"#,
         ]
         .join("\n");
         let f = fold(job, &ev);
-        assert_eq!(f["agent"]["status"], "exited");
-        assert_eq!(f["agent"]["status_source"], "tmux");
         assert_eq!(f["state"], "done");
         assert_eq!(f["progress"], 1);
         assert_eq!(f["items"], json!(["u1", "u2"]));
@@ -351,25 +414,26 @@ mod tests {
     fn notices() {
         let before: HashMap<String, Value> = [
             ("p".to_string(), json!({"id": "p", "type": "process", "state": "running"})),
-            ("a".to_string(), json!({"id": "a", "type": "agent", "state": "running", "agent": {"status": "running"}})),
             ("r".to_string(), json!({"id": "r", "type": "record", "state": "running"})),
+            ("f".to_string(), json!({"id": "f", "type": "process", "state": "running", "filed": true})),
         ]
         .into();
         let now = vec![
             json!({"id": "p", "type": "process", "state": "done", "items": ["u1", "u2"], "started": "2026-10-22T10:00:00+08:00", "ended": "2026-10-22T10:00:30+08:00"}),
-            json!({"id": "a", "type": "agent", "state": "running", "agent": {"id": "claude", "status": "waiting_input", "tmux": {"name": "BA-12,BA-13"}}}),
             json!({"id": "r", "type": "record", "state": "failed", "error": {"code": "io"}}),
             json!({"id": "new", "type": "process", "state": "done"}),
+            // filed by captures.py: the island said "Filed to X" already
+            json!({"id": "f", "type": "process", "state": "done", "filed": true, "items": ["u3"]}),
         ];
         let n = transitions(&before, &now);
-        assert_eq!(n.len(), 3, "{n:?}");
+        assert_eq!(n.len(), 2, "{n:?}");
         assert_eq!(n[0], Notice::Sorted { job: "p".into(), title: None, items: 2, long: true });
-        assert!(matches!(&n[1], Notice::Agent { status, items, .. } if status == "waiting_input" && items == &["BA-12", "BA-13"]));
-        assert!(matches!(&n[2], Notice::Failed { code, long: false, .. } if code == "io"));
+        assert!(matches!(&n[1], Notice::Failed { code, long: false, .. } if code == "io"));
     }
 
     #[test]
     fn writer_folds_others_events() {
+        let _home = HOME.lock().unwrap_or_else(|e| e.into_inner());
         let d = tempfile::tempdir().unwrap();
         std::env::set_var("BLURT_HOME", d.path());
         let w = JobWriter::new("process", Some("p1"), None, None, None, &["prepare", "write"]);
@@ -385,5 +449,35 @@ mod tests {
         assert!(j["events_offset"].as_u64().unwrap() > 0);
         assert_eq!(list(false, 10).len(), 1);
         assert!(list(true, 10).is_empty());
+    }
+
+    #[test]
+    fn failures_wait_a_week_until_retried_or_dismissed() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-18T12:00:00+08:00").unwrap();
+        let jobs = vec![
+            // retried: a later run for the same recording replaced it
+            json!({"id": "j-b", "type": "process", "state": "running", "session": "/s/rec1", "created": "2026-11-18T11:00:00+08:00"}),
+            json!({"id": "j-a", "type": "process", "state": "failed", "session": "/s/rec1", "created": "2026-11-18T10:00:00+08:00", "ended": "2026-11-18T10:01:00+08:00"}),
+            json!({"id": "j-c", "type": "process", "state": "failed", "session": "/s/rec2", "created": "2026-11-17T10:00:00+08:00", "ended": "2026-11-17T10:01:00+08:00"}),
+            json!({"id": "j-d", "type": "process", "state": "failed", "session": "/s/rec3", "created": "2026-11-01T10:00:00+08:00", "ended": "2026-11-01T10:01:00+08:00"}),
+            json!({"id": "j-e", "type": "process", "state": "failed", "session": "/s/rec4", "dismissed": true, "created": "2026-11-17T10:00:00+08:00", "ended": "2026-11-17T10:01:00+08:00"}),
+            json!({"id": "j-f", "type": "record", "state": "failed", "session": "/s/rec5", "created": "2026-11-17T10:00:00+08:00", "ended": "2026-11-17T10:01:00+08:00"}),
+        ];
+        assert_eq!(waiting_failures(&jobs, now), vec!["j-c".to_string()]);
+    }
+
+    #[test]
+    fn dismissed_failures_leave_the_list() {
+        let _home = HOME.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tempfile::tempdir().unwrap();
+        std::env::set_var("BLURT_HOME", d.path());
+        let w = JobWriter::new("process", None, Some(Path::new("/s/rec9")), None, None, &["prepare"]);
+        w.finish("failed", Some(("agent_exit", "codex exited with 1")));
+        assert_eq!(list_for_window(10)[0]["waiting"], json!(true));
+        assert!(dismiss("../x").is_err());
+        dismiss(&w.id).unwrap();
+        let j = &list_for_window(10)[0];
+        assert_eq!(j["dismissed"], json!(true));
+        assert!(j.get("waiting").is_none());
     }
 }

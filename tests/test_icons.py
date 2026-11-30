@@ -2,6 +2,7 @@
 and no UI source uses emoji or text glyphs as icons (assets/icons/tools/check_glyphs.py)."""
 from __future__ import annotations
 
+import platform
 import re
 import subprocess
 import sys
@@ -24,9 +25,10 @@ def test_icons_follow_the_grid():
     assert len(icons) >= 60
     assert [e for ic in icons for e in iconlib.lint(ic)] == []
     names = {i.name for i in icons}
-    for brand in ("chicken", "blurt", "egg", "hatch", "hatched", "peck", "bug", "spark", "document",
-                  "checkbox", "mic", "waveform", "snap", "agent", "agent-run", "mcp"):
+    for brand in ("bug", "spark", "document", "checkbox", "mic", "waveform", "snap", "agent", "agent-run", "mcp"):
         assert brand in names
+    for gone in ("chicken", "blurt", "egg", "egg-fill", "hatch", "hatched", "peck"):   # the old chick's line glyphs
+        assert gone not in names, gone
 
 
 KIND_ICONS = {"issue": "bug", "idea": "lightbulb", "note": "document", "task": "checkbox"}   # a custom lens: "tag"
@@ -72,7 +74,7 @@ def test_menu_bar_is_peeps_template_glyph():
     @2x, Resources/Peep/glyph-*.png), at rest and moving with what Blurt does — talking while you dictate (the beak with
     the voice level), listening to a voice note or the countdown, thinking while transcribing or organising, done,
     error, an idle blink — and still with Reduce Motion. No colour option (the v0.8 colour hen is gone). The Tauri tray
-    (Windows / Linux) still shows the `blurt` line glyph until it gets Peep."""
+    (Windows / Linux) shows Peep's flat mark (import_peep.py), no longer the `blurt` line glyph."""
     app = ROOT / "skills/blurt/recorder/macos/Sources/BlurtApp"
     mac = (app / "App/AppDelegate.swift").read_text()
     assert "MenuGlyph.shared.frame(.idle, 0)" in mac and "MenuIconTemplate" not in mac
@@ -92,19 +94,8 @@ def test_menu_bar_is_peeps_template_glyph():
         assert "menu_color" not in strings.read_text(), strings
     assert not list((ROOT / "skills/blurt/assets").glob("MenuIconTemplate*.png"))
     build = (ROOT / "assets/icons/tools/build.py").read_text()
-    assert 'TRAY_ICON = "blurt"' in build
-
-
-def test_blurt_line_glyph_is_a_bold_silhouette():
-    """The `blurt` line glyph (the Tauri tray's mark; the mac menu bar is Peep now): one filled silhouette, the face
-    knocked out, at least 16 pt of its 18 pt box, foot on a whole point."""
-    icon = next(i for i in iconlib.load_all() if i.name == "blurt")
-    assert [L.mode for L in icon.layers] == ["fill"]
-    x0, y0, x1, y1 = iconlib.extent(icon)
-    assert 0.5 <= x0 and 0.5 <= y0 and x1 <= 23.5 and y1 <= 23.5
-    assert (y1 - y0) * 0.75 >= 16 and (x1 - x0) * 0.75 >= 15, (x0, y0, x1, y1)
-    assert abs(y1 * 0.75 - round(y1 * 0.75)) < 0.01                 # the foot on a whole point
-    assert icon.layers[0].d.count("M") >= 4                        # outline + two eye holes + the beak hole
+    assert "TRAY_ICON" not in build and "def tray(" not in build
+    assert "tray-white.png" in (ROOT / "assets/brand/import_peep.py").read_text()
 
 
 PEEP = ROOT / "skills/blurt/recorder/macos/Sources/BlurtApp/Resources/Peep"
@@ -114,15 +105,13 @@ STATES = ("idle", "hello", "listening", "talking", "thinking", "done", "error")
 def test_peep_is_imported_from_its_release_package():
     """Peep has one source, the Blender model, and reaches the repo only through assets/brand/import_peep.py from the
     release package: the app's sprite sheets and glyph frames with peep.json, the app icon (.icns, the macOS 26 .icon,
-    the 1024 tiles), the brand SVGs, the README pictures and the review page's drawing. The 4A chick's generator and
-    the older logos are kept in assets/brand/legacy/ and drive nothing."""
+    the 1024 tiles), the brand SVGs, the README pictures and the review page's drawing. The old chicks (the 4A line
+    chick, the 1A round chick, the earlier logos) are gone from the repo; git history keeps them."""
     import json
     brand = ROOT / "assets/brand"
     assert (brand / "import_peep.py").exists()
-    for gone in ("chick.swift", "build.py", "glyph.svg", "logo.svg", "app-icon.svg"):
-        assert not (brand / gone).exists() and (brand / "legacy" / gone).exists(), gone
-    for old in ("logo-1.png", "logo-v0.8a.png", "logo-v0.9-4a.png"):
-        assert (brand / "legacy" / old).stat().st_size > 0, old
+    for gone in ("chick.swift", "build.py", "glyph.svg", "logo.svg", "app-icon.svg", "legacy"):
+        assert not (brand / gone).exists(), gone
     m = json.loads((PEEP / "peep.json").read_text())
     assert set(m["sets"]["dark"]["clips"]) == set(STATES), "the notch plays every state"
     assert {"idle", "hello", "done"} <= set(m["sets"]["paper"]["clips"])
@@ -164,7 +153,9 @@ def test_app_icon_has_a_dark_appearance_for_macos_26():
     assert re.search(r"<key>CFBundleIconName</key>\s*<string>AppIcon</string>", plist)
     assert re.search(r"<key>CFBundleIconFile</key>\s*<string>AppIcon</string>", plist)
     car = ROOT / "skills/blurt/recorder/macos/Sources/BlurtApp/Resources/Assets.car"
-    if subprocess.run(["which", "assetutil"], capture_output=True).returncode == 0:
+    # read with the assetutil of macOS 26 or later: a macOS 15 one (the CI runner) lists none of the stack's looks
+    macos = int((platform.mac_ver()[0] or "0").split(".")[0] or 0) if sys.platform == "darwin" else 0
+    if macos >= 26 and subprocess.run(["which", "assetutil"], capture_output=True).returncode == 0:
         info = json.loads(subprocess.run(["assetutil", "--info", str(car)], capture_output=True, text=True).stdout)
         looks = {e.get("Appearance") for e in info if e.get("Name") == "AppIcon" and e.get("AssetType") == "IconImageStack"}
         assert {"NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"} <= looks, looks
@@ -262,7 +253,8 @@ def test_brand_effects_stay_restrained():
                 or "node_modules" in p.parts:
             continue
         for i, line in enumerate(p.read_text().splitlines(), 1):
-            if web_banned.search(line):
+            # the onboarding title is the one place gradient text is allowed, as on the Mac (Onboarding.swift)
+            if web_banned.search(line) and not (p.name == "Welcome.tsx" and "wl-h1 g-text" in line):
                 hits.append(f"{p.relative_to(ROOT)}:{i}: {line.strip()}")
     assert hits == []
     import json
@@ -272,15 +264,18 @@ def test_brand_effects_stay_restrained():
 
 
 def test_cards_have_one_look():
-    """docs/design/system.md §3.2 (v1.0.7, BA-62): every set of cards is the Cards panel — Current and History are one
-    grid of the same tiles (OverviewTile, the picture 148 × 100) with the cards' one action cluster ([eye][···][Copy],
+    """docs/design/system.md §3.2 (v1.0.7, BA-62; v1.0.23 the Cards page): every set of cards is one grid of the same
+    tiles (CardTile, the picture at least 148 × 100) with the cards' one action cluster ([eye][···][Copy],
     CardChrome.CardActions — no gradient button on a tile) and one preview (CardPreview). The old Recently Dragged Out
-    rows (56 × 40 CaptureThumb tiles, TakenRow) are gone; done toasts carry the ok check."""
+    rows (56 × 40 CaptureThumb tiles, TakenRow) and ⌥H's floating Cards panel (CardsOverview) are gone; done toasts
+    carry the ok check."""
     app = ROOT / "skills/blurt/recorder/macos/Sources/BlurtApp"
-    overview = (app / "Capture/Island/CardsOverview.swift").read_text()
+    tile = (app / "Capture/Island/CardTile.swift").read_text()
+    page = (app / "MainWindow/CardsPage.swift").read_text()
     taken = (app / "Capture/TakenPanel.swift").read_text()
-    assert "CardActions(" in overview and "preview:" in overview and "BrandButton(" not in overview
-    assert "OverviewTile($0, overview: self, used: used)" in overview
+    assert "CardActions(" in tile and "preview:" in tile and "BrandButton(" not in tile
+    assert "CardTile(s, host: self, used: used, size: size)" in page
+    assert not (app / "Capture/Island/CardsOverview.swift").exists()
     assert "class TakenRow" not in taken and "class TakenThumb" not in taken and "CaptureThumb" not in taken
     assert not (app / "Capture/CaptureThumb.swift").exists()
     assert (app / "Capture/Island/CardPreview.swift").exists()
@@ -288,21 +283,64 @@ def test_cards_have_one_look():
     assert "t.icon = icon" in (app / "App/AppDelegate.swift").read_text()
 
 
-def test_web_mascot_outputs_are_copied_from_assets_mascot():
-    """The web still plays the 1A chick's frame strips (assets/mascot): they reach the web package unchanged and stay
-    small. The mac app no longer carries them."""
+def test_web_mascot_is_peep():
+    """Windows / Linux show Peep as the Mac does: @blurt/icons/mascot plays the release package's clay sheets (the notch
+    set without the contact shadow, cut per tier by import_peep.py — `s` for the island, `l` for the app window), each
+    app importing only its tier; the island's ear talks with the voice while you dictate, listens to a voice note and
+    thinks while captures are organised; the welcome says hello, the empty states idle. The Tauri app's icons and tray
+    are Peep's tiles and flat mark. The 1A chick's strips are gone."""
     import json
-    r = subprocess.run([sys.executable, str(ROOT / "assets/mascot/tools/build.py"), "--check"], capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout + r.stderr
-    m = json.loads((ROOT / "assets/mascot/mascot.json").read_text())
-    sheets = {c["sheet"] for c in m["clips"].values()}
-    assert {"idle", "listening", "thinking", "wobble", "hatching", "happy", "peck"} <= set(m["clips"])
-    assert sum((ROOT / f"assets/mascot/{s}.webp").stat().st_size for s in sheets) < 2.5 * 1024 * 1024
-    for name, c in m["clips"].items():
-        assert 8 <= c["frames"] <= 16, name
-        assert all(0 <= f < c["frames"] and t > 0 for f, t in c["timeline"]), name
-    assert not (ROOT / "skills/blurt/recorder/macos/Sources/BlurtApp/Resources/Mascot").exists()
-    assert '"Mascot"' not in (ROOT / "skills/blurt/scripts/record.py").read_text()
+    web = ROOT / "web/packages/icons"
+    m = json.loads((web / "peep/peep.json").read_text())
+    assert "import_peep.py" in m["_"]
+    assert {"idle", "listening", "talking", "thinking", "done", "error"} <= set(m["tiers"]["s"]["clips"])
+    assert {"idle", "hello", "done"} <= set(m["tiers"]["l"]["clips"])
+    sheets = list((web / "peep").glob("*.webp"))
+    assert sheets and sum(p.stat().st_size for p in sheets) < 800 * 1024
+    assert not (web / "mascot").exists() and not (ROOT / "assets/mascot").exists()
+    assert not (ROOT / "assets/brand/legacy").exists()
+    island = (ROOT / "web/apps/overlays/src/island.ts").read_text()
+    assert "import '@blurt/icons/peep-s'" in island and "setMascotLevel(" in island
+    assert "mascotHtml('talking', { size: 24, level: true })" in island and "mascotHtml('listening'" in island
+    for gone in ("'wobble'", "'hatching'", "'happy'", "ic('chicken'"):
+        assert gone not in island, gone
+    desk = ROOT / "web/apps/desktop/src"
+    assert "import '@blurt/icons/peep-l'" in (desk / "main.tsx").read_text()
+    assert "clip={last ? 'done' : 'hello'} then=\"idle\"" in (desk / "components/Welcome.tsx").read_text()
+    empty = (desk / "components/EmptyState.tsx").read_text()
+    assert "<Mascot clip={busy ? 'thinking' : 'idle'} size={80}" in empty  # idle at rest, thinking while a place loads
+    icons = ROOT / "apps/desktop/src-tauri/icons"
+    for n in ("icon.ico", "icon.png", "32x32.png", "64x64.png", "128x128.png", "128x128@2x.png", "icon.icns",
+              "tray-black.png", "tray-white.png"):
+        assert (icons / n).stat().st_size > 0, n
+    assert not (icons / "tray.svg").exists()
+    ico = (icons / "icon.ico").read_bytes()
+    assert ico[:4] == b"\0\0\1\0" and int.from_bytes(ico[4:6], "little") == 6, "16 24 32 48 64 256"
+
+
+def test_tray_marks_fit_each_size_and_share_one_shape():
+    """The Windows tray: Peep drawn for each notification-area size (16 / 20 / 24 / 32 px; tray.rs picks one by
+    SM_CXSMICON), black and white from one alpha so the eye is a hole on both taskbars (the package's white mark had it
+    filled in), the eye at least 3 px clear at 16; the take's dot and pause bars on whole pixels at every size."""
+    from PIL import Image
+    icons = ROOT / "apps/desktop/src-tauri/icons"
+    for n in (16, 20, 24, 32):
+        black = Image.open(icons / f"tray-black-{n}.png").convert("RGBA")
+        white = Image.open(icons / f"tray-white-{n}.png").convert("RGBA")
+        assert black.size == white.size == (n, n)
+        assert black.getchannel("A").tobytes() == white.getchannel("A").tobytes(), n
+        # the eye: a hole inside the body (mostly clear, alpha under half, surrounded by ink; its anti-aliased rim counts)
+        a = black.getchannel("A").load()
+        holes = [(x, y) for y in range(n) for x in range(n) if a[x, y] < 128 and 0 < x < n - 1
+                 and any(a[x - d, y] == 255 for d in range(1, x + 1)) and any(a[x + d, y] == 255 for d in range(1, n - x))
+                 and any(a[x, y - d] == 255 for d in range(1, y + 1)) and any(a[x, y + d] == 255 for d in range(1, n - y))]
+        assert len(holes) >= 9, (n, len(holes))
+        for take in ("rec-light", "rec-dark", "paused-light", "paused-dark"):
+            assert Image.open(icons / f"tray-{take}-{n}.png").size == (n, n)
+    big_b = Image.open(icons / "tray-black.png").getchannel("A").tobytes()
+    assert big_b == Image.open(icons / "tray-white.png").getchannel("A").tobytes()
+    tray = (ROOT / "apps/desktop/src-tauri/src/tray.rs").read_text()
+    assert "SM_CXSMICON" in tray and 'sized!("tray-white")' in tray
 
 
 def test_mac_mascot_is_peep_frames():
@@ -333,3 +371,51 @@ def test_mac_mascot_is_peep_frames():
     assert ".done : .hello, then: .idle" in (app / "Onboarding/Onboarding.swift").read_text()
     for gone in ("ChickenArt", "HenView", "HenMood", "drawEgg", "eggImage", "BLURT_MASCOT_DIR"):
         assert gone not in src, gone
+
+
+def _sf(icon: str) -> list[str]:
+    """The SF Symbols a family glyph stands for (sf-symbols.json, through its aliases): a generic glyph's candidates,
+    or a brand glyph's one `nearest` symbol."""
+    import json
+
+    m = json.loads((ROOT / "assets/icons/sf-symbols.json").read_text())
+    name = m["aliases"].get(icon, icon)
+    nearest = m["nearest"].get(name)
+    return m["generic"].get(name, []) + ([nearest] if nearest else [])
+
+
+# the SF Symbols that are one metaphor with another name ("terminal" and "apple.terminal" are both a prompt in a window)
+SAME = {"terminal": "apple.terminal", "command": "keyboard"}   # Shortcuts: ⌘ on the Mac, a keyboard where there is no ⌘ key (Windows, Linux)
+# one pane under two ids: the Mac's Remote is Windows / Linux's Phone (Blurt Remote reaches every host since v1.0.15)
+WIN_ID = {"remote": "phone"}
+
+
+def test_windows_settings_panes_use_the_macs_metaphors():
+    """Each Settings pane on Windows / Linux shows the glyph drawn for the SF Symbol the Mac's sidebar shows
+    (SettingsCatalog.panes; SettingsWindow overrides Agents with a terminal) — docs/design/windows-parity/icons.md."""
+    cat = (ROOT / "skills/blurt/recorder/macos/Sources/BlurtCore/SettingsCatalog.swift").read_text()
+    mac = {WIN_ID.get(k, k): v for k, v in re.findall(r'pane\("(\w+)", "[^"]+", "\w+", "([\w.]+)"', cat)}
+    win_src = (ROOT / "skills/blurt/recorder/macos/Sources/BlurtApp/Settings/SettingsWindow.swift").read_text()
+    if 'self == .agents ? "terminal"' in win_src:
+        mac["agents"] = "terminal"
+    ts = (ROOT / "web/apps/desktop/src/settings/catalog.ts").read_text()
+    win = dict(re.findall(r"\{ id: '(\w+)', title: '[^']+', icon: '([\w-]+)'", ts))
+    assert set(win) == set(mac), (set(win) ^ set(mac))
+    for pane, sym in mac.items():
+        assert SAME.get(sym, sym) in _sf(win[pane]), (pane, sym, win[pane], _sf(win[pane]))
+
+
+def test_windows_main_sidebar_uses_the_macs_metaphors():
+    """The main window's places: tray, half circle, the dashed ring, the list in a box, the character at the cursor
+    (SidebarController) — never the Windows build's own stand-ins."""
+    side = (ROOT / "web/apps/desktop/src/components/Sidebar.tsx").read_text()
+    glyphs = (ROOT / "web/apps/desktop/src/components/glyphs.tsx").read_text()
+    mac = (ROOT / "skills/blurt/recorder/macos/Sources/BlurtApp/MainWindow/SidebarController.swift").read_text()
+    for place, sym in [("inbox", "tray"), ("all", "list.bullet.rectangle"), ("dictation", "character.cursor.ibeam")]:
+        assert f'"{sym}"' in mac, sym
+        icon = re.search(rf"row\('{place}', [^<]+<Icon name=\"([\w-]+)\"", side).group(1)
+        assert sym in _sf(icon), (place, icon)
+    assert "circle.righthalf.filled" in mac and "<ProgressGlyph" in side and "name=\"progress\"" in glyphs
+    assert "circle.righthalf.filled" in _sf("progress") and "circle.dashed" in _sf("unassigned")
+    # the window's marks are the family's glyphs, not a second hand-drawn set
+    assert "<path" not in glyphs.replace("<path d={FOLDER}", "")

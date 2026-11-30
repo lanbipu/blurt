@@ -3,12 +3,13 @@ import { KindIcon, StatusRing } from "@blurt/ui/react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FixRecord, Item, WorkRecord } from "../host";
 import { fieldLabel } from "../fields";
+import { attachedFiles, fileFolder, fileKind, fileName, nameParts } from "../files";
 import { isEnter } from "../ime";
 import { listKey, type ListKey } from "../listedit";
 import { isTitle, kindOf, SEV, type ReviewStore } from "../store";
-import { Icon, type IconName } from "./Icon";
+import { FileIcon, Icon, type IconName } from "./Icon";
 import { cx, useStore } from "./ctx";
-import { agentName, StateControl } from "./Queue";
+import { namedAgent, StateControl } from "./Queue";
 import { isMacLike } from "./TopBar";
 import { MovePicker } from "./Views";
 
@@ -21,6 +22,8 @@ const RESERVED = new Set(["id", "uid", "kind", "title", "quote", "time", "frames
   "updated", "path", "store", "aliases", "language", "assignee", "enrich"]);
 /** shown by the kind's own layout (issue: its code refs): never repeated as a generic field */
 const CUSTOM = new Set(["code_refs"]);
+/** shown by a layout of their own on every kind (attached files: one row a file, AttachedFiles) */
+const OWN = new Set(["attachments"]);
 
 function format(i: Item, k: string, type: FieldType): string {
   if (type === "src") return i.source?.url || "";
@@ -340,6 +343,28 @@ function MoreMenu({ id, label, options, onPick }: { id: string; label: string; o
   );
 }
 
+/** The agent's summary on the verify card: three lines, then More / Less (the whole note is the history's too). */
+function VerifyNote({ note }: { note: string }) {
+  const s = useStore();
+  const [open, setOpen] = useState(false);
+  const [long, setLong] = useState(false);
+  const ref = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el && !open) setLong(el.scrollHeight > el.clientHeight + 2);
+  }, [note, open]);
+  return (
+    <>
+      <p ref={ref} className={cx("work-note", open && "open")}>{note}</p>
+      {(long || open) && (
+        <button className="linkbtn work-more-note" onClick={() => setOpen(!open)}>
+          {s.t(open ? "work.note.less" : "work.note.more")}
+        </button>
+      )}
+    </>
+  );
+}
+
 /** What happened with the work (K3 `work`): who and when, commit, PR, the agent's note — and, when an agent says it's
     finished, a card that asks: one sentence ("Codex says it's fixed"), the evidence on one quiet line, the answer as
     the view's one primary, Send Back… with an optional note for the agent, the rest under ⋯ (the state pill's menu
@@ -354,15 +379,14 @@ function WorkPanel({ i }: { i: Item }) {
     if (back !== null) autosize(noteRef.current, 160);
   }, [back]);
   if (!rec || st === "new" || st === "discarded") return null;
-  const agent = rec.agent && rec.agent !== "human" ? agentName(s, rec.agent) : null;
+  const agent = namedAgent(s, rec.agent);
   const who = rec.by === "user" ? s.t("work.by_you") : agent ? s.t("work.by", { who: agent }) : "";
   const when = rec.at ? s.ago(rec.at) : "";
-  // one Open Session per item: while it is with the agent a host banner may have it (the Mac app), else it is here
+  // while it is with the agent a host banner may say so (the app windows)
   const banner = s.host.sessionBanner && (st === "handed_off" || st === "in_progress");
-  const session = rec.to === "session" && rec.job && s.host.openSession && st !== "done" && st !== "wontfix" && !banner ? rec.job : null;
   const verify = st === "to_verify";
   const meta = who || when || rec.commit || rec.pr;
-  if (!meta && !verify && !rec.note && !session) return null;
+  if (!meta && !verify && !rec.note) return null;
   // the host's banner already says who has it and when: a card with only that line would repeat it
   if (banner && !verify && !rec.note && !rec.commit && !rec.pr) return null;
   const evidence = (
@@ -377,18 +401,17 @@ function WorkPanel({ i }: { i: Item }) {
           {s.t("work.pr")}
         </a>
       ) : null}
-      {session ? (
-        <button className="linkbtn" id="workSession" onClick={() => s.openSession(session)}>
-          {s.t("work.open_session")}
-        </button>
-      ) : null}
     </>
   );
+  // a closed item says what was done, by whom, when ("Marked done by you · 7 min ago"), not a bare "by you · 7 min ago"
+  const closedBy = (st === "done" || st === "wontfix") && (rec.by === "user" || agent)
+    ? s.t(`work.line.${st}`, { who: rec.by === "user" ? s.t("work.you") : agent!, when })
+    : null;
   if (!verify)
     return (
       <div className={cx("work", "s-" + st)} id="workRow">
         <div className="work-h">
-          {(who || when) && <span className="work-m">{[who, when].filter(Boolean).join(" · ")}</span>}
+          {closedBy ? <span className="work-m">{closedBy}</span> : (who || when) && <span className="work-m">{[who, when].filter(Boolean).join(" · ")}</span>}
           {evidence}
         </div>
         {rec.note ? <p className="work-note">{rec.note}</p> : null}
@@ -402,10 +425,7 @@ function WorkPanel({ i }: { i: Item }) {
   const headline = named
     ? s.t(wont ? "work.verify.wontfix" : "work.verify.fixed", { agent: named })
     : s.t(wont ? "work.verify.wontfix.generic" : "work.verify.fixed.generic");
-  const more: [string, string][] = [
-    ...(session && s.host.reviewChanges ? [["review", s.t("work.review_changes")] as [string, string]] : []),
-    [wont ? "done" : "wontfix", s.label(wont ? "action.done" : "action.wontfix")],
-  ];
+  const more: [string, string][] = [[wont ? "done" : "wontfix", s.label(wont ? "action.done" : "action.wontfix")]];
   const sendBack = () => {
     const note = (back ?? "").trim();
     setBack(null);
@@ -418,13 +438,13 @@ function WorkPanel({ i }: { i: Item }) {
       <StatusRing state="to_verify" size={16} className="work-ic" />
       <div className="work-b">
         <p className="work-claim">{headline}</p>
-        {(timeLine || rec.commit || rec.pr || session) && (
+        {(timeLine || rec.commit || rec.pr) && (
           <div className="work-m">
             {timeLine && <span>{timeLine}</span>}
             {evidence}
           </div>
         )}
-        {rec.note ? <p className="work-note">{rec.note}</p> : null}
+        {rec.note ? <VerifyNote note={rec.note} /> : null}
       </div>
       {back === null ? (
         <div className="work-a">
@@ -436,7 +456,7 @@ function WorkPanel({ i }: { i: Item }) {
             {s.label(wont ? "action.wontfix" : "action.done")}
           </button>
           <MoreMenu id="workMore" label={s.t("work.more")} options={more}
-            onPick={(v) => (v === "review" ? session && s.host.reviewChanges?.(session) : s.act([i], v as "done" | "wontfix"))} />
+            onPick={(v) => s.act([i], v as "done" | "wontfix")} />
         </div>
       ) : (
         <div className="work-back">
@@ -474,22 +494,27 @@ function WorkPanel({ i }: { i: Item }) {
   );
 }
 
-/** K6: hand the item to an agent — inside Blurt (dispatch, the one primary), or copy it for your own agent: one Copy
-    button (the instruction) with a menu beside it for the other forms (the full hand-off note). The key is in the
-    tooltip, never a keycap inside the button. */
+/** K6: hand the item to the user's own agent — one Copy button (the instruction, as Hand Off and its key do) with a
+    menu beside it for the other form (the full hand-off note). The key is in the tooltip, never a keycap inside the
+    button. */
 function HandoffPanel({ i }: { i: Item }) {
   const s = useStore();
-  const h = s.host;
-  if (!h.dispatch && !s.canHandoff) return null;
-  if (!canDo("hand_off", s.stateOf(i))) return null;
+  if (!s.canHandoff) return null;
+  const st = s.stateOf(i);
+  // a closed item keeps the header's place (the title doesn't jump between items): Copy, and the one way back —
+  // Reopen, or Restore for a discarded one — where Hand Off sits on an open item
+  const back = st === "discarded" ? "restore" : st === "done" || st === "wontfix" ? "reopen" : null;
+  if (!back && !canDo("hand_off", st)) return null;
   const key = isMacLike() ? "⌘⏎" : "Ctrl+⏎";
   const unfiled = s.mode === "item" && s.canMove && (i.project || "inbox") === "inbox";
   return (
     <div className="handoff" id="handoffRow" role="group" aria-label={s.t("handoff.title")}>
-      {s.canHandoff && (
+      {s.canHandoff && st !== "discarded" && (
         <div className="split">
-          <button className="btn sm" id="copyInstruction" title={s.t("handoff.copy_instruction.hint")} onClick={() => void s.handoff([i], "instruction")}>
-            <Icon name="copy" size={14} /> {s.label("media.copy")}
+          <button className="btn sm" id="copyInstruction" title={s.mode === "item" && !back ? `${s.t("handoff.copy_instruction.hint")} (${key})` : s.t("handoff.copy_instruction.hint")}
+            aria-keyshortcuts={s.mode === "item" && !back ? (isMacLike() ? "Meta+Enter" : "Control+Enter") : undefined}
+            aria-label={s.label("media.copy")} onClick={() => void s.handoff([i], "instruction")}>
+            <Icon name="copy" size={14} /> <span className="hl-word">{s.label("media.copy")}</span>
           </button>
           <label className="btn sm split-more" title={s.t("handoff.copy_more")}>
             <Icon name="chevron-down" size={12} />
@@ -512,17 +537,13 @@ function HandoffPanel({ i }: { i: Item }) {
           </label>
         </div>
       )}
-      {/* an item in no project is there to be filed: an agent works in a project's folder, so the one primary is
-          Move to Project… until it has one (hand-off stays in the menus and ⌘⏎, which say why it can't go yet) */}
-      {unfiled && <MovePicker items={[i]} id="fileBtn" primary />}
-      {h.dispatch && !unfiled && (
-        <button className="btn sm primary" id="dispatchBtn"
-          title={s.mode === "item" ? `${s.t("handoff.dispatch.hint")} (${key})` : s.t("handoff.dispatch.hint")}
-          aria-keyshortcuts={s.mode === "item" ? (isMacLike() ? "Meta+Enter" : "Control+Enter") : undefined}
-          onClick={() => s.dispatch([i])}>
-          <Icon name="send" size={14} /> {s.t("handoff.dispatch")}
+      {/* an item in no project is there to be filed: Move to Project… is its one primary */}
+      {back && (
+        <button className="btn sm" id="reopenBtn" title={`${s.t(`action.${back}.hint`)} (R)`} onClick={() => s.act([i], back)}>
+          <Icon name="undo" size={14} /> {s.label(`action.${back}`)}
         </button>
       )}
+      {unfiled && !back && <MovePicker items={[i]} id="fileBtn" primary />}
     </div>
   );
 }
@@ -548,7 +569,8 @@ function WorkHistory({ i }: { i: Item }) {
         {[...rows].reverse().map((f, n) => (
           <li key={n} className={"s-" + (f.state ?? "todo")}>
             <span className="wls">{s.stateLabel(f.state ?? "todo")}</span>
-            {f.agent && f.agent !== "human" ? <span className="wla">{s.t("work.by", { who: agentName(s, f.agent) })}</span> : null}
+            {/* a hand-off was the user's, to the agent: "Handed off · to Claude Code", not "by" it */}
+            {namedAgent(s, f.agent) ? <span className="wla">{s.t(f.state === "handed_off" ? "work.to" : "work.by", { who: namedAgent(s, f.agent)! })}</span> : null}
             {f.commit ? <code>{shortSha(f.commit)}</code> : null}
             {f.pr ? (
               <a href={f.pr} target="_blank" rel="noreferrer">
@@ -556,7 +578,8 @@ function WorkHistory({ i }: { i: Item }) {
               </a>
             ) : null}
             <span className="wlt">{f.at ? s.i18n.formatDate(f.at) : ""}</span>
-            {f.note ? <div className="wln">{f.note}</div> : null}
+            {/* the newest note is on the verify card right above: not twice */}
+            {f.note && !(n === 0 && s.stateOf(i) === "to_verify" && i.work?.note === f.note) ? <div className="wln">{f.note}</div> : null}
           </li>
         ))}
       </ol>
@@ -564,7 +587,7 @@ function WorkHistory({ i }: { i: Item }) {
   );
 }
 
-const SOURCE_ICON: Record<string, IconName> = { recording: "video", snap: "snap", voice: "waveform", dictation: "mic", url: "external-link", import: "download", service: "agent" };
+const SOURCE_ICON: Record<string, IconName> = { manual: "pencil", recording: "video", snap: "snap", voice: "waveform", dictation: "mic", url: "external-link", import: "download", service: "agent" };
 
 /** "com.apple.TextEdit" → "TextEdit": an older dictation row stored the app's bundle id; people see its last part */
 export const appLabel = (app: string) => (/^[a-z0-9-]+(\.[A-Za-z0-9-]+){2,}$/.test(app) ? app.split(".").pop()! : app);
@@ -584,13 +607,19 @@ function Provenance({ i }: { i: Item }) {
   const s = useStore();
   const src = i.source || {};
   const type = src.type;
+  // in the main window's detail the capture is one click on the line's first words (no second date in another format)
+  const sessionOnLine = s.mode === "item" && !!src.session && !!s.host.reveal && !!type;
   const p = s.project(i.project);
   const sug = i.suggested_project && s.project(i.suggested_project.id);
   const line: React.ReactNode[] = [];
   if (type)
     line.push(
       <span key="t">
-        {s.i18n.has(`source.type.${type}`) ? s.t(`source.type.${type}`) : type}
+        {sessionOnLine ? (
+          <button className="linkbtn" onClick={() => s.host.reveal!(String(src.session))} title={s.t("source.session.reveal")}>
+            {s.i18n.has(`source.type.${type}`) ? s.t(`source.type.${type}`) : type}
+          </button>
+        ) : s.i18n.has(`source.type.${type}`) ? s.t(`source.type.${type}`) : type}
         {type === "recording" && i.time?.start != null ? ` ${s.t("source.at", { time: s.clock(i.time.start) })}` : ""}
       </span>,
     );
@@ -601,13 +630,17 @@ function Provenance({ i }: { i: Item }) {
       </span>,
     );
   // the Mac's own account name ("by john") is you: never the raw login
-  if (src.by)
-    line.push(<span key="b">{src.by === s.data.me ? s.t("work.by_you") : s.t("source.by_who", { who: String(src.by) })}</span>);
+  // "Added by hand" by you says itself: no "by you" after it
+  const byMe = String(src.by ?? "").toLowerCase() === String(s.data.me ?? "").toLowerCase();
+  if (src.by && !(type === "manual" && byMe))
+    line.push(<span key="b">{byMe ? s.t("work.by_you") : s.t("source.by_who", { who: String(src.by) })}</span>);
   const rows: [string, React.ReactNode][] = [];
   if (src.app) rows.push([s.t("source.app"), appLabel(String(src.app))]);
-  if (src.url)
+  // the page once: not again when a field of the item already holds the same address (its Source link)
+  const inFields = (u: string) => JSON.stringify(i).split(u).length > 2;
+  if (src.url && !inFields(String(src.url)))
     rows.push([s.t("source.page"), <a href={String(src.url)} target="_blank" rel="noreferrer" className="trunc">{String(src.url).replace(/^https?:\/\//, "")}</a>]);
-  if (src.session) {
+  if (src.session && !sessionOnLine) {
     // when it was captured, not the folder's name (the folder is one click away)
     const when = sessionWhen(s, String(src.session)) ?? s.t("source.session.unnamed");
     rows.push([s.t("source.session"), s.host.reveal ? (
@@ -627,7 +660,8 @@ function Provenance({ i }: { i: Item }) {
   // how it got into this project — only when it wasn't simply captured there (the breadcrumb already says where it is)
   const by = i.project_by && i.project_by !== "capture" && p ? i.project_by : null;
   if (by) rows.push([s.t("source.project"), s.t(`project.by.${by}`, { pct: pct(s, i.project_confidence) })]);
-  const offer = sug && (i.project || "inbox") === "inbox" && s.canMove;
+  // the review page's own suggestion card; in the main window the list and the header's Move to Project… carry it
+  const offer = sug && (i.project || "inbox") === "inbox" && s.canMove && s.mode !== "item";
   if (!line.length && !rows.length && !offer) return null;
   return (
     <footer className="prov" id="provenance" aria-label={s.t("source.title")}>
@@ -665,6 +699,88 @@ function Provenance({ i }: { i: Item }) {
   );
 }
 
+/** The item's attached files (`attachments`: a dropped PDF, video, document — absolute paths), one row a file: its
+    kind's icon, its name (cut in the middle, the extension stays), the folder it is in (dim, the home folder as ~, cut
+    from the left). The row is a button: Quick Look where the host has it, else Show in Finder / in folder, else it
+    copies the path. At its end, on hover or focus (their room is always kept, nothing moves): Show in Finder and
+    Remove — one undoable field edit, like any other; ⌫ on the row removes too. A read-only item has no Remove. */
+function AttachedFiles({ i }: { i: Item }) {
+  const s = useStore();
+  const h = s.host;
+  const list = useRef<HTMLUListElement>(null);
+  const refocus = useRef(-1);
+  const files = attachedFiles(i.attachments);
+  useEffect(() => {
+    const n = refocus.current;
+    refocus.current = -1;
+    // the keyboard stays in the list after a Remove: the row that took the removed one's place, else the one before
+    if (n >= 0) list.current?.querySelectorAll<HTMLElement>(".file-open")[Math.min(n, files.length - 1)]?.focus();
+  });
+  if (!files.length) return null;
+  const label = fieldLabel("attachments", s.i18n);
+  const revealL = s.label(h.host === "macos" ? "media.reveal_mac" : "media.reveal");
+  const openL = h.quickLook ? s.label("media.quick_look") : h.reveal ? revealL : s.label("files.copy_path");
+  const editable = !s.readOnly(i);
+  const remove = (at: number, row: number, name: string) => {
+    if (list.current?.contains(document.activeElement)) refocus.current = row;
+    const all = Array.isArray(i.attachments) ? i.attachments : [i.attachments];
+    s.beginEdit(i, "attachments");
+    s.setField(i, "attachments", all.filter((_, n) => n !== at));
+    s.endEdit(i);
+    s.showToast(s.t("files.removed", { name }), true);
+  };
+  return (
+    <section className="files" id="files" aria-labelledby="filesH">
+      <h4 className="sec-h" id="filesH">{label}</h4>
+      <ul ref={list}
+        // a key pressed on a row is the row's: never also the page's (Enter keeps the item, Space plays, ⌫ discards it)
+        onKeyDown={(e) => {
+          const del = e.key === "Backspace" || e.key === "Delete";
+          if ((!del && e.key !== "Enter" && e.key !== " ") || e.metaKey || e.ctrlKey || e.altKey) return;
+          e.stopPropagation();
+          const row = del ? (e.target as HTMLElement).closest<HTMLElement>(".file-open")?.parentElement : null;
+          if (!row) return;
+          e.preventDefault();
+          const k = [...row.parentElement!.children].indexOf(row);
+          if (editable && files[k]) remove(files[k][0], k, fileName(files[k][1]));
+        }}>
+        {files.map(([at, path], row) => {
+          const name = fileName(path);
+          const [head, tail] = nameParts(name);
+          const dir = fileFolder(path);
+          return (
+            <li className="file" key={at + path}>
+              <button className="file-open" title={path} aria-label={s.t("files.act", { action: openL, name })} aria-keyshortcuts={editable ? "Backspace" : undefined}
+                onClick={() => (h.quickLook ? h.quickLook(path) : h.reveal ? h.reveal(path) : s.copy(path))}>
+                <span className="file-ic"><FileIcon kind={fileKind(path)} /></span>
+                <span className="file-n">
+                  <span>{head}</span>
+                  {tail && <span>{tail}</span>}
+                </span>
+                {/* about as wide as its words, a fifth of the row at most: what a long name always leaves it */}
+                {dir && <span className="file-d" style={{ minWidth: `min(${Math.ceil(dir.length * 0.5)}em, 22%)` }}><span>{dir}</span></span>}
+              </button>
+              <span className="file-a">
+                {h.quickLook && h.reveal && (
+                  <button title={revealL} aria-label={s.t("files.act", { action: revealL, name })} onClick={() => h.reveal!(path)}>
+                    <Icon name="reveal" />
+                  </button>
+                )}
+                {editable && (
+                  <button className="file-rm" title={s.label("files.remove")} aria-label={s.t("files.act", { action: s.label("files.remove"), name })}
+                    onClick={() => remove(at, row, name)}>
+                    <Icon name="x" />
+                  </button>
+                )}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 /** One field of the inspector: key, label, editor type, class; `pair` sets two short ones side by side. */
 type Spec = { k: string; label: string; type?: FieldType; cls?: string; pair?: string };
 
@@ -697,7 +813,7 @@ function specsOf(i: Item, kind: string, s: ReviewStore): { body: Spec; prompt: s
   // (another kind's field — an idea's `expected` after a kind change — included)
   const own = new Set([body.k, ...rest.map((f) => f.k)]);
   for (const [k, v] of Object.entries(i)) {
-    if (RESERVED.has(k) || own.has(k) || k.startsWith("_") || (kind === "issue" && CUSTOM.has(k))) continue;
+    if (RESERVED.has(k) || OWN.has(k) || own.has(k) || k.startsWith("_") || (kind === "issue" && CUSTOM.has(k))) continue;
     if (typeof v === "string") rest.push({ k, label: fieldLabel(k, s.i18n) });
     else if (Array.isArray(v) && v.every((x) => typeof x === "string")) rest.push({ k, label: fieldLabel(k, s.i18n), type: "list" });
   }
@@ -785,7 +901,9 @@ export function Inspector({ media }: { media?: React.ReactNode } = {}) {
   const shown = rest.filter((f) => kept.includes(f.k) || format(i, f.k, f.type ?? "area").trim() !== "");
   // the kind's body field waits empty (with its prompt) only on an item that has nothing else yet; once it has what
   // was said, a recording or a picture, an empty Summary / Actual is no content: it waits in Add Field like the rest
-  const bare = !said && !(i.quote || "").trim() && s.mediaItems(i).length === 0;
+  // a closed or to-verify item never shows an empty prompt ("What's it about?" on a done note read as unfinished)
+  const settled = ["done", "wontfix", "discarded", "to_verify"].includes(s.stateOf(i));
+  const bare = !settled && !said && !(i.quote || "").trim() && s.mediaItems(i).length === 0;
   const mainShown = bare || kept.includes(main.k) || format(i, main.k, main.type ?? "area").trim() !== "";
   const body: React.ReactNode[] = mainShown ? [F(main, prompt)] : [];
   if (kind === "issue" && (i.code_refs || []).length)
@@ -818,6 +936,14 @@ export function Inspector({ media }: { media?: React.ReactNode } = {}) {
   }
   const typeChoices: [string, string][] = kind === "issue" && !i.type ? s.types.map((t) => [t, s.typeLabel(t)]) : [];
   body.push(<AddField key="add" specs={[...(mainShown ? [] : [main]), ...rest.filter((f) => !shown.includes(f))]} types={typeChoices} onAdd={(k) => open(k, true)} onType={s.setType} />);
+  // …and next to it, the way in for a picture or a file from disk (the host's picker; a drop or a paste does the same)
+  if (s.host.addFiles && i.uid && !s.readOnly(i))
+    body.push(
+      <button key="addfile" id="addFiles" className="btn sm ghost addf addfile" onClick={() => s.host.addFiles!(String(i.uid))}>
+        <Icon name="plus" size={14} />
+        {s.t("files.add")}
+      </button>,
+    );
 
   const item = s.mode === "item";
   const props = (
@@ -923,6 +1049,8 @@ export function Inspector({ media }: { media?: React.ReactNode } = {}) {
         </section>
       )}
       <div className="fields">{body}</div>
+      {/* before the pictures: a tall screenshot would push the files out of sight (an item that is its PDF) */}
+      <AttachedFiles i={i} />
       {media}
       <WorkHistory i={i} />
       <Provenance i={i} />

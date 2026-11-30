@@ -9,12 +9,12 @@
 //  • not recording: see Captures.swift (the area picker, then a hanging card or straight into the island).
 //
 // File contract: shots/<NNN>.png (+ .marked.png ink version, .wav voice note); shots.jsonl one line per change
-// {"n","type","file","marked","t","wall","region","voice","text","said","strokes","project","kind"} — later lines for
+// {"n","type","file","marked","t","wall","region","voice","text","said","strokes","marks","project","kind"} — later lines for
 // the same n win key by key ("kind": the type chosen in the note bubble, issue | idea | note | task, null = undecided:
 // BlurtCore NoteKind; its item takes it); {"n","project","assigned_by"} assigns a card ("intended_project": a card whose words failed
 // remembers the project it was taken with, v0.9), {"n","deleted":true} deletes one, a Structured voice note has
 // "structure": true and, once its words are in, "said" = the structured text and "said_raw" = the transcript,
-// {"n","taken":<wall>} marks a card dragged out and taken by another app (kept 7 days, BlurtCore TakenCaptures; put
+// {"n","taken":<wall>} marks a card dragged out and taken by another app (kept in History as Settings says, BlurtCore TakenCaptures; put
 // back: {"n","taken":null}). What a card hands out as files (the picture with its note inside, the note as .md) is
 // written to out/<NNN>/ next to shots/ (CardExport.swift) and goes with the capture.
 
@@ -103,6 +103,11 @@ func captureStill(rect: CGRect, showsCursor: Bool, keep: Set<CGWindowID> = [], c
     // tests: BLURT_TEST_STILL=<png> stands in for the screen (no Screen Recording grant, nothing private captured);
     // BLURT_TEST_STILL=none: the capture fails, as it does without the grant
     let env = ProcessInfo.processInfo.environment
+    // tests: BLURT_TEST_STILL_DELAY=<s> answers that late (ScreenCaptureKit on a busy Mac)
+    let late = env["BLURT_TEST_COMMANDS"] == "1" ? env["BLURT_TEST_STILL_DELAY"].flatMap(Double.init) ?? 0 : 0
+    let completion: (CGImage?, CGFloat) -> Void = late <= 0 ? completion : { img, scale in
+        DispatchQueue.main.asyncAfter(deadline: .now() + late) { completion(img, scale) }
+    }
     if env["BLURT_TEST_COMMANDS"] == "1", env["BLURT_TEST_STILL"] == "none" {
         DispatchQueue.main.async { completion(nil, 2) }
         return
@@ -138,6 +143,35 @@ func captureStill(rect: CGRect, showsCursor: Bool, keep: Set<CGWindowID> = [], c
         } else {
             OneShotCapture.run(filter: filter, cfg: cfg) { img in completion(img, scale) }
         }
+    }
+}
+
+/// `captureStill`, answered within `seconds`: past that (a busy Mac) `standIn` is asked for a picture to use instead —
+/// when it has none, the capture is waited for up to `limit` s before it counts as failed. A late picture is dropped.
+/// Main thread.
+func captureStill(rect: CGRect, showsCursor: Bool, within seconds: Double, limit: Double = 10,
+                  standIn: @escaping () -> (CGImage, CGFloat)?, completion: @escaping (CGImage?, CGFloat) -> Void) {
+    var answered = false
+    let t0 = CACurrentMediaTime()
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+        guard !answered, let s = standIn() else { return }
+        answered = true
+        emit(["event": "still_timeout", "seconds": seconds, "stand_in": true])
+        completion(s.0, s.1)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + limit) {
+        guard !answered else { return }
+        answered = true
+        emit(["event": "still_timeout", "seconds": limit, "stand_in": false])
+        completion(nil, 2)
+    }
+    captureStill(rect: rect, showsCursor: showsCursor) { img, scale in
+        guard !answered else {
+            emit(["event": "still_late", "ms": Int((CACurrentMediaTime() - t0) * 1000), "got": img != nil])
+            return
+        }
+        answered = true
+        completion(img, scale)
     }
 }
 
@@ -196,10 +230,32 @@ final class Shot {
     var structure = false        // Structured (⇧ while the voice note listened): its words get the structuring pass
     var duration: Double?        // voice notes
     var strokes: [[[Double]]] = []
+    /// every mark on the picture (v1.0.23, BlurtCore InkMark: pen, arrow, text, mosaic, with their colours) — shots.jsonl
+    /// "marks"; "strokes" keeps the lines of them for older readers. An older line has none: its strokes are pen marks.
+    var marks: [InkMark] = []
+    /// a file card's file (v1.0.23, shots.jsonl "ref"): an absolute path the card only refers to — a PDF, a video…
+    /// dropped on the island. `file` is then its thumbnail. Never moved, written or trashed by Blurt.
+    var ref: String?
+    /// a bookmark of `ref` (shots.jsonl "ref_bookmark", base64): the file is found again after it was moved or renamed
+    var refBookmark: String?
+    var refURL: URL? {
+        guard let r = ref else { return nil }
+        if FileManager.default.fileExists(atPath: r) { return URL(fileURLWithPath: r) }
+        var stale = false
+        if let b = refBookmark.flatMap({ Data(base64Encoded: $0) }),
+           let u = try? URL(resolvingBookmarkData: b, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale),
+           FileManager.default.fileExists(atPath: u.path) {
+            ref = u.path                // found where it went (kept in memory; the next save writes it)
+            return u
+        }
+        return URL(fileURLWithPath: r)
+    }
+    /// the referenced file is where it was (checked when asked)
+    var refMissing: Bool { ref.map { !FileManager.default.fileExists(atPath: $0) } ?? false }
     /// the type chosen in the note bubble (⌘1–⌘4, the type chip): its item's kind; nil = undecided (BlurtCore NoteKind)
     var itemKind: NoteKind?
     var deleted = false
-    /// dragged out and taken by another app (seconds since 1970): off its thread, in "Recently Taken" for 7 days
+    /// dragged out and taken by another app (seconds since 1970): off its thread, in History (the Cards page) as long as Settings → Cards → History keeps it
     var taken: Double?
     /// how many times it was deleted: a delayed recycle only goes ahead for the deletion that scheduled it
     var deletions = 0
@@ -267,12 +323,15 @@ final class Shot {
                                 "text": text ?? NSNull(), "strokes": strokes, "project": project ?? NSNull(),
                                 "kind": itemKind?.rawValue ?? NSNull()]
         if kind == .voice { o["duration"] = duration.map { ($0 * 100).rounded() / 100 } ?? NSNull() }
+        if kind == .shot { o["marks"] = marks.map(\.json) }
         if kind == .voice || said != nil { o["said"] = said ?? NSNull() }     // v0.7: a still's spoken note, transcribed
         if structure { o["structure"] = true }
         if let r = saidRaw { o["said_raw"] = r }
         if let a = assignedBy { o["assigned_by"] = a }
         if let p = intendedProject { o["intended_project"] = p }
         if let t = taken { o["taken"] = (t * 1000).rounded() / 1000 }
+        if let r = ref { o["ref"] = r }
+        if let b = refBookmark { o["ref_bookmark"] = b }
         if deleted { o["deleted"] = true }
         return o
     }
@@ -312,7 +371,7 @@ final class ShotBatch {
     /// Writes the PNG off the main thread; the shots.jsonl line follows once the file is there.
     @discardableResult
     func add(n: Int, image: CGImage, scale: CGFloat, region: CGRect, t: Double?, project: String? = nil, wall: Date = Date(),
-             done: ((Shot) -> Void)? = nil) -> Shot {
+             ref: String? = nil, refBookmark: String? = nil, done: ((Shot) -> Void)? = nil) -> Shot {
         let file = "shots/\(ShotBatch.name(n)).png"
         let s = Shot(n: n, file: file, wall: wall.timeIntervalSince1970,
                      region: [region.minX, region.minY, region.width, region.height].map { Double(($0 * 10).rounded() / 10) })
@@ -321,6 +380,8 @@ final class ShotBatch {
         s.pixelSize = CGSize(width: image.width, height: image.height)
         s.thumb = thumbnail(image, maxPixels: 520)
         s.full = image
+        s.ref = ref
+        s.refBookmark = refBookmark
         insert(s, project: project)
         let url = dir.appendingPathComponent(file)
         let dirURL = shotsDir
@@ -349,6 +410,17 @@ final class ShotBatch {
         s.kind = .voice
         s.voice = "shots/\(ShotBatch.name(n)).wav"
         s.duration = duration
+        insert(s, project: project)
+        save(s)
+        if !inRecording { writeMeta() }
+        return s
+    }
+
+    /// A text card (v1.0.23: text or a link dropped on the island): a voice card's face, no recording.
+    func addText(n: Int, text: String, project: String?, wall: Date = Date()) -> Shot {
+        let s = Shot(n: n, file: nil, wall: wall.timeIntervalSince1970, region: [])
+        s.kind = .voice
+        s.text = text
         insert(s, project: project)
         save(s)
         if !inRecording { writeMeta() }
@@ -500,6 +572,9 @@ final class ShotBatch {
             s.structure = o["structure"] as? Bool ?? false
             s.duration = o["duration"] as? Double
             s.strokes = o["strokes"] as? [[[Double]]] ?? []
+            s.marks = InkMark.parse(o["marks"]) ?? InkMark.fromStrokes(s.strokes)
+            if let r = o["ref"] as? String { s.ref = r }
+            if let b = o["ref_bookmark"] as? String { s.refBookmark = b }
             s.itemKind = NoteKind.parse(o["kind"])
             s.deleted = o["deleted"] as? Bool ?? false
             s.project = o["project"] as? String
@@ -513,7 +588,12 @@ final class ShotBatch {
                 s.thumb = thumbnail(img, maxPixels: 520)
                 if let m = s.markedURL, let mi = loadCGImage(m) { s.markedThumb = thumbnail(mi, maxPixels: 520) }
             } else if kind == .shot, !s.deleted { s.deleted = true }
-            if kind == .voice, !s.deleted, !(s.voiceURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false) { s.deleted = true }
+            // a voice note whose recording is gone; a text card (v1.0.23: no recording, its words typed or dropped) only
+            // when it has no words either
+            if kind == .voice, !s.deleted {
+                if let u = s.voiceURL { if !FileManager.default.fileExists(atPath: u.path) { s.deleted = true } }
+                else if (s.text ?? "").isEmpty { s.deleted = true }
+            }
             b.shots.append(s)
             b.nextN = max(b.nextN, n + 1)
         }

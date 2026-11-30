@@ -29,7 +29,11 @@ public enum ScreenText {
         public var text: String
         public var box: CGRect
         public var chars: [CGRect?]
-        public init(text: String, box: CGRect, chars: [CGRect?] = []) { self.text = text; self.box = box; self.chars = chars }
+        /// Vision's confidence in the line (0…1; it says 0.3 of lines it read right too — only compared between readings)
+        public var confidence: Float
+        public init(text: String, box: CGRect, chars: [CGRect?] = [], confidence: Float = 1) {
+            self.text = text; self.box = box; self.chars = chars; self.confidence = confidence
+        }
     }
 
     /// The picture's pixels as grey levels, for the edge tests (which pixels are ink, which are the background).
@@ -77,18 +81,29 @@ public enum ScreenText {
     // MARK: - Reading
 
     /// Vision's lines in `image`, best first-candidate each, with character boxes. Chinese (simplified, then
-    /// traditional) and English; `words` are the user's own terms (Settings → Dictation's word list) for its language
+    /// traditional) and English — the reading every measurement here was made with; `detect`: Vision picks the
+    /// language itself (Japanese, Korean, Cyrillic, accents), the second reading `text(in:)` asks for when the first
+    /// one plainly missed text. `words` are the user's own terms (Settings → Dictation's word list) for its language
     /// correction.
-    public static func read(_ image: CGImage, words: [String] = []) throws -> [Piece] {
+    /// `enlarge`: Vision reads the picture twice the size with a margin of its background (a selection of a few
+    /// characters: on an 82 × 54 px crop of 「、貼り」 it read 「，貼」, enlarged 「、貼り」); boxes come back in the picture's own pixels.
+    /// `languages`: the list Vision is given, the first one weighing most (the first reading's: Chinese and English).
+    public static func read(_ image: CGImage, words: [String] = [], languages: [String] = ScreenText.firstLanguages,
+                            detect: Bool = false, enlarge: Bool = false) throws -> [Piece] {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
         req.usesLanguageCorrection = true
+        req.automaticallyDetectsLanguage = detect
         let supported = (try? req.supportedRecognitionLanguages()) ?? []
-        req.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"].filter { supported.isEmpty || supported.contains($0) }
+        req.recognitionLanguages = languages.filter { supported.isEmpty || supported.contains($0) }
         if !words.isEmpty { req.customWords = Array(words.prefix(200)) }
-        try VNImageRequestHandler(cgImage: image).perform([req])
-        let W = CGFloat(image.width), H = CGFloat(image.height)
-        func px(_ r: CGRect) -> CGRect { CGRect(x: r.minX * W, y: (1 - r.maxY) * H, width: r.width * W, height: r.height * H) }
+        let scale: CGFloat = enlarge ? 2 : 1, pad: CGFloat = enlarge ? 16 : 0
+        let seen = enlarge ? (enlarged(image, scale: Int(scale), pad: Int(pad)) ?? image) : image
+        try VNImageRequestHandler(cgImage: seen).perform([req])
+        let W = CGFloat(seen.width), H = CGFloat(seen.height)
+        func px(_ r: CGRect) -> CGRect {
+            CGRect(x: r.minX * W / scale - pad, y: (1 - r.maxY) * H / scale - pad, width: r.width * W / scale, height: r.height * H / scale)
+        }
         return (req.results ?? []).compactMap { o in
             guard let c = o.topCandidates(1).first, !c.string.isEmpty else { return nil }
             let s = c.string
@@ -100,17 +115,158 @@ public enum ScreenText {
                 chars.append(b.map(px).flatMap { $0.width > 0 ? $0 : nil })
                 i = j
             }
-            return Piece(text: s, box: px(o.boundingBox), chars: chars)
+            return Piece(text: s, box: px(o.boundingBox), chars: chars, confidence: c.confidence)
         }
     }
 
-    /// The whole fast path: read, then lay out. ms = Vision's time.
-    public static func text(in image: CGImage, words: [String] = []) throws -> (text: String, pieces: [Piece], ms: Int) {
+    /// `image` `scale` times the size inside a `pad`-pixel margin (unscaled) of its own background.
+    static func enlarged(_ image: CGImage, scale: Int, pad: Int) -> CGImage? {
+        guard let g = Gray(image) else { return nil }
+        let w = (image.width + 2 * pad) * scale, h = (image.height + 2 * pad) * scale
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let bg = CGFloat(g.background) / 255
+        ctx.setFillColor(CGColor(red: bg, green: bg, blue: bg, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: pad * scale, y: pad * scale, width: image.width * scale, height: image.height * scale))
+        return ctx.makeImage()
+    }
+
+    public static let firstLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+
+    /// The other readings, when the first missed text or the selection is small: Vision detecting the language, and
+    /// Japanese or Korean first (on a tight crop of 「貼り」 detection read nothing and Japanese first read it at every
+    /// size; with Chinese first, Japanese kana and Korean are read as nothing or as look-alikes, "G9").
+    static let otherReadings: [(languages: [String], detect: Bool)] = [
+        (firstLanguages, true), (["ja-JP", "zh-Hans", "en-US"], false), (["ko-KR", "en-US"], false),
+    ]
+
+    /// A selection this small (its shorter side, pixels) gets the other readings whatever the first found — a few
+    /// characters read wrongly cover the ink as well as right ones — and one of them enlarged.
+    static let smallSide = 160
+
+    // MARK: - A second reading (2026-11-16)
+    //
+    // With Chinese and English asked for, Vision returns nothing for a line of Japanese kana or Korean (⌥T on
+    // 「はい、そうです」 said "no text"), only the kanji of a mixed Japanese line (会議は明日の… → 会議 明日の…), and look-alikes
+    // for a few characters ("G9" for 「貼り」). Other readings — Vision detecting the language, Japanese first, Korean first
+    // — read them, but each costs a pass (98 → 177 ms on the fixture set for one), and detection changed one Chinese
+    // comma after an English word to ", ". So the tuned reading goes first, and the others only when the first plainly
+    // missed text — geometry, as the rest of this file: a line of ink, away from the edges, with less than 85 % of its ink
+    // columns under what was read; nothing left at all; or a small selection, where wrong characters cover the ink as
+    // well as right ones. Another reading wins when it covers clearly more, or as much with clearly more confidence.
+    // (Cyrillic and Vietnamese on a large selection still come back as Latin look-alikes: nothing says so.)
+
+    /// One band of rows with ink: its rows and the x-extent of its ink (pixels).
+    struct Band: Equatable { var y0: Int, y1: Int, x0: Int, x1: Int }
+
+    /// The picture's bands of ink rows taller than `minH` (rules and underlines are thinner).
+    static func bands(_ g: Gray, minH: Int = 6) -> [Band] {
+        var rows: [(Int, Int)?] = []
+        for y in 0..<g.height {
+            var a = -1, b = -1, n = 0
+            for x in 0..<g.width where g.ink(x, y) { n += 1; if a < 0 { a = x }; b = x }
+            rows.append(n >= 2 ? (a, b) : nil)
+        }
+        var out: [Band] = []
+        var cur: Band?
+        for (y, r) in rows.enumerated() {
+            if let (a, b) = r {
+                if var c = cur { c.y1 = y; c.x0 = min(c.x0, a); c.x1 = max(c.x1, b); cur = c } else { cur = Band(y0: y, y1: y, x0: a, x1: b) }
+            } else if let c = cur {
+                if c.y1 - c.y0 + 1 >= minH { out.append(c) }
+                cur = nil
+            }
+        }
+        if let c = cur, c.y1 - c.y0 + 1 >= minH { out.append(c) }
+        return out
+    }
+
+    /// Per band, the share of its ink columns (columns with ink in the band's rows: a table's gaps don't count) under
+    /// the lines that overlap it vertically by a third of the band or more.
+    static func coverage(_ pieces: [Piece], _ bands: [Band], _ g: Gray) -> [Double] {
+        bands.map { b in
+            let h = CGFloat(b.y1 - b.y0 + 1)
+            let over = pieces.filter { p in min(p.box.maxY, CGFloat(b.y1 + 1)) - max(p.box.minY, CGFloat(b.y0)) >= h / 3 }.map(\.box)
+            var ink = 0, covered = 0
+            for x in b.x0...b.x1 where (b.y0...b.y1).contains(where: { g.ink(x, $0) }) {
+                ink += 1
+                if over.contains(where: { CGFloat(x) >= $0.minX - 1 && CGFloat(x) <= $0.maxX + 1 }) { covered += 1 }
+            }
+            return ink == 0 ? 1 : Double(covered) / Double(ink)
+        }
+    }
+
+    /// The first reading plainly missed text: a band of ink, away from the top and bottom edges (a line the edge cut is
+    /// left out on purpose), with less than 85 % of its ink under a line. (Vision's confidence says nothing here: it
+    /// gives 0.3 to lines it read right.)
+    static func missed(_ bands: [Band], coverage: [Double], height: Int) -> Bool {
+        zip(bands, coverage).contains { b, c in b.y0 > 0 && b.y1 < height - 1 && c < 0.85 }
+    }
+
+    /// Keep another reading over the one so far? It covers clearly more of the ink, or as much with clearly more
+    /// confidence (a few characters read as look-alikes cover the ink too: 「貼り」 → "G9").
+    static func prefers(_ b: (coverage: [Double], pieces: [Piece]), over a: (coverage: [Double], pieces: [Piece])) -> Bool {
+        let ca = a.coverage.reduce(0, +), cb = b.coverage.reduce(0, +)
+        if cb > ca + 0.1 { return true }
+        guard cb >= ca - 0.1, !b.pieces.isEmpty else { return false }
+        let fa = a.pieces.map(\.confidence).min() ?? 0, fb = b.pieces.map(\.confidence).min() ?? 0
+        return fb > fa + 0.2
+    }
+
+    /// The whole fast path: read (a second time with Vision detecting the language when the first plainly missed
+    /// text), then lay out into a structured document (text + per-block/segment/cell pixel boxes).
+    public static func document(in image: CGImage, words: [String] = []) throws
+        -> (document: ScreenTextDocument, pieces: [Piece], ms: Int, second: (ran: Bool, kept: Bool)) {
         let t0 = Date()
-        let pieces = try read(image, words: words)
+        var pieces = try read(image, words: words)
+        let imgSize = CGSize(width: image.width, height: image.height)
+        guard let gray = Gray(image) else {
+            let fallbackText = pieces.map(\.text).joined(separator: "\n")
+            let fallbackSegs = pieces.map { ScreenTextSegment(text: $0.text, box: $0.box, lineHeight: max(12, $0.box.height)) }
+            let fallbackBlocks: [ScreenTextBlock] = fallbackSegs.isEmpty ? [] : [
+                ScreenTextBlock(kind: .paragraph,
+                                box: fallbackSegs.dropFirst().reduce(fallbackSegs[0].box) { $0.union($1.box) },
+                                segments: fallbackSegs),
+            ]
+            let doc = ScreenTextDocument(imageSize: imgSize, text: fallbackText, blocks: fallbackBlocks)
+            return (doc, pieces, Int(Date().timeIntervalSince(t0) * 1000), (false, false))
+        }
+        let bs = bands(gray)
+        let cov = coverage(pieces, bs, gray)
+        var second = (ran: false, kept: false)
+        var doc = layoutDocument(pieces, gray)
+        // also when nothing at all is left of the first reading: a selection drawn tight around a line touches the
+        // edges, and the edge rule above skips it (⌥T on 「、貼り」 said "no text")
+        let small = min(image.width, image.height) <= smallSide
+        if !bs.isEmpty && (small || missed(bs, coverage: cov, height: gray.height) || doc.text.isEmpty) {
+            second.ran = true
+            var best = (coverage: cov, pieces: pieces, doc: doc)
+            var tries = otherReadings.map { (languages: $0.languages, detect: $0.detect, enlarge: false) }
+            if small { tries.append((firstLanguages, true, true)) }
+            for t in tries {
+                let again = try read(image, words: words, languages: t.languages, detect: t.detect, enlarge: t.enlarge)
+                let c = coverage(again, bs, gray), doc2 = layoutDocument(again, gray)
+                if doc2.text.isEmpty { continue }
+                if prefers((c, again), over: (best.coverage, best.pieces)) || best.doc.text.isEmpty { best = (c, again, doc2) }
+            }
+            if best.doc.text != doc.text || best.pieces != pieces {
+                pieces = best.pieces
+                doc = best.doc
+                second.kept = true
+            }
+        }
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
-        guard let gray = Gray(image) else { return (pieces.map(\.text).joined(separator: "\n"), pieces, ms) }
-        return (layout(pieces, gray), pieces, ms)
+        return (doc, pieces, ms, second)
+    }
+
+    /// The whole fast path: read (a second time with Vision detecting the language when the first plainly missed
+    /// text), then lay out. ms = Vision's time; `second`: the second reading ran / was kept.
+    public static func text(in image: CGImage, words: [String] = []) throws
+        -> (text: String, pieces: [Piece], ms: Int, second: (ran: Bool, kept: Bool)) {
+        let r = try document(in: image, words: words)
+        return (r.document.text, r.pieces, r.ms, r.second)
     }
 
     // MARK: - Layout
@@ -161,7 +317,9 @@ public enum ScreenText {
         var pieces: [Piece]
         var text = "", cols = 1, x: CGFloat = 0, right: CGFloat = 0, top: CGFloat = 0, bottom: CGFloat = 0, h: CGFloat = 0
         var bullet = false, numbered = false
+        var cells: [ScreenTextCell] = []
         var center: CGFloat { (top + bottom) / 2 }
+        var box: CGRect { CGRect(x: x, y: top, width: max(0, right - x), height: max(0, bottom - top)) }
     }
 
     /// The width of the first word of a piece (its first character for CJK), from the character boxes.
@@ -175,8 +333,15 @@ public enum ScreenText {
     }
 
     public static func layout(_ input: [Piece], _ ink: Gray) -> String {
+        layoutDocument(input, ink).text
+    }
+
+    /// Lays out Vision's pieces into both the copied plain text (100% identical to `layout(_:_:)`)
+    /// and the structured geometric blocks/segments/cells for in-place translation rendering.
+    public static func layoutDocument(_ input: [Piece], _ ink: Gray) -> ScreenTextDocument {
         let W = CGFloat(ink.width), H = CGFloat(ink.height)
-        guard !input.isEmpty else { return "" }
+        let imgSize = CGSize(width: W, height: H)
+        guard !input.isEmpty else { return ScreenTextDocument(imageSize: imgSize, text: "", blocks: []) }
         // a line's height: the median over characters of the lines the edges don't touch (short labels count less)
         let inner = input.filter { $0.box.minY > 3 && $0.box.maxY < H - 3 }
         let hs = (inner.isEmpty ? input : inner).flatMap { p in Array(repeating: p.box.height, count: max(1, p.text.count)) }.sorted()
@@ -226,7 +391,7 @@ public enum ScreenText {
             let coreChars = ch.count == t.count ? Array(ch[lead..<(t.count - trail)]) : []
             kept.append(Piece(text: String(core), box: b, chars: coreChars))
         }
-        guard !kept.isEmpty else { return "" }
+        guard !kept.isEmpty else { return ScreenTextDocument(imageSize: imgSize, text: "", blocks: []) }
 
         // 3. CJK ↔ Latin spacing as the capture itself writes it
         let all = kept.map(\.text).joined(separator: " ")
@@ -248,12 +413,25 @@ public enum ScreenText {
             r.top = r.pieces.map(\.box.minY).min()!; r.bottom = r.pieces.map(\.box.maxY).max()!
             r.h = r.pieces.map(\.box.height).max()!
             var s = r.pieces[0].text
+            var colText = r.pieces[0].text, colBox = r.pieces[0].box
+            var cells: [ScreenTextCell] = []
             for (a, b) in zip(r.pieces, r.pieces.dropFirst()) {
-                if b.box.minX - a.box.maxX > 0.9 * r.h { s += "\t" + b.text; r.cols += 1 } else { s += joiner(s, b.text, cjkSpace: cjkSpace) + b.text }
+                if b.box.minX - a.box.maxX > 0.9 * r.h {
+                    cells.append(ScreenTextCell(text: colText, box: colBox))
+                    s += "\t" + b.text; r.cols += 1
+                    colText = b.text; colBox = b.box
+                } else {
+                    let j = joiner(s, b.text, cjkSpace: cjkSpace)
+                    s += j + b.text
+                    colText += j + b.text
+                    colBox = colBox.union(b.box)
+                }
             }
+            cells.append(ScreenTextCell(text: colText, box: colBox))
             r.x = r.pieces[0].box.minX; r.right = r.pieces.last!.box.maxX
             if r.cols == 1, let m = marker(s) { s = m.text; r.bullet = m.bullet; r.numbered = !m.bullet }
             r.text = s
+            r.cells = r.cols > 1 ? cells : []
             rows[i] = r
         }
 
@@ -263,10 +441,32 @@ public enum ScreenText {
             let tableRow = p.cols > 1 && r.cols == p.cols
             if r.top - p.bottom > 0.9 * max(p.h, r.h) && !tableRow { blocks.append([r]) } else { blocks[blocks.count - 1].append(r) }
         }
+        func unionRows(_ rs: [Row]) -> CGRect {
+            guard let first = rs.first else { return .zero }
+            return rs.dropFirst().reduce(first.box) { $0.union($1.box) }
+        }
+        func punctuatedCells(for row: Row, lineText: String) -> [ScreenTextCell] {
+            guard row.cells.count > 1 else { return [] }
+            let parts = lineText.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == row.cells.count else { return row.cells }
+            return zip(parts, row.cells).map { ScreenTextCell(text: $0, box: $1.box) }
+        }
+
         let right = rows.map(\.right).max()!
         var out: [String] = []
+        var docBlocks: [ScreenTextBlock] = []
         for b in blocks {
-            if b.filter({ $0.cols > 1 }).count >= 2 { out.append(b.map(\.text).joined(separator: "\n")); continue }
+            let blockBox = unionRows(b)
+            if b.filter({ $0.cols > 1 }).count >= 2 {
+                out.append(b.map(\.text).joined(separator: "\n"))
+                let segs = b.map { r -> ScreenTextSegment in
+                    let t = asciiPunctuation(r.text)
+                    return ScreenTextSegment(text: t, box: r.box, lineHeight: r.h,
+                                             cells: punctuatedCells(for: r, lineText: t), rowCount: 1)
+                }
+                docBlocks.append(ScreenTextBlock(kind: .table, box: blockBox, segments: segs))
+                continue
+            }
             let wrapped = zip(b, b.dropFirst()).map { p, r in p.right + firstWordWidth(r.pieces[0]) + 0.3 * p.h >= right }
             let xs = b.map(\.x), minX = xs.min()!
             // a list is never preformatted (its items are new rows, not unwrapped ones; Vision may miss one marker)
@@ -276,21 +476,66 @@ public enum ScreenText {
             if pre {
                 let widths = b.map { $0.right - $0.x }.sorted(), counts = b.map { CGFloat($0.text.count) }.sorted()
                 let pitch = widths[widths.count / 2] / max(1, counts[counts.count / 2])
-                out.append(b.map { String(repeating: " ", count: max(0, Int((($0.x - minX) / pitch).rounded()))) + $0.text }.joined(separator: "\n"))
+                let rawLines = b.map { r -> (spaces: Int, text: String, row: Row) in
+                    let sp = max(0, Int(((r.x - minX) / pitch).rounded()))
+                    return (sp, String(repeating: " ", count: sp) + r.text, r)
+                }
+                out.append(rawLines.map(\.text).joined(separator: "\n"))
+                let segs = rawLines.map { entry -> ScreenTextSegment in
+                    let t = asciiPunctuation(entry.text)
+                    let cellLine = asciiPunctuation(entry.row.text)
+                    return ScreenTextSegment(text: t, box: entry.row.box, lineHeight: entry.row.h,
+                                             syntheticIndentSpaces: entry.spaces, monospaced: true,
+                                             cells: punctuatedCells(for: entry.row, lineText: cellLine), rowCount: 1)
+                }
+                docBlocks.append(ScreenTextBlock(kind: .preformatted, box: blockBox, segments: segs))
                 continue
             }
             let bulletX = b.filter(\.bullet).map(\.x).min()
             var lines: [String] = []
+            var segRows: [[Row]] = []
+            var segSynIndent: [Int] = []
             for (i, r) in b.enumerated() {
                 var t = r.text
-                if r.bullet, let bx = bulletX, r.x > bx + 0.8 * r.h { t = "  " + t }
+                var syn = 0
+                if r.bullet, let bx = bulletX, r.x > bx + 0.8 * r.h { t = "  " + t; syn = 2 }
                 if let last = lines.last, i > 0, !r.bullet, !r.numbered, wrapped[i - 1], r.cols == 1 {
                     lines[lines.count - 1] = last + joiner(last, t, cjkSpace: cjkSpace) + t
-                } else { lines.append(t) }
+                    segRows[segRows.count - 1].append(r)
+                } else {
+                    lines.append(t)
+                    segRows.append([r])
+                    segSynIndent.append(syn)
+                }
             }
-            out.append(fillMissingNumbers(lines).joined(separator: "\n"))
+            let numbered = fillMissingNumbers(lines)
+            out.append(numbered.joined(separator: "\n"))
+            let segs = numbered.indices.map { idx -> ScreenTextSegment in
+                let rs = segRows[idx]
+                let box = unionRows(rs)
+                let sortedH = rs.map(\.h).sorted()
+                let segLineH = sortedH[sortedH.count / 2]
+                let firstIndent: CGFloat
+                let hangIndent: CGFloat
+                if rs.count >= 2 {
+                    let fx = rs[0].x
+                    let cx = rs.dropFirst().map(\.x).min() ?? fx
+                    firstIndent = fx - box.minX > 0.4 * segLineH ? (fx - box.minX) : 0
+                    hangIndent = cx - box.minX > 0.4 * segLineH ? (cx - box.minX) : 0
+                } else {
+                    firstIndent = 0
+                    hangIndent = 0
+                }
+                let t = asciiPunctuation(numbered[idx])
+                let cells = rs.count == 1 ? punctuatedCells(for: rs[0], lineText: t) : []
+                return ScreenTextSegment(text: t, box: box, lineHeight: segLineH,
+                                         firstLineIndent: firstIndent, hangingIndent: hangIndent,
+                                         syntheticIndentSpaces: segSynIndent[idx], monospaced: false,
+                                         cells: cells, rowCount: rs.count)
+            }
+            docBlocks.append(ScreenTextBlock(kind: list ? .list : .paragraph, box: blockBox, segments: segs))
         }
-        return asciiPunctuation(out.joined(separator: "\n\n"))
+        return ScreenTextDocument(imageSize: imgSize, text: asciiPunctuation(out.joined(separator: "\n\n")), blocks: docBlocks)
     }
 
     /// An item between "1." and "3." with no number of its own: Vision missed its "2." (a small marker in a low-resolution
