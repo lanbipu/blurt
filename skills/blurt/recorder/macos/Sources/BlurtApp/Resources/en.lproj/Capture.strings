@@ -425,6 +425,16 @@
 "capture.text.translate_quota_in_place" = "Translation service out of quota or busy";
 "capture.text.translate_offline_in_place" = "Can’t reach the translation service";
 "capture.text.overlay.ax" = "In-place translation";
+"capture.text.overlay.toolbar.ax" = "Translation actions";
+"capture.text.overlay.mode.translated" = "Translation";
+"capture.text.overlay.mode.translated.tip" = "Show translation in place";
+"capture.text.overlay.mode.original" = "Original";
+"capture.text.overlay.mode.original.tip" = "Switch to original (hold ⌥ to peek)";
+"capture.text.overlay.mode.compare" = "Compare";
+"capture.text.overlay.mode.compare.tip" = "Original above, translation below";
+"capture.text.overlay.copy" = "Copy";
+"capture.text.overlay.compare.original" = "Original";
+"capture.text.overlay.compare.translation" = "Translation";
 "capture.text.card.copy" = "Copy";
 "capture.text.card.copied" = "Copied";
 "capture.text.card.ax" = "Text from Screen";

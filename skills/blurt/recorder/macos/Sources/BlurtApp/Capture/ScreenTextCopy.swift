@@ -448,7 +448,7 @@ final class ScreenTextCopy {
                 if let ctx = inPlace, let tok = overlayToken {
                     guard !App.terminating, ScreenTextOverlay.shared.isActive(token: tok) else { return }
                     island.dropToasts(key: Self.toastKey)
-                    ScreenTextOverlay.shared.showResult(token: tok, patches: patches, imageSize: ctx.document.imageSize)
+                    ScreenTextOverlay.shared.showResult(token: tok, patches: patches, imageSize: ctx.document.imageSize, translatedText: out)
                     return
                 }
                 // the translation is on the clipboard (and pasted by dictation's rules), the island's one line says what

@@ -13,6 +13,38 @@ public enum ScreenTranslateDisplayMode: String, CaseIterable, Hashable {
     case inPlace = "in_place"
 }
 
+/// Interactive display state of an open in-place translation overlay.
+public enum ScreenTextOverlayMode: String, CaseIterable, Hashable {
+    /// Translated text rendered directly in place over the original selection.
+    case translated
+    /// Pure original screenshot crop for quick side-by-side mental comparison.
+    case original
+    /// Stacked comparison card: original screenshot above, full readable translation below.
+    case compare
+}
+
+/// Geometry of the stacked compare panel (original above, translation below) in AppKit screen coordinates (y up).
+public struct ScreenTextCompareLayout: Equatable {
+    public var panelFrame: CGRect
+    public var headerHeight: CGFloat
+    public var topContentHeight: CGFloat
+    public var dividerHeight: CGFloat
+    public var bottomContentHeight: CGFloat
+    public var topScrolls: Bool
+    public var bottomScrolls: Bool
+
+    public init(panelFrame: CGRect, headerHeight: CGFloat, topContentHeight: CGFloat,
+                dividerHeight: CGFloat, bottomContentHeight: CGFloat, topScrolls: Bool, bottomScrolls: Bool) {
+        self.panelFrame = panelFrame
+        self.headerHeight = headerHeight
+        self.topContentHeight = topContentHeight
+        self.dividerHeight = dividerHeight
+        self.bottomContentHeight = bottomContentHeight
+        self.topScrolls = topScrolls
+        self.bottomScrolls = bottomScrolls
+    }
+}
+
 /// One column inside a multi-column row (a table cell, or one side of a key-value row).
 /// Coordinates are image pixels, top-left origin.
 public struct ScreenTextCell: Equatable {
@@ -836,5 +868,95 @@ public enum ScreenTextInPlace {
 
     private static func medianLineHeight(of document: ScreenTextDocument) -> CGFloat {
         medianLineHeight(of: document.blocks.flatMap(\.segments))
+    }
+
+    // MARK: - Compare view & floating toolbar geometry (AppKit screen coordinates, y up)
+
+    /// Minimum comfortable width for the stacked compare card (clamped to screen width).
+    public static let compareMinWidth: CGFloat = 320
+    /// Compact section header bar height ("Original" / "Translation").
+    public static let compareHeaderHeight: CGFloat = 24
+    /// Horizontal divider thickness between original and translation sections.
+    public static let compareDividerHeight: CGFloat = 1
+
+    /// Computes the compare card width for `selectionFrame` inside `screenVisibleFrame`.
+    public static func compareWidth(selectionFrame: CGRect, screenVisibleFrame: CGRect, margin: CGFloat = 8) -> CGFloat {
+        let maxW = max(120, screenVisibleFrame.width - margin * 2)
+        return min(maxW, max(selectionFrame.width, min(compareMinWidth, maxW)))
+    }
+
+    /// Computes a screen-clamped stacked compare layout (original screenshot above, full translation below).
+    /// Anchors the top edge to `selectionFrame.maxY` when space permits so the original stays right in place,
+    /// shifting upward cleanly when the bottom translation would otherwise cross `screenVisibleFrame.minY`.
+    public static func compareLayout(selectionFrame: CGRect, screenVisibleFrame: CGRect,
+                                     translationContentHeight: CGFloat, toolbarReserve: CGFloat = 44,
+                                     margin: CGFloat = 8) -> ScreenTextCompareLayout {
+        let headerH = compareHeaderHeight
+        let divH = compareDividerHeight
+        let chromeH = headerH * 2 + divH
+        let width = compareWidth(selectionFrame: selectionFrame, screenVisibleFrame: screenVisibleFrame, margin: margin)
+
+        let rawOrigH = max(24, selectionFrame.height)
+        let rawTransH = max(36, translationContentHeight)
+        let maxTotalH = max(chromeH + 80, screenVisibleFrame.height - margin * 2 - toolbarReserve)
+        let availableContentH = max(80, maxTotalH - chromeH)
+
+        let topH: CGFloat
+        let bottomH: CGFloat
+        if rawOrigH + rawTransH <= availableContentH {
+            topH = rawOrigH
+            bottomH = rawTransH
+        } else {
+            // Keep both halves legible: cap the taller half while letting a compact half keep its natural height.
+            let halfBudget = floor(availableContentH * 0.48)
+            if rawOrigH <= halfBudget {
+                topH = rawOrigH
+                bottomH = max(48, availableContentH - topH)
+            } else if rawTransH <= availableContentH - halfBudget {
+                bottomH = rawTransH
+                topH = max(48, availableContentH - bottomH)
+            } else {
+                topH = max(48, halfBudget)
+                bottomH = max(48, availableContentH - topH)
+            }
+        }
+
+        let totalH = min(maxTotalH, chromeH + topH + bottomH)
+        let minX = screenVisibleFrame.minX + margin
+        let maxX = max(minX, screenVisibleFrame.maxX - margin - width)
+        let x = min(max(selectionFrame.minX, minX), maxX)
+
+        // Anchor the top of the original image close to `selectionFrame.maxY` (accounting for the top header bar).
+        let idealMaxY = min(screenVisibleFrame.maxY - margin, selectionFrame.maxY + headerH)
+        let minAllowedMinY = screenVisibleFrame.minY + margin + toolbarReserve
+        let idealMinY = idealMaxY - totalH
+        let y: CGFloat
+        if idealMinY >= minAllowedMinY {
+            y = idealMinY
+        } else {
+            // Shift upward to keep the entire compare card + below-docked toolbar inside the visible display.
+            let maxYLimit = screenVisibleFrame.maxY - margin
+            y = max(screenVisibleFrame.minY + margin, min(minAllowedMinY, maxYLimit - totalH))
+        }
+
+        let frame = CGRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: totalH.rounded())
+        return ScreenTextCompareLayout(
+            panelFrame: frame,
+            headerHeight: headerH,
+            topContentHeight: topH.rounded(),
+            dividerHeight: divH,
+            bottomContentHeight: max(24, frame.height - chromeH - topH.rounded()),
+            topScrolls: rawOrigH > topH + 1,
+            bottomScrolls: rawTransH > (frame.height - chromeH - topH.rounded()) + 1
+        )
+    }
+
+    /// Places the compact overlay toolbar cleanly outside `overlayFrame` using `StripDock`.
+    public static func toolbarFrame(toolbarSize: CGSize, around overlayFrame: CGRect,
+                                    screenVisibleFrame: CGRect, gap: CGFloat = 8, margin: CGFloat = 8) -> CGRect {
+        let origin = StripDock.place(strip: toolbarSize, selection: overlayFrame, screen: screenVisibleFrame,
+                                     gap: gap, margin: margin)
+        return CGRect(x: origin.x.rounded(), y: origin.y.rounded(),
+                      width: toolbarSize.width.rounded(), height: toolbarSize.height.rounded())
     }
 }

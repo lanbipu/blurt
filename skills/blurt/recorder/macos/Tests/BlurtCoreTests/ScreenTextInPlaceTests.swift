@@ -503,4 +503,54 @@ final class ScreenTextInPlaceTests: XCTestCase {
         Loc.setting = "zh-Hans"
         XCTAssertTrue(SettingsCatalog.search("原位显示", off: []).contains { $0.entry.id == "screentext.translate_display" })
     }
+
+    // MARK: - 7. Compare layout (original above, translation below) & toolbar docking
+
+    func testCompareLayoutAndToolbarDocking() {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 875)
+
+        // 1. Typical paragraph in the middle of the screen: fits completely without scrolling and preserves width
+        let midSel = CGRect(x: 200, y: 500, width: 480, height: 140)
+        let mid = ScreenTextInPlace.compareLayout(selectionFrame: midSel, screenVisibleFrame: screen,
+                                                  translationContentHeight: 160, toolbarReserve: 42)
+        XCTAssertEqual(mid.panelFrame.width, 480)
+        XCTAssertFalse(mid.topScrolls)
+        XCTAssertFalse(mid.bottomScrolls)
+        XCTAssertEqual(mid.topContentHeight, 140)
+        XCTAssertEqual(mid.bottomContentHeight, 160)
+        XCTAssertGreaterThanOrEqual(mid.panelFrame.minY, screen.minY + 8)
+        XCTAssertLessThanOrEqual(mid.panelFrame.maxY, screen.maxY - 8)
+
+        // Toolbar docks below right-aligned when space allows
+        let barSize = CGSize(width: 280, height: 34)
+        let bar = ScreenTextInPlace.toolbarFrame(toolbarSize: barSize, around: mid.panelFrame, screenVisibleFrame: screen)
+        XCTAssertEqual(bar.maxX, mid.panelFrame.maxX)
+        XCTAssertEqual(bar.maxY, mid.panelFrame.minY - 8)
+
+        // 2. Narrow 1-word selection expands cleanly to compareMinWidth (320 pt) and clamps near screen right edge
+        let narrowRight = CGRect(x: 1320, y: 400, width: 90, height: 32)
+        let narrow = ScreenTextInPlace.compareLayout(selectionFrame: narrowRight, screenVisibleFrame: screen,
+                                                     translationContentHeight: 44, toolbarReserve: 42)
+        XCTAssertEqual(narrow.panelFrame.width, ScreenTextInPlace.compareMinWidth)
+        XCTAssertLessThanOrEqual(narrow.panelFrame.maxX, screen.maxX - 8)
+
+        // 3. Selection near bottom of screen shifts upward so compare card + toolbar stay inside visible screen
+        let bottomSel = CGRect(x: 300, y: 20, width: 400, height: 120)
+        let bottom = ScreenTextInPlace.compareLayout(selectionFrame: bottomSel, screenVisibleFrame: screen,
+                                                     translationContentHeight: 180, toolbarReserve: 42)
+        XCTAssertGreaterThanOrEqual(bottom.panelFrame.minY, screen.minY + 8 + 42)
+        XCTAssertLessThanOrEqual(bottom.panelFrame.maxY, screen.maxY - 8)
+        let bottomBar = ScreenTextInPlace.toolbarFrame(toolbarSize: barSize, around: bottom.panelFrame, screenVisibleFrame: screen)
+        XCTAssertGreaterThanOrEqual(bottomBar.minY, screen.minY + 8)
+
+        // 4. Very tall selection + very long translation caps inside visible screen and enables scrolling on both halves
+        let tallSel = CGRect(x: 100, y: 120, width: 500, height: 650)
+        let tall = ScreenTextInPlace.compareLayout(selectionFrame: tallSel, screenVisibleFrame: screen,
+                                                   translationContentHeight: 700, toolbarReserve: 42)
+        XCTAssertTrue(tall.topScrolls)
+        XCTAssertTrue(tall.bottomScrolls)
+        XCTAssertLessThanOrEqual(tall.panelFrame.height, screen.height - 16 - 42)
+        XCTAssertGreaterThanOrEqual(tall.panelFrame.minY, screen.minY + 8)
+        XCTAssertLessThanOrEqual(tall.panelFrame.maxY, screen.maxY - 8)
+    }
 }
