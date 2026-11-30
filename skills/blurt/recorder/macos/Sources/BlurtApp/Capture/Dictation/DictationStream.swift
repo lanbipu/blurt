@@ -293,6 +293,10 @@ final class DictationStream {
     /// job too (one cloud call at key-up instead of two; docs/design/dictation.md §Cloud polish). `lightSkipped`: some
     /// of the take's text did not go through Light.
     private var lightInStructure = false, lightSkipped = false
+    /// Stage 6d: Auto + cloud launches the list-checking structure call in parallel with the last Light polish call.
+    private var parallelStructGroup: DispatchGroup?
+    private var parallelStructResult: [String: Any]?
+    private var parallelStructStarted: CFTimeInterval = 0
     // the live text (main thread): when to decode the open piece, and what the interim requests said per piece
     private var live = DictationLiveDecode(sampleRate: NoteVoice.rate)
     private var interims: [Int: (text: String, arrived: CFTimeInterval)] = [:]
@@ -908,6 +912,19 @@ final class DictationStream {
         // (strong captures: the controller has let go of the stream by now; the queues hold it until it is done)
         asrQ.async {
             if self.opt.polish || structure || translate != nil { DispatchQueue.main.async { self.onStage?("polish") } }
+            // Stage 6d (window-by-window Auto + cloud): all ASR units are in now while polishQ is still polishing
+            // the last Light window — launch the list-check structure call in parallel so Auto pays max() not sum().
+            if structure, onlyForLists, self.opt.cloud != nil, self.opt.polish, !self.opt.wholeAtKeyUp, !self.opt.polishAtKeyUp {
+                let (us, gaps, skip) = self.lock.locked { (self.units, self.unitGaps, self.skipped) }
+                if !skip, !us.contains(where: \.asrFailed) {
+                    let raw = DictationStitch.joinPieces(us.map(\.raw), pauses: gaps)
+                    if !raw.isEmpty {
+                        var ctx = self.lock.locked { self.context }?.payload ?? [:]
+                        if !self.opt.recent.isEmpty { ctx["recent"] = self.opt.recent }
+                        self.launchParallelAutoStructure(raw: raw, ctx: ctx)
+                    }
+                }
+            }
             self.polishQ.async {
                 guard !self.cancelled, !self.lock.locked({ self.delivered }) else { return }
                 var r = self.opt.wholeAtKeyUp ? self.cloudWhole() : self.assemble()
@@ -915,6 +932,27 @@ final class DictationStream {
                 if let j = translate, !r.empty, !self.lock.locked({ self.skipped }) { self.translate(&r, j) }
                 self.deliver(r)
             }
+        }
+    }
+
+    /// Stage 6d: launch Auto's cloud list-check in parallel with Light polish (runs on polish-serve's worker pool).
+    private func launchParallelAutoStructure(raw: String, ctx: [String: Any]) {
+        let grp = DispatchGroup()
+        grp.enter()
+        let t0 = CACurrentMediaTime()
+        lock.locked {
+            parallelStructGroup = grp
+            parallelStructResult = nil
+            parallelStructStarted = t0
+        }
+        let budget = DictationCloud.requestBudget(chars: raw.count)
+        let vocab = opt.vocab, cloud = opt.cloud, loadBudget = opt.loadBudget, variant = opt.variant
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { grp.leave() }
+            guard !self.cancelled else { return }
+            let s = Dictation.structure(raw, timeout: budget, loadBudget: loadBudget, vocab: vocab, cloud: cloud,
+                                        localFallback: false, light: true, context: ctx.isEmpty ? nil : ctx, variant: variant)
+            self.lock.locked { self.parallelStructResult = s }
         }
     }
 
@@ -978,6 +1016,12 @@ final class DictationStream {
         // cloud is slower than that Light's text is typed (a 4.6 s wait for a one-sentence take, v1.0.4) — no second
         // wait for the local model
         let light = lock.locked { lightSkipped }
+        let parallelGrp = lock.locked { () -> DispatchGroup? in
+            let g = parallelStructGroup
+            parallelStructGroup = nil
+            return g
+        }
+        let wasParallel = parallelGrp != nil
         var ctx = lock.locked { context }?.payload ?? [:]
         if opt.cloud != nil, !opt.recent.isEmpty { ctx["recent"] = opt.recent }
         if light, opt.second {
@@ -988,11 +1032,17 @@ final class DictationStream {
             if !second.isEmpty { ctx["second"] = second }
             r.windows = lock.locked { windows }.map(describeWindow)
         }
-        let s = onlyForLists && opt.cloud != nil
-            ? Dictation.structure(r.text, timeout: DictationCloud.requestBudget(chars: r.text.count), loadBudget: opt.loadBudget,
-                                  vocab: opt.vocab, cloud: opt.cloud, localFallback: false)
-            : Dictation.structure(r.text, timeout: opt.structureTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab, cloud: opt.cloud,
-                                  light: light, context: light && !ctx.isEmpty ? ctx : nil, variant: light ? opt.variant : nil)
+        let s: [String: Any]?
+        if let grp = parallelGrp {
+            grp.wait()
+            s = lock.locked { parallelStructResult }
+        } else {
+            s = onlyForLists && opt.cloud != nil
+                ? Dictation.structure(r.text, timeout: DictationCloud.requestBudget(chars: r.text.count), loadBudget: opt.loadBudget,
+                                      vocab: opt.vocab, cloud: opt.cloud, localFallback: false)
+                : Dictation.structure(r.text, timeout: opt.structureTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab, cloud: opt.cloud,
+                                      light: light, context: light && !ctx.isEmpty ? ctx : nil, variant: light ? opt.variant : nil)
+        }
         if let ce = s?["cloud_error"] as? String, !ce.isEmpty, r.polishCloudError == nil {
             r.polishCloudError = ce
         }
@@ -1011,7 +1061,7 @@ final class DictationStream {
                 r.polishPath = l?["cloud"] as? Bool == true ? "cloud_light" : (l?["model"] != nil ? "local" : "none")
             }
         }
-        let ms = Int((CACurrentMediaTime() - t0) * 1000)
+        let ms = Int((CACurrentMediaTime() - (wasParallel ? lock.locked { parallelStructStarted } : t0)) * 1000)
         r.timing["structure_ms"] = ms
         r.timing["total_ms"] = Int((CACurrentMediaTime() - keyUp) * 1000)
         r.structureReason = s?["fell_back"] as? Bool == true ? (s?["reason"] as? String ?? "error") : nil
@@ -1024,13 +1074,16 @@ final class DictationStream {
             for term in (s?["terms"] as? [String] ?? []) where !r.terms.contains(term) { r.terms.append(term) }
             r.repaired.append(contentsOf: s?["repaired"] as? [String] ?? [])
             r.unspoken.append(contentsOf: s?["unspoken"] as? [String] ?? [])
-            if s?["cloud"] as? Bool == true {
-                r.polishPath = light ? "cloud_structure_light" : "cloud_structure"
-            } else if s?["model"] != nil, r.polishPath == nil || r.polishPath == "none" {
-                r.polishPath = "local"
+            if !onlyForLists || s?["list"] as? Bool == true {
+                if s?["cloud"] as? Bool == true {
+                    r.polishPath = light ? "cloud_structure_light" : "cloud_structure"
+                } else if s?["model"] != nil, r.polishPath == nil || r.polishPath == "none" {
+                    r.polishPath = "local"
+                }
             }
         }
         emit(["event": "dictation_structure", "id": id, "ms": ms, "list": s?["list"] as? Bool ?? false, "light": light,
+              "parallel": wasParallel,
               "fell_back": s?["fell_back"] as? Bool ?? (s == nil), "reason": s?["reason"] ?? NSNull(),
               "cloud_error": s?["cloud_error"] ?? NSNull()])
     }
@@ -1079,7 +1132,8 @@ final class DictationStream {
                 // Structured + cloud + second: skip polishTake so structure(&r) does one structure_light call with Also heard
                 lock.locked { lightSkipped = true }
             } else {
-                polishTake(raw, into: last, units: us, gaps: gaps)
+                // Stage 6d: Auto + cloud + second collects `second` once and launches Light + list-check Structure in parallel
+                polishTake(raw, into: last, units: us, gaps: gaps, parallelAuto: onlyForLists && opt.cloud != nil)
             }
         }
         // polish's windows, then the clause still carried (the dictation ended in it: its ending stays); or the one
@@ -1139,13 +1193,15 @@ final class DictationStream {
 
     /// The whole take's transcript polished once at key-up (`polishAtKeyUp`), with every unit's second transcript
     /// joined as "Also heard": what it gives is the last unit's text (the history's `polish_in` / `text` show it there).
-    private func polishTake(_ raw: String, into last: Piece, units us: [Piece], gaps: [Double?]) {
+    /// When `parallelAuto` is true (Stage 6d), also launches Auto's list-checking `structure(light: true)` concurrently.
+    private func polishTake(_ raw: String, into last: Piece, units us: [Piece], gaps: [Double?], parallelAuto: Bool = false) {
         var ctx = lock.locked { context }?.payload ?? [:]
         if opt.cloud != nil, !opt.recent.isEmpty { ctx["recent"] = opt.recent }
         let until = DispatchTime.now() + DictationStream.secondWait
         let secs = us.map { secondOf($0, until: until) ?? "" }
         let second = DictationStitch.joinPieces(secs, pauses: gaps)
         if !second.isEmpty { ctx["second"] = second }
+        if parallelAuto { launchParallelAutoStructure(raw: raw, ctx: ctx) }
         last.polishInput = raw
         let t0 = CACurrentMediaTime()
         let r = Dictation.polish(raw, timeout: opt.polishTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab,

@@ -20,10 +20,14 @@ polish server (127.0.0.1, its token); the Lab and the CLI take BLURT_POLISH_API_
 """
 from __future__ import annotations
 
+import http.client
 import json
 import socket
+import ssl
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import dictation_vocab as vocab
@@ -244,16 +248,18 @@ def request(cfg: dict, msgs: list[dict], max_tokens: int) -> tuple[str, dict, di
 
 
 def complete(cfg: dict, msgs: list[dict], timeout: float, max_tokens: int, allow_empty: bool = False) -> dict:
-    """One request → {"text", "usage", "ms"}. Raises CloudError. The key goes in a header only. `allow_empty`: an
+    """One request → {"text", "usage", "ms", "timing"}. Raises CloudError. The key goes in a header only. `allow_empty`: an
     answer with no text still counts (Test: a model that only thought within the few tokens it was given)."""
     url, body, headers = request(cfg, msgs, max_tokens)
     t0 = time.perf_counter()
+    _tls.timing = None
     try:
         j = _send(url, body, headers, timeout)
     except urllib.error.HTTPError as e:
         if e.code == 400 and any(k in body for k in OPTIONAL):
             # a field this model doesn't take: once more without the optional ones, and remember it
             _bare.add((cfg["base_url"].rstrip("/"), cfg["model"]))
+            _tls.timing = None
             try:
                 j = _send(url, {k: v for k, v in body.items() if k not in OPTIONAL}, headers, timeout)
             except urllib.error.HTTPError as e2:
@@ -271,13 +277,247 @@ def complete(cfg: dict, msgs: list[dict], timeout: float, max_tokens: int, allow
         text = (ch.get("message") or {}).get("content") or ""
     if not text.strip() and not allow_empty:
         raise CloudError("empty answer", "empty")
-    return {"text": text, "usage": j.get("usage") or {}, "ms": int((time.perf_counter() - t0) * 1000)}
+    ms = int((time.perf_counter() - t0) * 1000)
+    timing = getattr(_tls, "timing", None) or {"connect_ms": 0, "ttfb_ms": ms, "total_ms": ms, "reused": False}
+    return {"text": text, "usage": j.get("usage") or {}, "ms": ms, "timing": timing}
+
+
+# ------------------------------------------------------------------ Stage 6a/6b/6c: proxy-aware keep-alive pool & warm
+_POOL_TTL = 55.0               # evict idle sockets before upstream 60 s keep-alive timeout
+_POOL_MAX_PER_HOST = 4
+_pool_lock = threading.Lock()
+_pool: dict[tuple, list[tuple[http.client.HTTPConnection, float]]] = {}
+_ssl_ctx_lock = threading.Lock()
+_ssl_ctx: ssl.SSLContext | None = None
+_tls = threading.local()
+_RETRY_EXC = (http.client.RemoteDisconnected, http.client.BadStatusLine, http.client.CannotSendRequest,
+              http.client.ResponseNotReady, BrokenPipeError, ConnectionResetError)
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    global _ssl_ctx
+    with _ssl_ctx_lock:
+        if _ssl_ctx is None:
+            _ssl_ctx = ssl.create_default_context()
+        return _ssl_ctx
+
+
+def clear_pool() -> None:
+    """Close and remove all pooled keep-alive connections (for tests and shutdown)."""
+    with _pool_lock:
+        conns = [c for bucket in _pool.values() for c, _ in bucket]
+        _pool.clear()
+    for c in conns:
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _resolve_proxy(scheme: str, host: str) -> tuple[str, str, int] | None:
+    """Return (proxy_scheme, proxy_host, proxy_port) if a system/env proxy applies to `host`, else None."""
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return None
+    if urllib.request.proxy_bypass(host):
+        return None
+    proxies = urllib.request.getproxies()
+    raw = proxies.get(scheme) or proxies.get("all")
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    pu = urllib.parse.urlsplit(raw)
+    if not pu.hostname:
+        return None
+    ps = (pu.scheme or "http").lower()
+    pp = pu.port or (443 if ps == "https" else 80)
+    return (ps, pu.hostname, pp)
+
+
+def _pool_pop(key: tuple) -> http.client.HTTPConnection | None:
+    now = time.monotonic()
+    stale: list[http.client.HTTPConnection] = []
+    chosen: http.client.HTTPConnection | None = None
+    with _pool_lock:
+        bucket = _pool.get(key)
+        while bucket:
+            conn, ts = bucket.pop()
+            if now - ts <= _POOL_TTL and conn.sock is not None:
+                chosen = conn
+                break
+            stale.append(conn)
+    for c in stale:
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return chosen
+
+
+def _pool_push(key: tuple, conn: http.client.HTTPConnection) -> None:
+    evicted: http.client.HTTPConnection | None = None
+    with _pool_lock:
+        bucket = _pool.setdefault(key, [])
+        if len(bucket) >= _POOL_MAX_PER_HOST:
+            evicted, _ = bucket.pop(0)
+        bucket.append((conn, time.monotonic()))
+    if evicted is not None:
+        try:
+            evicted.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _make_conn(scheme: str, host: str, port: int, proxy: tuple[str, str, int] | None,
+               timeout: float) -> http.client.HTTPConnection:
+    if proxy:
+        _, ph, pp = proxy
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(ph, pp, timeout=timeout, context=_get_ssl_context())
+            conn.set_tunnel(host, port)
+            return conn
+        return http.client.HTTPConnection(ph, pp, timeout=timeout)
+    if scheme == "https":
+        return http.client.HTTPSConnection(host, port, timeout=timeout, context=_get_ssl_context())
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+def _send_urllib(url: str, body: dict, headers: dict, timeout: float) -> dict:
+    """Fallback for SOCKS proxies that stdlib http.client cannot tunnel directly."""
+    t0 = time.perf_counter()
+    req = urllib.request.Request(url, json.dumps(body).encode(), headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        ttfb = int((time.perf_counter() - t0) * 1000)
+        data = json.load(r)
+    total = int((time.perf_counter() - t0) * 1000)
+    _tls.timing = {"connect_ms": 0, "ttfb_ms": ttfb, "total_ms": total, "reused": False}
+    return data
 
 
 def _send(url: str, body: dict, headers: dict, timeout: float) -> dict:
-    req = urllib.request.Request(url, json.dumps(body).encode(), headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
+    """POST JSON using a per-host keep-alive pool (with proxy CONNECT support and stale-socket retry)."""
+    u = urllib.parse.urlsplit(url)
+    scheme = (u.scheme or "https").lower()
+    host = u.hostname or ""
+    port = u.port or (443 if scheme == "https" else 80)
+    proxy = _resolve_proxy(scheme, host)
+    if proxy and proxy[0] not in ("http", "https"):
+        return _send_urllib(url, body, headers, timeout)
+
+    path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+    req_target = url if (proxy and scheme == "http") else path
+    payload = json.dumps(body).encode()
+    hdrs = {"Connection": "keep-alive", "Content-Length": str(len(payload)), **headers}
+    key = (scheme, host, port, proxy[1] if proxy else "", proxy[2] if proxy else 0)
+
+    t_start = time.perf_counter()
+    for attempt in range(2):
+        conn = _pool_pop(key) if attempt == 0 else None
+        reused = conn is not None
+        t_conn0 = time.perf_counter()
+        if conn is None:
+            conn = _make_conn(scheme, host, port, proxy, timeout)
+            try:
+                conn.connect()
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            connect_ms = int((time.perf_counter() - t_conn0) * 1000)
+        else:
+            connect_ms = 0
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+
+        t_req0 = time.perf_counter()
+        try:
+            conn.request("POST", req_target, body=payload, headers=hdrs)
+            resp = conn.getresponse()
+            ttfb_ms = int((time.perf_counter() - t_req0) * 1000)
+            raw = resp.read()
+        except _RETRY_EXC:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if reused and attempt == 0:
+                continue
+            raise
+        except Exception:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+        total_ms = int((time.perf_counter() - t_start) * 1000)
+        _tls.timing = {"connect_ms": connect_ms, "ttfb_ms": ttfb_ms, "total_ms": total_ms, "reused": reused}
+
+        keep = not resp.will_close and resp.status < 500
+        if keep:
+            _pool_push(key, conn)
+        else:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+        if resp.status >= 400:
+            raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, None)
+        return json.loads(raw)
+
+    raise CloudError("connection closed", "network")
+
+
+def _warm_one(cloud: dict, timeout: float) -> dict:
+    t0 = time.perf_counter()
+    try:
+        cfg = settings(cloud)
+    except CloudError as e:
+        return {"ok": False, "code": e.code, "error": str(e), "ms": 0}
+    u = urllib.parse.urlsplit(cfg["base_url"])
+    scheme = (u.scheme or "https").lower()
+    host = u.hostname or ""
+    port = u.port or (443 if scheme == "https" else 80)
+    if not host:
+        return {"ok": False, "code": "config", "error": "empty host", "ms": 0}
+    proxy = _resolve_proxy(scheme, host)
+    if proxy and proxy[0] not in ("http", "https"):
+        return {"ok": True, "reused": False, "skipped": "socks", "ms": 0}
+    key = (scheme, host, port, proxy[1] if proxy else "", proxy[2] if proxy else 0)
+    existing = _pool_pop(key)
+    if existing is not None:
+        _pool_push(key, existing)
+        return {"ok": True, "host": host, "reused": True, "ms": int((time.perf_counter() - t0) * 1000)}
+    conn = _make_conn(scheme, host, port, proxy, timeout)
+    try:
+        conn.connect()
+        _pool_push(key, conn)
+        return {"ok": True, "host": host, "reused": False, "ms": int((time.perf_counter() - t0) * 1000)}
+    except Exception as e:  # noqa: BLE001
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+        ce = _error(e)
+        return {"ok": False, "host": host, "code": ce.code, "error": str(ce),
+                "ms": int((time.perf_counter() - t0) * 1000)}
+
+
+def warm(cloud: dict | None, timeout: float = 4.0) -> dict:
+    """Pre-establish TCP/TLS connection(s) into the keep-alive pool on key-down (Stage 6c, 0 API tokens spent)."""
+    if not isinstance(cloud, dict):
+        return {"ok": False, "code": "config", "error": "missing cloud config", "ms": 0}
+    primary = {k: v for k, v in cloud.items() if k != "fallbacks"}
+    res = _warm_one(primary, timeout)
+    # Warm first configured fallback host too if distinct, without failing the primary result
+    for fb in (cloud.get("fallbacks") or [])[:1]:
+        if isinstance(fb, dict):
+            _warm_one(fb, timeout)
+    return res
 
 
 def _http_error(e: urllib.error.HTTPError) -> CloudError:
@@ -292,6 +532,8 @@ def _error(e: Exception) -> CloudError:
         return _http_error(e)
     if isinstance(e, (socket.timeout, TimeoutError)):
         return CloudError("no answer in time", "timeout")
+    if isinstance(e, (ConnectionError, socket.gaierror, ssl.SSLError, http.client.HTTPException)):
+        return CloudError(f"network: {type(e).__name__}", "network")
     if isinstance(e, urllib.error.URLError):
         timed_out = isinstance(e.reason, (socket.timeout, TimeoutError))
         return CloudError("no answer in time" if timed_out else f"network: {type(e.reason).__name__}",

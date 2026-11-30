@@ -2266,6 +2266,8 @@ def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None,
         res.update(fell_back=True, reason="cloud_" + e.code, error=str(e)[:200])
         return {**res, "ms": int((time.perf_counter() - t0) * 1000)}
     res["usage"] = {k: v for k, v in r["usage"].items() if isinstance(v, (int, float))}
+    if isinstance(r.get("timing"), dict):
+        res["cloud_timing"] = r["timing"]
     out = clean_structured(r["text"]) if structured else clean_output(r["text"])
     res["polished"] = out
     if structured:
@@ -2352,34 +2354,32 @@ def cmd_serve(a):
     token = uuid.uuid4().hex
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
-    srv.listen(4)
-    srv.settimeout(1.0)
+    srv.listen(16)
+    srv.settimeout(0.25)
     port = srv.getsockname()[1]
     save_json(SERVE_FILE, {"pid": os.getpid(), "port": port, "token": token, "parent": a.parent,
                            "started": datetime.now().astimezone().isoformat(timespec="seconds")})
     eng = Engine()
     why = None
-    # the run file is ours to remove from here on, whatever happens (the finally below)
-    try:
-        if a.preload and local:
-            # the model loads beside the loop: what needs no model (ping, a reply too short to tidy, the guard) is
-            # answered meanwhile — a one-word take after the idle exit used to wait the whole load (~2 s) for "short";
-            # a request that needs the model queues behind it on the model's thread and reports that wait as load_ms
-            eng.preload(a.model_id)
-        emit({"ok": True, "pid": os.getpid(), "port": port, "model": a.model_id or selected(), "preloading": bool(a.preload)})
-        last = time.time()
-        uses: list[float] = []
-        tier = hardware()["tier"]
-        while not why:
-            now = time.time()
-            why = serve_exit_reason(eng.model is not None, now - eng.last, now - last, uses, tier, a.idle,
-                                    a.exit_after, a.parent)
-            if why:
-                break
-            try:
-                conn, _ = srv.accept()
-            except socket.timeout:
-                continue
+    state_lock = threading.Lock()
+    in_flight = 0
+    last = time.time()
+    uses: list[float] = []
+    # Stage 6d: handle connections on a worker pool so concurrent cloud requests (e.g. Auto style's parallel Light +
+    # Structure, or key-down cloud_warm alongside polish) never block each other. Local MLX operations still serialize
+    # safely on Engine's single dedicated GPU thread (`eng._exec`).
+    pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="polish-req")
+
+    def mark_used() -> None:
+        nonlocal last
+        with state_lock:
+            last = time.time()
+            uses.append(last)
+            del uses[:-50]
+
+    def handle(conn: socket.socket) -> None:
+        nonlocal why, last, in_flight
+        try:
             with conn:
                 conn.settimeout(10)
                 try:
@@ -2390,12 +2390,14 @@ def cmd_serve(a):
                             break
                         buf += chunk
                     req = json.loads(buf or b"{}")
+                    cmd = req.get("cmd")
                     if req.get("token") != token:
                         resp = {"ok": False, "error": "bad token", "code": "auth"}
-                    elif req.get("cmd") == "ping":
+                    elif cmd == "ping":
                         resp = {"ok": True, "pid": os.getpid(), "model": eng.model_id, "loaded": eng.model is not None}
-                    elif req.get("cmd") == "load":
-                        last = time.time()
+                    elif cmd == "load":
+                        with state_lock:
+                            last = time.time()
                         # the key-down's warm-up while the preload is still at it: nothing to add, and the loop
                         # stays free for the requests that need no model
                         if eng.preloading:
@@ -2404,54 +2406,52 @@ def cmd_serve(a):
                             eng.load(req.get("model"))
                             eng.last = time.time()
                             resp = {"ok": True, "model": eng.model_id, "load_ms": eng.load_ms}
-                    elif req.get("cmd") == "polish":
-                        last = time.time()
-                        uses.append(last)
-                        del uses[:-50]
+                    elif cmd == "cloud_warm":   # Stage 6c: pre-connect TLS socket into keep-alive pool on key-down
+                        import polish_cloud
+                        with state_lock:
+                            last = time.time()
+                        resp = polish_cloud.warm(req.get("cloud") or {}, float(req.get("timeout") or 4.0))
+                    elif cmd == "polish":
+                        mark_used()
                         resp = eng.polish(str(req.get("text") or ""), req.get("model"), req.get("timeout"),
                                           req.get("vocab"), req.get("context"), req.get("variant"), req.get("cloud"),
                                           req.get("local_fallback") is not False)
-                    elif req.get("cmd") == "structure":   # Structured: one pass over the whole take
-                        last = time.time()
-                        uses.append(last)
-                        del uses[:-50]
+                    elif cmd == "structure":    # Structured: one pass over the whole take
+                        mark_used()
                         resp = eng.structure(str(req.get("text") or ""), req.get("model"), req.get("timeout"),
                                              req.get("vocab"), req.get("context"), req.get("cloud"),
                                              req.get("local_fallback") is not False, bool(req.get("light")),
                                              req.get("variant"))
-                    elif req.get("cmd") == "organize":    # Organize (Stage 5e, Lab-only Phase 1)
-                        last = time.time()
-                        uses.append(last)
-                        del uses[:-50]
+                    elif cmd == "organize":     # Organize (Stage 5e, Lab-only Phase 1)
+                        mark_used()
                         resp = eng.organize(str(req.get("text") or ""), req.get("model"), req.get("timeout"),
                                             req.get("vocab"), req.get("context"), req.get("cloud"),
                                             req.get("local_fallback") is not False, req.get("variant"))
-                    elif req.get("cmd") == "translate":   # ⌥⇧T: copied text in the other language
-                        last = time.time()
-                        uses.append(last)
-                        del uses[:-50]
+                    elif cmd == "translate":    # ⌥⇧T: copied text in the other language
+                        mark_used()
                         resp = eng.translate(str(req.get("text") or ""), str(req.get("target") or "auto"),
                                              req.get("model"), req.get("timeout"), req.get("cloud"), req.get("vocab"),
                                              bool(req.get("spoken")), bool(req.get("check")))
-                    elif req.get("cmd") == "cloud_check":  # Settings' Test: one tiny request to the user's cloud model
+                    elif cmd == "cloud_check":  # Settings' Test: one tiny request to the user's cloud model
                         import polish_cloud
                         resp = polish_cloud.check(req.get("cloud") or {})
-                    elif req.get("cmd") == "case":        # a reply too short to polish, cased for the sentence it
+                    elif cmd == "case":         # a reply too short to polish, cased for the sentence it
                         # continues — only by a model already loaded (never a wait for a load, or behind the preload)
                         text = str(req.get("text") or "")
                         resp = {"ok": True, **eng.cased({"text": text}, req.get("context"),
                                                         vocab.normalize(req.get("vocab") or []))}
                         resp["loaded"] = eng.model is not None and not eng.preloading
-                    elif req.get("cmd") == "guard":       # a streamed dictation's joined pieces, checked once more
+                    elif cmd == "guard":        # a streamed dictation's joined pieces, checked once more
                         terms = vocab.normalize(req.get("vocab") or [])
                         ctx = req.get("context")
                         allowed = vocab.allowed_units(terms, context_all(ctx)) if (terms or ctx) else None
                         resp = {"ok": True, **stitch_guard(str(req.get("raw") or ""), clean_output(str(req.get("output") or "")),
                                                            allowed, [t["term"] for t in terms], context_all(ctx) or None,
                                                            req.get("fallback"), bool(req.get("cloud")))}
-                    elif req.get("cmd") == "exit":       # the app is quitting (or someone wants the memory back now)
+                    elif cmd == "exit":         # the app is quitting (or someone wants the memory back now)
                         resp = {"ok": True, "pid": os.getpid()}
-                        why = "asked"
+                        with state_lock:
+                            why = "asked"
                     else:
                         resp = {"ok": False, "error": "unknown cmd", "code": "usage"}
                 except Fail as e:
@@ -2462,7 +2462,45 @@ def cmd_serve(a):
                     conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode())
                 except OSError:
                     pass
+        finally:
+            with state_lock:
+                in_flight -= 1
+
+    # the run file is ours to remove from here on, whatever happens (the finally below)
+    try:
+        if a.preload and local:
+            # the model loads beside the loop: what needs no model (ping, a reply too short to tidy, the guard) is
+            # answered meanwhile — a one-word take after the idle exit used to wait the whole load (~2 s) for "short";
+            # a request that needs the model queues behind it on the model's thread and reports that wait as load_ms
+            eng.preload(a.model_id)
+        emit({"ok": True, "pid": os.getpid(), "port": port, "model": a.model_id or selected(), "preloading": bool(a.preload)})
+        tier = hardware()["tier"]
+        while True:
+            with state_lock:
+                stop = why
+                busy = in_flight > 0
+                cur_last = last
+                cur_uses = list(uses)
+            if stop:
+                break
+            if not busy:
+                now = time.time()
+                r = serve_exit_reason(eng.model is not None, now - eng.last, now - cur_last, cur_uses, tier, a.idle,
+                                      a.exit_after, a.parent)
+                if r:
+                    why = r
+                    break
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            with state_lock:
+                in_flight += 1
+            pool.submit(handle, conn)
     finally:
+        pool.shutdown(wait=True)
+        if "polish_cloud" in sys.modules:
+            sys.modules["polish_cloud"].clear_pool()
         info = load_json(SERVE_FILE, None)
         if isinstance(info, dict) and info.get("pid") == os.getpid():
             SERVE_FILE.unlink(missing_ok=True)

@@ -473,3 +473,92 @@ def test_structure_light_prompt_drops_conflicting_paragraph_rule():
     sys_p = polish.structure_light_system()
     assert "6. In a long dictation" not in sys_p
     assert "2. Lists:" in sys_p and "3. Paragraphs:" in sys_p
+
+
+def test_keep_alive_pool_reuses_connection_warms_and_recovers_on_drop():
+    from http.server import ThreadingHTTPServer
+    import time
+
+    accepted = []
+    sockets = []
+    posts = []
+    delay = [0.0]
+
+    class KeepAliveServer(ThreadingHTTPServer):
+        def get_request(self):
+            conn, addr = super().get_request()
+            accepted.append(addr)
+            sockets.append(conn)
+            return conn, addr
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            _ = self.rfile.read(length)
+            posts.append(self.path)
+            if delay[0] > 0:
+                time.sleep(delay[0])
+            d = json.dumps({"choices": [{"message": {"content": "好的。"}}], "usage": {"prompt_tokens": 5}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(d)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(d)
+
+        def log_message(self, *a):
+            pass
+
+    C.clear_pool()
+    srv = KeepAliveServer(("127.0.0.1", 0), H)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        cfg_raw = {"provider": "openai", "base_url": f"http://127.0.0.1:{srv.server_port}/v1", "model": "m", "key": "sk-test"}
+        cfg = C.settings(cfg_raw)
+        msgs = [{"role": "user", "content": "hi"}]
+
+        # Stage 6c: warm() opens TCP connection with 0 HTTP requests spent; next complete() reuses it
+        w = C.warm(cfg_raw)
+        assert w["ok"] and not w["reused"]
+        deadline = time.time() + 1.0
+        while not accepted and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(posts) == 0 and len(accepted) == 1
+
+        r1 = C.complete(cfg, msgs, 5, 50)
+        r2 = C.complete(cfg, msgs, 5, 50)
+        r3 = C.complete(cfg, msgs, 5, 50)
+        assert r1["text"] == "好的。" and r2["text"] == "好的。" and r3["text"] == "好的。"
+        assert r1["timing"]["reused"] is True and r1["timing"]["connect_ms"] == 0
+        assert r2["timing"]["reused"] is True and r3["timing"]["reused"] is True
+        assert len(accepted) == 1, f"expected 1 reused TCP connection, got {len(accepted)}"
+        assert len(posts) == 3
+
+        # Simulate upstream closing idle keep-alive socket: next complete() reconnects transparently
+        for sock in list(sockets):
+            try:
+                sock.shutdown(2)
+            except OSError:
+                pass
+            sock.close()
+        time.sleep(0.05)
+        r4 = C.complete(cfg, msgs, 5, 50)
+        assert r4["text"] == "好的。"
+        assert len(accepted) == 2
+
+        # Concurrent requests run in parallel over separate pooled sockets (no global serialization)
+        delay[0] = 0.25
+        out = []
+        t0 = time.perf_counter()
+        t1 = threading.Thread(target=lambda: out.append(C.complete(cfg, msgs, 5, 50)))
+        t2 = threading.Thread(target=lambda: out.append(C.complete(cfg, msgs, 5, 50)))
+        t1.start(); t2.start(); t1.join(); t2.join()
+        elapsed = time.perf_counter() - t0
+        assert len(out) == 2 and elapsed < 0.45, f"expected parallel completion (<0.45s), took {elapsed:.3f}s"
+    finally:
+        C.clear_pool()
+        srv.shutdown()
+        srv.server_close()

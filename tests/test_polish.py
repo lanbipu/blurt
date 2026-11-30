@@ -1169,3 +1169,49 @@ class Stage5eOrganizeAndKeptContent(unittest.TestCase):
         self.assertEqual(res.get("organize_fallback"), "cloud_organize_number_lost")
         self.assertFalse(res.get("fell_back"))
         self.assertIn("5 万", res["text"])
+
+
+class Stage6ServeConcurrency(unittest.TestCase):
+    def test_serve_runs_cloud_requests_in_parallel_and_handles_cloud_warm(self):
+        import polish_cloud
+        saved = (polish.ensure_mlx, polish.throttle, polish.supported)
+        polish.ensure_mlx = lambda: None
+        polish.throttle = lambda _p=None, serve=False: {}
+        polish.supported = lambda: False
+
+        def slow_complete(cfg, msgs, timeout, max_tokens, allow_empty=False):
+            time.sleep(0.3)
+            return {"text": "好的，收到。", "usage": {}, "ms": 300,
+                    "timing": {"connect_ms": 0, "ttfb_ms": 295, "total_ms": 300, "reused": True}}
+
+        args = argparse.Namespace(preload=False, model_id=None, priority=None, idle=600, exit_after=1800, parent=None)
+        th = threading.Thread(target=lambda: polish.cmd_serve(args), daemon=True)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                 mock.patch.object(polish_cloud, "complete", side_effect=slow_complete), \
+                 mock.patch.object(polish_cloud, "warm", return_value={"ok": True, "reused": False, "ms": 12}):
+                th.start()
+                deadline = time.time() + 5
+                while not polish.SERVE_FILE.exists() and time.time() < deadline:
+                    time.sleep(0.02)
+                warm_r = polish._server_call({"cmd": "cloud_warm", "cloud": {"provider": "deepseek", "key": "k"}}, 5)
+                self.assertTrue(warm_r and warm_r.get("ok"))
+                cloud_cfg = {"provider": "deepseek", "key": "k"}
+                results = []
+                t0 = time.perf_counter()
+                t1 = threading.Thread(target=lambda: results.append(
+                    polish._server_call({"cmd": "polish", "text": "嗯好的收到", "vocab": [], "cloud": cloud_cfg,
+                                         "local_fallback": False}, 5)))
+                t2 = threading.Thread(target=lambda: results.append(
+                    polish._server_call({"cmd": "structure", "text": "嗯好的收到", "vocab": [], "cloud": cloud_cfg,
+                                         "local_fallback": False, "light": True}, 5)))
+                t1.start(); t2.start(); t1.join(); t2.join()
+                elapsed = time.perf_counter() - t0
+                self.assertEqual(len(results), 2)
+                self.assertTrue(all(r and r.get("ok") and not r.get("fell_back") for r in results), results)
+                self.assertLess(elapsed, 0.52, f"cloud polish + structure serialized ({elapsed:.3f}s)")
+                polish._server_call({"cmd": "exit"}, 5)
+                th.join(5)
+        finally:
+            polish.ensure_mlx, polish.throttle, polish.supported = saved
+        self.assertFalse(polish.SERVE_FILE.exists())

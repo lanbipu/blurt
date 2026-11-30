@@ -1008,7 +1008,14 @@ final class Dictation {
     func warmPolish() {
         // the server runs cloud polish too: with no local model it is the cloud's alone (polish.py never downloads one)
         guard polishModel != nil || DictationCloud.ready else { return }
+        let cloud = DictationCloud.payload()
         if WarmServer.running("polish-serve") {
+            if let cloud {
+                // Stage 6c: pre-connect TLS socket into polish_cloud's keep-alive pool on key-down (0 tokens spent)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = WarmServer.call("polish-serve", ["cmd": "cloud_warm", "cloud": cloud], timeout: 4)
+                }
+            }
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 // the polish server's run file can name a stuck process too (VoiceInput.replaceIfStuck): replaced
                 let pid = WarmServer.pid("polish-serve")
