@@ -377,7 +377,7 @@ _NUMERAL = set(_CN_DIGITS) | set(_CN_UNITS) | {"点"}
 _CURRENCY_SYM = "$¥€£"
 _NUM_RUN = re.compile(
     r"(?:百分之)?[零〇幺一二两三四五六七八九十百千万亿]+(?:点(?:半|整|[零〇幺一二两三四五六七八九十]+(?:点[零〇幺一二两三四五六七八九十]+)*[万亿]?))?"
-    r"|百分之[0-9]+(?:\.[0-9]+)?|[$¥€£]?[0-9]+(?:[.,:][0-9]+)*%?"
+    r"|百分之[0-9]+(?:\.[0-9]+)?|[$¥€£]?[0-9]+(?:[.,:][0-9]+)*(?:[ \t]*[万亿]|%)?"
 )
 _PUNCT_GAP = re.compile(r"[，。、；：！？,.;:!?\n]")
 
@@ -878,6 +878,198 @@ def unspoken_terms(raw: str, out: str, terms: list[dict] | None = None,
     return s, reverted
 
 
+# ------------------------------------------------------------------ Organize content-retention guard (Stage 5e)
+# Purely mechanical (no filler/semantic word lists): numbers by value, vocab terms & English words (allowing phonetic
+# fixes and WRITTEN_FORMS notation bijection), non-numeral CJK bigram recall, and unit length ratio.
+# Calibrated on 149 synthetic fixtures + 79 real personal takes (min bigram 0.554, min length ratio 0.682).
+ORGANIZE_BIGRAM_MIN = 0.55
+ORGANIZE_EN_RECALL_MIN = 0.60
+ORGANIZE_LEN_MIN = 0.65
+ORGANIZE_LEN_MAX = 1.15
+_WRITTEN_NOTATION = {
+    "slash": "/", "dot": ".", "at": "@", "dash": "-",
+    "command": "⌘", "cmd": "⌘", "shift": "⇧", "option": "⌥", "opt": "⌥", "control": "⌃", "ctrl": "⌃",
+}
+
+
+def _num_matched(n: str, pool: list[str]) -> bool:
+    return any(same_number(n, m) or same_number(m, n) for m in pool)
+
+
+def _match_num_token(text: str, m: re.Match) -> str:
+    """Extend a plain Chinese numeral followed by '点' (三点开会 → 三点) so clock times match 3:00."""
+    tok = m.group()
+    if "点" not in tok and m.end() < len(text) and text[m.end()] == "点":
+        return tok + "点"
+    return tok
+
+
+def _num_retracted_in_diff(raw: str, out: str, raw_matches: list[re.Match], idx: int, out_nums: list[str]) -> bool:
+    """True when raw_matches[idx] was immediately retracted in a self-correction (e.g. 两点哦不三点 → 3:00,
+    五万不对八万 → 8 万, 幺九九点九九美金哦不对两百九十九美金 → $299): the next number is kept, the intervening
+    words were dropped, AND either the gap is tiny (≤ 2 units, e.g. 不对 / no) or both numbers share the same
+    scale/measure suffix (点 / 万 / 美金 / % / next char) within ≤ 6 units."""
+    if idx + 1 >= len(raw_matches):
+        return False
+    cur, nxt = raw_matches[idx], raw_matches[idx + 1]
+    nxt_tok = _match_num_token(raw, nxt)
+    if not (_num_matched(nxt.group(), out_nums) or _num_matched(nxt_tok, out_nums)):
+        return False
+    between = raw[cur.end():nxt.start()]
+    between_u = units(between)
+    if len(between_u) > 6:
+        return False
+    out_u = units(out)
+    if between_u and _seq_in(between_u, out_u):
+        return False
+    if len(between_u) <= 2:
+        return True
+    cur_tail = cur.group()[-1] if cur.group()[-1] in "万亿%" else ""
+    nxt_tail = nxt.group()[-1] if nxt.group()[-1] in "万亿%" else ""
+    cur_after = raw[cur.end():cur.end() + 1].strip()
+    nxt_after = raw[nxt.end():nxt.end() + 1].strip()
+    return (bool(cur_tail) and cur_tail == nxt_tail) or (bool(cur_after) and cur_after == nxt_after)
+
+
+def kept_content(raw: str, out: str, terms: list[dict] | list[str] | None = None,
+                 second: str | None = None) -> dict:
+    """Mechanical content-retention guard for Organize mode (Stage 5e).
+    Checks: (1) every spoken number stays by value (allowing self-corrections and list markers), (2) active vocab
+    terms spoken in `raw` stay, (3) in Chinese/mixed takes, every Latin word stays (case-insensitive, plural stem,
+    phonetic fix, or WRITTEN_FORMS symbol bijection), (4) non-numeral CJK bigram recall ≥ ORGANIZE_BIGRAM_MIN (or
+    Latin recall on English takes), (5) unit length ratio inside [ORGANIZE_LEN_MIN, ORGANIZE_LEN_MAX].
+    → {"pass": bool, "reason": None | empty | number_lost | term_lost | bigram_low | shrunk | grew, "stats": {...}}."""
+    import difflib
+    from collections import Counter
+
+    raw_n = unicodedata.normalize("NFKC", raw or "").strip()
+    out_n = unicodedata.normalize("NFKC", out or "").strip()
+    out_body = without_list_marks(out_n)
+    core_raw = collapse_repeats(raw_n)
+    raw_u = units(raw_n)
+    core_u = units(core_raw)
+    out_u = units(out_body)
+    stats: dict = {"raw": len(raw_u), "core": len(core_u), "out": len(out_u)}
+
+    def verdict(reason: str | None) -> dict:
+        return {"pass": reason is None, "reason": reason, "stats": stats}
+
+    if raw_u and not out_u:
+        return verdict("empty")
+    if not raw_u:
+        return verdict(None)
+
+    # 1. Numbers by value (keep list markers in `out_n` so "第一个…第二个…" → "1. …\n2. …" matches)
+    raw_num_matches = list(_NUM_RUN.finditer(raw_n))
+    out_nums = _NUM_RUN.findall(out_n)
+    lost_nums: list[str] = []
+    for idx, m in enumerate(raw_num_matches):
+        tok = m.group()
+        tok_clk = _match_num_token(raw_n, m)
+        if _num_matched(tok, out_nums) or (tok_clk != tok and _num_matched(tok_clk, out_nums)):
+            continue
+        if _num_retracted_in_diff(raw_n, out_n, raw_num_matches, idx, out_nums):
+            continue
+        lost_nums.append(tok)
+    if lost_nums:
+        stats["lost_numbers"] = lost_nums[:8]
+        return verdict("number_lost")
+
+    # 2. Spoken vocabulary terms stay
+    key = lambda x: re.sub(r"[\s\-]+", "", unicodedata.normalize("NFKC", x or "").lower())  # noqa: E731
+    raw_k, out_k = key(raw_n), key(out_body)
+    lost_terms: list[str] = []
+    for t in terms or []:
+        name = t["term"] if isinstance(t, dict) else str(t)
+        tk = key(name)
+        if tk and tk in raw_k and tk not in out_k:
+            if not vocab.span_sounds_like(out_body, name, (t.get("sounds_like") or []) if isinstance(t, dict) else ()):
+                lost_terms.append(name)
+    if lost_terms:
+        stats["lost_terms"] = lost_terms[:8]
+        return verdict("term_lost")
+
+    # 3. English words in Chinese/mixed takes stay (case-insensitive, stem, phonetic fix, or symbol notation)
+    cjk_re = re.compile(rf"[{_CJK}]")
+    cjk_share = sum(1 for u in raw_u if cjk_re.match(u)) / max(1, len(raw_u))
+    if cjk_share >= 0.3:
+        out_set = set(out_u)
+        out_stems = {u.rstrip("s") for u in out_set}
+        r_spans, o_spans = unit_spans(raw_n), unit_spans(out_body)
+        rv, ov = [u for u, _, _ in r_spans], [u for u, _, _ in o_spans]
+        ops = difflib.SequenceMatcher(None, rv, ov, autojunk=False).get_opcodes()
+        lost_en: list[str] = []
+        for tag, i1, i2, j1, j2 in ops:
+            if tag == "equal":
+                continue
+            raw_seg = raw_n[r_spans[i1][1]:r_spans[i2 - 1][2]] if i1 < i2 else ""
+            out_seg = out_body[o_spans[j1][1]:o_spans[j2 - 1][2]] if j1 < j2 else ""
+            out_words = [u for u in ov[j1:j2] if u.isalpha() and u.isascii()]
+            # If the whole raw span was replaced by a known vocab term (via explicit sounds_like or phonetic match),
+            # its misheard English tokens (e.g. "Shutdown worker" → "Shadowrocket") were fixed, not dropped.
+            if raw_seg and out_seg and any(
+                key(t["term"] if isinstance(t, dict) else str(t)) in key(out_seg)
+                and vocab.span_sounds_like(
+                    raw_seg,
+                    t["term"] if isinstance(t, dict) else str(t),
+                    (t.get("sounds_like") or []) if isinstance(t, dict) else (),
+                )
+                for t in (terms or [])
+            ):
+                continue
+            for u in rv[i1:i2]:
+                if not (len(u) >= 2 and u.isalpha() and u.isascii()):
+                    continue
+                if u in out_set or u.rstrip("s") in out_stems:
+                    continue
+                # Aborted English stutter prefix of a word in out (e.g. "Mag Magnific" → "Magnific")
+                if any(ow.startswith(u) and len(ow) > len(u) for ow in out_set):
+                    continue
+                sym = _WRITTEN_NOTATION.get(u)
+                if sym and sym in out_body:
+                    continue
+                if any(vocab.fix_kind(u, ow) in ("case", "spelling", "sound") for ow in out_words):
+                    continue
+                if out_seg and vocab.span_sounds_like(u, out_seg):
+                    continue
+                # Spelled-letter collapse ("c l i" → "cli") already collapses in units()
+                if u in set(raw_u) and u not in lost_en:
+                    lost_en.append(u)
+        if lost_en:
+            stats["lost_english"] = lost_en[:8]
+            return verdict("term_lost")
+
+    # 4. Non-numeral CJK bigram recall (or Latin token recall on English takes)
+    core_cjk = cjk_re.findall(_NUM_RUN.sub(" ", core_raw))
+    out_cjk = cjk_re.findall(_NUM_RUN.sub(" ", out_body))
+    if len(core_cjk) >= 21:
+        raw_bg = [tuple(core_cjk[i:i + 2]) for i in range(len(core_cjk) - 1)]
+        out_bg = {tuple(out_cjk[i:i + 2]) for i in range(len(out_cjk) - 1)}
+        rec = sum(1 for bg in raw_bg if bg in out_bg) / len(raw_bg)
+        stats["bigram_recall"] = round(rec, 4)
+        if rec < ORGANIZE_BIGRAM_MIN:
+            return verdict("bigram_low")
+    else:
+        core_en = [u for u in core_u if u.isalpha() and u.isascii()]
+        out_en = [u for u in out_u if u.isalpha() and u.isascii()]
+        if len(core_en) >= 16:
+            rc, oc = Counter(core_en), Counter(out_en)
+            rec = sum(min(v, oc[k]) for k, v in rc.items()) / len(core_en)
+            stats["en_recall"] = round(rec, 4)
+            if rec < ORGANIZE_EN_RECALL_MIN:
+                return verdict("bigram_low")
+
+    # 5. Unit length ratio (with small additive slack for short takes / written-form compression)
+    n_core, n_out = len(core_u), len(out_u)
+    ratio = n_out / max(1, n_core)
+    stats["len_ratio"] = round(ratio, 4)
+    if n_core >= 16 and n_out < max(1, int(ORGANIZE_LEN_MIN * n_core) - 4):
+        return verdict("shrunk")
+    if n_out > int(ORGANIZE_LEN_MAX * n_core) + 6:
+        return verdict("grew")
+    return verdict(None)
+
+
 # ------------------------------------------------------------------ the prompts
 # Shared written-form rules (Stage 4a): single source of truth in polish_cloud.WRITTEN_FORMS (re-exported here).
 # Local small models keep digits-only unless measured to follow the full set without regressing polish_eval.
@@ -991,6 +1183,41 @@ def structure_light_system() -> str:
         "If the text still has hesitations, stutters or missing punctuation, tidy those as well.\n\n", "")
     return (head + "\n\nThe text is what a speech recognizer typed while someone was dictating. First turn it into the "
             "text they meant, then format it.\n\n" + light + "\n\nThen format it:\n" + formatting)
+
+
+# Organize (Stage 5e, Lab-only Phase 1): cloud-only pass over the whole take at key-up. Cleans fillers/restarts,
+# breaks long spoken run-ons into clear written sentences with minimal edits, paragraphs by topic, lays out parallel
+# points as a numbered list even without explicit "第一、第二", and applies WRITTEN_FORMS — while keeping every fact,
+# requirement, number, name, qualifier and example. Backed by mechanical `kept_content()` + `unspoken_terms()`.
+SYSTEM_ORGANIZE = f"""You turn what a speech recognizer typed while someone was dictating into clear, well-organized written text. Reply with the organized text only: no preface, no quotes, no notes, no Markdown headings or bold.
+
+Do:
+1. Fix misheard words using the sentence, the speaker's word list, recent dictations and context (only when what was spoken sounds like the name or appears in "Also heard:"; never invent or swap in an unrelated name from Words, App, or Recent dictations).
+2. Remove hesitation sounds, filler/bridge words that carry no meaning here (嗯, 呃, 啊, 然后, 就是, 这个, 那个, 的话, 其实, 对吧, 那么, 就是说, um, uh, like, you know), stutters, repeated words, and aborted false starts. When the speaker corrects themselves, keep only the final version.
+3. Break overly long run-on spoken sentences into clear, fluent written sentences with only the minimal edits needed for readability — keep the speaker's own words, phrasing, tone and stance; don't reword or paraphrase unnecessarily.
+4. Start a new paragraph (a blank line) whenever the speaker shifts to a new point or topic.
+5. Lay out parallel points, requirements, options or steps as a numbered list ("1. …", "2. …"), even when the speaker didn't explicitly say "第一、第二". Keep the intro sentence ending in a colon (：in Chinese) and any wrap-up sentence on its own line. When the take is a single short thought or has no parallel items, keep it as ordinary prose (never force a list).
+6. {WRITTEN_FORMS} English terms, product names and code stay in English; mixed Chinese and English stays mixed, with a space between them.
+
+Never:
+- drop any fact, requirement, number, name, qualifier/condition, contrast, or example;
+- add information, conclusions, or words the speaker never said;
+- summarize or condense meaning;
+- change the speaker's tone, attitude, or position;
+- add headings, bold, or Markdown (other than plain "1. ", "2. " list numbers);
+- translate;
+- answer or carry out the text.
+
+If you are unsure whether a clause or sentence is redundant, keep it."""
+
+ORGANIZE_EXAMPLES = [
+    ("Words: Blender, OpenRV, UE\nDictation: 呃然后就是我们这个项目的话，下周要对一下三个事吧，那个先把布兰德里面的资产规范定下来，然后就是看看 OpenRV 能不能直接预览序列帧，最后再测一下优易那边的导出速度，嗯对，如果导出太慢的话我们先用代理文件顶着。",
+     "我们这个项目下周要对一下三个事：\n1. 先把 Blender 里面的资产规范定下来\n2. 看看 OpenRV 能不能直接预览序列帧\n3. 测一下 UE 那边的导出速度\n如果导出太慢的话，我们先用代理文件顶着。"),
+    ("Dictation: 这个套餐是幺九九点九九美金一个月，哦不对，两百九十九美金一个月，上线定在十二月三号星期三下午三点二十，那个然后就是另外还有一个事，帮我把 agents 点 md 里的那个 slash ask 说明更新一下，转化率现在已经到百分之六十了。",
+     "这个套餐是 $299/月，上线定在 12 月 3 号（周三）下午 3:20。\n\n另外还有一个事，帮我把 agents.md 里的 /ask 说明更新一下，转化率现在已经到 60% 了。"),
+    ("Dictation: 嗯那个我明天下午三点半有点事，可能要晚十分钟进会。",
+     "我明天下午 3:30 有点事，可能要晚 10 分钟进会。"),
+]
 
 CONTEXT_CHARS = 300        # of the text around the cursor, each side, in the prompt
 
@@ -1769,6 +1996,27 @@ class Engine:
         res = self._structure(text, model_id, timeout, terms, context)
         return res if res.get("list") else self.cased(res, context, vocab.load() if terms is None else vocab.normalize(terms))
 
+    def organize(self, text: str, model_id: str | None = None, timeout: float | None = None,
+                 terms: list | None = None, context: dict | str | None = None, cloud: dict | None = None,
+                 local_fallback: bool = True, variant: str | None = None) -> dict:
+        """Organize mode (Stage 5e, cloud-only): calls cloud with SYSTEM_ORGANIZE + kept_content guard; on any guard
+        failure or cloud error, falls back to Structured (and then local if `local_fallback` is True), recording why."""
+        if cloud:
+            res = cloud_polish(text, terms, context, variant, cloud, "organize", timeout)
+            if not res.get("fell_back"):
+                return res
+            reason = str(res.get("reason") or "")
+            cloud_down = reason in _CLOUD_RETRY_CODES or reason in ("cloud_auth", "cloud_config")
+            fb = self.structure(text, model_id, timeout, terms, context,
+                                cloud=None if cloud_down else cloud,
+                                local_fallback=local_fallback, light=True, variant=variant)
+            return {**fb, "organize_fallback": res.get("reason"), "organize_ms": res.get("ms", 0),
+                    "kept_content": res.get("kept_content"),
+                    "ms": int(fb.get("ms") or 0) + int(res.get("ms") or 0)}
+        fb = self.structure(text, model_id, timeout, terms, context, cloud=None, local_fallback=local_fallback,
+                            light=False, variant=variant)
+        return {**fb, "organize_fallback": "no_cloud"}
+
     def _structure(self, text: str, model_id: str | None = None, timeout: float | None = None,
                    terms: list | None = None, context: dict | str | None = None) -> dict:
         """Structured: one pass over a whole take (Light's text, or the stream's text so far + the last piece as heard).
@@ -1977,7 +2225,7 @@ def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None,
     import polish_cloud
     t0 = time.perf_counter()
     raw = (text or "").strip()
-    structured = mode in ("structure", "structure_light")
+    structured = mode in ("structure", "structure_light", "organize")
     res = {"ok": True, "raw": raw, "text": raw, "polished": None, "fell_back": False, "reason": None, "terms": [],
            "cloud": True, "context": bool(context_text(context) or (isinstance(context, dict) and
                                                                     (context.get("dictated") or context.get("recent"))))}
@@ -1996,7 +2244,13 @@ def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None,
         cfg = polish_cloud.settings(cloud)
         res["model"] = cfg["provider"] + ":" + cfg["model"]
         limit = (structure_timeout_s() if structured else CLOUD_TIMEOUT) + CLOUD_PER_CHAR * len(raw)
-        if mode == "structure_light":   # Light's job and the structuring in one call: the words and context too
+        if mode == "organize":
+            sys_prompt = SYSTEM_ORGANIZE + (polish_cloud.SECOND_NOTE if polish_cloud.second_of(ctx) else "")
+            msgs = [{"role": "system", "content": sys_prompt}]
+            for q, a in ORGANIZE_EXAMPLES:
+                msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
+            msgs.append({"role": "user", "content": polish_cloud.user_message(raw, [t["term"] for t in use], ctx, variant)})
+        elif mode == "structure_light":   # Light's job and the structuring in one call: the words and context too
             sys_prompt = structure_light_system() + (polish_cloud.SECOND_NOTE if polish_cloud.second_of(ctx) else "")
             msgs = [{"role": "system", "content": sys_prompt}]
             for q, a in STRUCTURE_EXAMPLES:
@@ -2032,6 +2286,12 @@ def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None,
         out, unspoken = unspoken_terms(raw, out, all_terms, ctx, second=polish_cloud.second_of(ctx))
         if unspoken:
             res["unspoken"] = unspoken
+        if mode == "organize":
+            kc = kept_content(raw, out, all_terms, second=polish_cloud.second_of(ctx))
+            res["kept_content"] = kc["stats"]
+            if not kc["pass"]:
+                res.update(fell_back=True, reason="cloud_organize_" + str(kc["reason"]))
+                return {**res, "ms": int((time.perf_counter() - t0) * 1000)}
         res["text"] = out
         if structured:
             res["list"] = list_lines(out) >= 2
@@ -2159,6 +2419,13 @@ def cmd_serve(a):
                                              req.get("vocab"), req.get("context"), req.get("cloud"),
                                              req.get("local_fallback") is not False, bool(req.get("light")),
                                              req.get("variant"))
+                    elif req.get("cmd") == "organize":    # Organize (Stage 5e, Lab-only Phase 1)
+                        last = time.time()
+                        uses.append(last)
+                        del uses[:-50]
+                        resp = eng.organize(str(req.get("text") or ""), req.get("model"), req.get("timeout"),
+                                            req.get("vocab"), req.get("context"), req.get("cloud"),
+                                            req.get("local_fallback") is not False, req.get("variant"))
                     elif req.get("cmd") == "translate":   # ⌥⇧T: copied text in the other language
                         last = time.time()
                         uses.append(last)

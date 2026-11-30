@@ -582,8 +582,9 @@ def parse_spec(spec: str | dict | None) -> dict:
         elif k == "language":
             cfg["language"] = None if v in ("", "auto", None) else v
         elif k == "style":
-            if v not in styles.STYLES:
-                raise Fail(f"style must be one of {', '.join(styles.STYLES)}, not {v}", "usage")
+            lab_styles = (*styles.STYLES, "organize")
+            if v not in lab_styles:
+                raise Fail(f"style must be one of {', '.join(lab_styles)}, not {v}", "usage")
             cfg["style"] = v
         elif k in ("category", "app"):
             if v not in styles.CATEGORIES:
@@ -796,6 +797,27 @@ class Servers:
             req["cloud"] = self.cloud
         if light:
             req["light"] = True
+        if context:
+            req["context"] = context
+        if variant:
+            req["variant"] = variant
+        if timeout:
+            req["timeout"] = timeout
+        if model:
+            req["model"] = model
+        r = self.call("polish-serve", req, (timeout or 10) + 120)
+        if not r or not r.get("ok"):
+            return {"ok": True, "text": text, "fell_back": True, "reason": (r or {}).get("code") or "timeout"}
+        return r
+
+    def organize(self, text: str, model: str | None, vocab: bool, timeout: float | None = None,
+                 context: dict | None = None, variant: str | None = None) -> dict:
+        """polish.py serve's Organize pass (Stage 5e, Lab-only Phase 1)."""
+        if not self.ensure("polish-serve", "polish.py", ["serve", "--idle", "300", "--exit-after", "900"]):
+            return {"ok": True, "text": text, "fell_back": True, "reason": "unavailable"}
+        req = {"cmd": "organize", "text": text, "vocab": None if vocab else []}
+        if self.cloud:
+            req["cloud"] = self.cloud
         if context:
             req["context"] = context
         if variant:
@@ -1088,7 +1110,19 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     at_keyup = want_second and bool(sec_joined)
     one_call_structured = bool(cfg.get("cloud") and cfg.get("polish") and style == "structured"
                                and can_structure and at_keyup)
-    if one_call_structured and raw.strip():
+    if style == "organize" and cfg.get("polish") and raw.strip() and hasattr(backend, "organize"):
+        wctx = {**(ctx or {}), "second": sec_joined} if sec_joined else ctx
+        t1 = time.perf_counter()
+        o_ = backend.organize(raw, cfg.get("polish_model"), bool(cfg.get("vocab")), context=wctx, **extra)
+        structure_ms = int((time.perf_counter() - t1) * 1000)
+        load_ms += int(o_.get("load_ms") or 0)
+        out.update(polished=o_.get("polished"), text=(o_.get("text") or raw), fell_back=bool(o_.get("fell_back")),
+                   reason=o_.get("reason") if o_.get("fell_back") else None, repaired=o_.get("repaired") or [],
+                   polish_model=o_.get("model"), context_used=bool(o_.get("context")), last_polish_ms=0,
+                   organize={k: o_.get(k) for k in ("list", "fell_back", "reason", "organize_fallback",
+                                                    "kept_content", "ms", "unspoken")})
+        out["terms_applied"] += [t for t in o_.get("terms") or [] if t not in out["terms_applied"]]
+    elif one_call_structured and raw.strip():
         wctx = {**(ctx or {}), "second": sec_joined} if sec_joined else ctx
         s_ = structure(raw, light=True, wctx=wctx)
         structured = {**s_, "input": raw}
@@ -1136,10 +1170,14 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
                                                               "input")}
     # the style: the structured text (Structured; Auto only when it is a list) and the app category's variant of light
     t2 = time.perf_counter()
-    light_text = out.get("light") or out["text"]
-    s_text = structured.get("text") if structured and not structured.get("fell_back") else None
-    st = styles.apply_style(light_text if s_text is not None else out["text"], style, cat, s_text)
-    out.update(text=st["text"], style={"style": style, "category": cat, "rendered": st["rendered"], "variant": st["variant"]})
+    if style == "organize":
+        out["style"] = {"style": "organize", "category": cat, "rendered": "organize",
+                        "variant": extra.get("variant") or "plain"}
+    else:
+        light_text = out.get("light") or out["text"]
+        s_text = structured.get("text") if structured and not structured.get("fell_back") else None
+        st = styles.apply_style(light_text if s_text is not None else out["text"], style, cat, s_text)
+        out.update(text=st["text"], style={"style": style, "category": cat, "rendered": st["rendered"], "variant": st["variant"]})
     out["timings"] = {"asr_ms": asr_ms, "second_ms": second_ms, "polish_ms": polish_ms, "structure_ms": structure_ms,
                       "load_ms": load_ms, "style_ms": int((time.perf_counter() - t2) * 1000),
                       "last_polish_ms": out.get("last_polish_ms", 0), "last_asr_ms": last_asr_ms,
@@ -1206,6 +1244,8 @@ def regression(cfg: dict, backend, ids: list[str] | None = None, save: bool = Tr
             if r["outputs"].get("structured"):
                 st = r["outputs"]["structured"]
                 row["structured"] = {k: st.get(k) for k in ("list", "fell_back", "reason", "ms")}
+            if r["outputs"].get("organize"):
+                row["organize"] = r["outputs"]["organize"]
             row["changed_text"] = row["before_text"] is not None and row["before_text"] != row["text"]
             if save:
                 add_run(c["id"], {"at": now_iso(), "key": cfg["key"], "label": cfg.get("label"), **r})
@@ -2093,6 +2133,199 @@ def cmd_stats(a) -> None:
     emit({"ok": True, "since": a.since, **history_stats(entries, since=a.since)})
 
 
+# ------------------------------------------------------------------ blind A/B HTML comparison (Stage 5e)
+def _load_ab_rows(spec_or_path: str, ids: list[str] | None, backend) -> tuple[str, dict[str, dict]]:
+    """Load rows from a saved `run --json` file OR run a live config spec."""
+    p = Path(spec_or_path).expanduser()
+    if p.is_file():
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        rows = doc.get("rows") or []
+        label = (doc.get("config") or {}).get("label") or p.stem
+        return label, {r["id"]: r for r in rows if isinstance(r, dict) and r.get("id") and r.get("text") is not None}
+    cfg = parse_spec(spec_or_path)
+    res = regression(cfg, backend, ids=ids, save=False)
+    return cfg.get("label") or spec_or_path, {r["id"]: r for r in res["rows"] if r.get("text") is not None}
+
+
+def render_blind_ab_html(items: list[dict], label_a: str, label_b: str, seed: int = 42) -> str:
+    """Self-contained HTML page for blind side-by-side voting (randomized Left/Right, reveal, JSON export)."""
+    import random
+    rng = random.Random(seed)
+    cards = []
+    for idx, it in enumerate(items, 1):
+        swap = bool(rng.getrandbits(1))
+        left_is = "b" if swap else "a"
+        cards.append({
+            "idx": idx,
+            "id": it["id"],
+            "tags": it.get("tags") or [],
+            "raw": it.get("raw") or "",
+            "left": it["text_b"] if swap else it["text_a"],
+            "right": it["text_a"] if swap else it["text_b"],
+            "left_is": left_is,
+            "same": (it["text_a"] or "").strip() == (it["text_b"] or "").strip(),
+        })
+    payload = json.dumps({"label_a": label_a, "label_b": label_b, "seed": seed, "cards": cards}, ensure_ascii=False)
+    payload = payload.replace("</", "<\\/")
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Blurt Blind A/B ({label_a} vs {label_b})</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; max-width: 1120px; margin: 24px auto; padding: 0 20px 60px; color: #1d1d1f; background: #f5f5f7; }}
+  h1 {{ font-size: 22px; margin: 0 0 6px; }}
+  .bar {{ display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 18px; padding: 12px 14px; background: #fff; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.06); position: sticky; top: 8px; z-index: 10; }}
+  .bar button {{ padding: 7px 14px; border-radius: 8px; border: 1px solid #d2d2d7; background: #fff; cursor: pointer; font-size: 13px; }}
+  .bar button.primary {{ background: #0071e3; color: #fff; border-color: #0071e3; }}
+  .summary {{ margin-left: auto; font-size: 13px; color: #444; }}
+  .card {{ background: #fff; border-radius: 12px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }}
+  .meta {{ font-size: 12px; color: #6e6e73; display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }}
+  .tag {{ background: #f0f0f5; padding: 2px 7px; border-radius: 6px; }}
+  .cols {{ display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }}
+  .pane {{ border: 2px solid #e5e5ea; border-radius: 10px; padding: 12px; background: #fafafa; white-space: pre-wrap; line-height: 1.55; font-size: 14px; }}
+  .pane.chosen {{ border-color: #0071e3; background: #f0f7ff; }}
+  .pane h3 {{ margin: 0 0 8px; font-size: 12px; color: #6e6e73; font-weight: 600; display: flex; justify-content: space-between; }}
+  .controls {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; font-size: 13px; }}
+  .controls button {{ padding: 5px 12px; border-radius: 7px; border: 1px solid #d2d2d7; background: #fff; cursor: pointer; }}
+  .controls button.active {{ background: #0071e3; color: #fff; border-color: #0071e3; }}
+  details {{ margin-top: 8px; font-size: 12px; color: #555; }}
+  .reveal-box {{ display: none; background: #fff; border-radius: 12px; padding: 16px; margin-bottom: 18px; border: 1px solid #0071e3; }}
+  .reveal-box.show {{ display: block; }}
+</style>
+</head>
+<body>
+<h1>Blurt 盲选对比（左右随机，投票后可揭晓）</h1>
+<div class="bar">
+  <span id="progress">0 / 0 已选</span>
+  <button id="btn-export" class="primary">导出投票 JSON</button>
+  <button id="btn-reveal">揭晓 A / B 统计</button>
+  <button id="btn-reset">清空本地记录</button>
+  <span class="summary" id="hint">目标：新版胜出 ≥ 70% 且丢内容 = 0</span>
+</div>
+<div class="reveal-box" id="reveal"></div>
+<div id="list"></div>
+<script>
+const DATA = {payload};
+const KEY = "blurt_blind_ab_" + DATA.label_a + "_" + DATA.label_b + "_" + DATA.seed;
+let votes = {{}};
+try {{ votes = JSON.parse(localStorage.getItem(KEY) || "{{}}"); }} catch (_) {{}}
+let revealed = false;
+
+function save() {{ localStorage.setItem(KEY, JSON.stringify(votes)); render(); }}
+
+function stats() {{
+  let a = 0, b = 0, tie = 0, dropA = 0, dropB = 0, voted = 0;
+  for (const c of DATA.cards) {{
+    const v = votes[c.id];
+    if (!v || !v.pick) continue;
+    voted++;
+    const leftModel = c.left_is;
+    const rightModel = leftModel === "a" ? "b" : "a";
+    if (v.pick === "tie") tie++;
+    else if ((v.pick === "left" && leftModel === "a") || (v.pick === "right" && rightModel === "a")) a++;
+    else b++;
+    if (v.drop_left) {{ if (leftModel === "a") dropA++; else dropB++; }}
+    if (v.drop_right) {{ if (rightModel === "a") dropA++; else dropB++; }}
+  }}
+  return {{ a, b, tie, dropA, dropB, voted, total: DATA.cards.length }};
+}}
+
+function render() {{
+  const s = stats();
+  document.getElementById("progress").textContent = `${{s.voted}} / ${{s.total}} 已选`;
+  const rb = document.getElementById("reveal");
+  if (revealed) {{
+    const decided = s.a + s.b;
+    const pctB = decided ? Math.round(s.b * 1000 / decided) / 10 : 0;
+    const pctAllB = s.voted ? Math.round(s.b * 1000 / s.voted) / 10 : 0;
+    rb.className = "reveal-box show";
+    rb.innerHTML = `<strong>揭晓结果</strong>：${{DATA.label_a}} 胜 <b>${{s.a}}</b>，${{DATA.label_b}} 胜 <b>${{s.b}}</b>，平局 <b>${{s.tie}}</b>（未平局中 ${{DATA.label_b}} 占 <b>${{pctB}}%</b>，全部已选中占 <b>${{pctAllB}}%</b>）。<br>丢内容标记：${{DATA.label_a}} = <b>${{s.dropA}}</b>，${{DATA.label_b}} = <b>${{s.dropB}}</b>。`;
+  }} else {{
+    rb.className = "reveal-box";
+  }}
+  const root = document.getElementById("list");
+  root.innerHTML = "";
+  for (const c of DATA.cards) {{
+    const v = votes[c.id] || {{}};
+    const el = document.createElement("div");
+    el.className = "card";
+    const leftTag = revealed ? (c.left_is === "a" ? DATA.label_a : DATA.label_b) : "Left";
+    const rightTag = revealed ? (c.left_is === "a" ? DATA.label_b : DATA.label_a) : "Right";
+    el.innerHTML = `
+      <div class="meta"><strong>#${{c.idx}}</strong> <code>${{c.id}}</code> ${{c.tags.map(t => `<span class="tag">${{t}}</span>`).join("")}} ${{c.same ? '<span class="tag">两边完全相同</span>' : ''}}</div>
+      <div class="cols">
+        <div class="pane ${{v.pick === 'left' ? 'chosen' : ''}}"><h3><span>${{leftTag}}</span></h3>${{esc(c.left)}}</div>
+        <div class="pane ${{v.pick === 'right' ? 'chosen' : ''}}"><h3><span>${{rightTag}}</span></h3>${{esc(c.right)}}</div>
+      </div>
+      <div class="controls">
+        <button data-p="left" class="${{v.pick === 'left' ? 'active' : ''}}">选 Left</button>
+        <button data-p="tie" class="${{v.pick === 'tie' ? 'active' : ''}}">平局</button>
+        <button data-p="right" class="${{v.pick === 'right' ? 'active' : ''}}">选 Right</button>
+        <label><input type="checkbox" data-d="drop_left" ${{v.drop_left ? 'checked' : ''}}> Left 丢内容</label>
+        <label><input type="checkbox" data-d="drop_right" ${{v.drop_right ? 'checked' : ''}}> Right 丢内容</label>
+      </div>
+      <details><summary>查看原始识别文本</summary><div style="margin-top:6px;white-space:pre-wrap;">${{esc(c.raw)}}</div></details>
+    `;
+    el.querySelectorAll("button[data-p]").forEach(btn => btn.onclick = () => {{
+      votes[c.id] = {{ ...(votes[c.id] || {{}}), pick: btn.dataset.p }};
+      save();
+    }});
+    el.querySelectorAll("input[data-d]").forEach(cb => cb.onchange = () => {{
+      votes[c.id] = {{ ...(votes[c.id] || {{}}), [cb.dataset.d]: cb.checked }};
+      save();
+    }});
+    root.appendChild(el);
+  }}
+}}
+
+function esc(s) {{ return String(s || "").replace(/[&<>]/g, m => ({{'&':'&amp;','<':'&lt;','>':'&gt;'}}[m])); }}
+
+document.getElementById("btn-reveal").onclick = () => {{ revealed = !revealed; render(); }};
+document.getElementById("btn-reset").onclick = () => {{ if (confirm("清空本地投票记录？")) {{ votes = {{}}; save(); }} }};
+document.getElementById("btn-export").onclick = () => {{
+  const out = {{ label_a: DATA.label_a, label_b: DATA.label_b, seed: DATA.seed, summary: stats(), votes: DATA.cards.map(c => ({{ id: c.id, left_is: c.left_is, ...(votes[c.id] || {{}}) }})) }};
+  const blob = new Blob([JSON.stringify(out, null, 2)], {{ type: "application/json" }});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "blind-ab-votes.json";
+  a.click();
+}};
+render();
+</script>
+</body>
+</html>
+"""
+
+
+def cmd_blind_ab(a) -> None:
+    ids = [x.strip() for x in a.cases.split(",") if x.strip()] if a.cases else None
+    backend = Servers()
+    lbl_a, map_a = _load_ab_rows(a.a, ids, backend)
+    lbl_b, map_b = _load_ab_rows(a.b, ids, backend)
+    label_a = a.label_a or lbl_a
+    label_b = a.label_b or lbl_b
+    common = [cid for cid in map_a if cid in map_b]
+    if a.limit and len(common) > a.limit:
+        # Prefer cases where outputs differ and longer takes first so the comparison is informative
+        common.sort(key=lambda cid: (
+            (map_a[cid].get("text") or "").strip() == (map_b[cid].get("text") or "").strip(),
+            -len(map_a[cid].get("raw") or ""),
+            cid,
+        ))
+        common = common[:a.limit]
+    items = [{"id": cid, "tags": map_a[cid].get("tags") or map_b[cid].get("tags") or [],
+              "raw": map_a[cid].get("raw") or map_b[cid].get("raw") or "",
+              "text_a": map_a[cid].get("text") or "", "text_b": map_b[cid].get("text") or ""}
+             for cid in common]
+    out_path = Path(a.out).expanduser()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(render_blind_ab_html(items, label_a, label_b, seed=a.seed), encoding="utf-8")
+    differ = sum(1 for it in items if it["text_a"].strip() != it["text_b"].strip())
+    emit({"ok": True, "path": str(out_path), "cases": len(items), "differ": differ,
+          "label_a": label_a, "label_b": label_b})
+
+
 def main() -> None:
     # the app's cloud polish key (the Keychain's) comes on stdin, never on the command line
     if "--key-stdin" in sys.argv:
@@ -2130,6 +2363,15 @@ def main() -> None:
     st = sub.add_parser("stats")
     st.add_argument("--since", help="only entries with timestamp >= ISO")
     st.add_argument("--history", help="history.jsonl path (default $BLURT_HOME/dictation/history.jsonl)")
+    ab = sub.add_parser("blind-ab")
+    ab.add_argument("--out", required=True, help="output HTML file path")
+    ab.add_argument("--a", required=True, help="config spec or run --json file for A")
+    ab.add_argument("--b", required=True, help="config spec or run --json file for B")
+    ab.add_argument("--label-a", help="display label for A when revealed")
+    ab.add_argument("--label-b", help="display label for B when revealed")
+    ab.add_argument("--cases", help="comma-separated case ids")
+    ab.add_argument("--limit", type=int, default=40, help="max cases on the page (default 40)")
+    ab.add_argument("--seed", type=int, default=42, help="random seed for Left/Right shuffle")
     de = sub.add_parser("delete")
     de.add_argument("ids", nargs="+")
     sc = sub.add_parser("score")
@@ -2167,7 +2409,8 @@ def main() -> None:
     a = p.parse_args()
     try:
         {"list": cmd_list, "show": cmd_show, "add": cmd_add, "from-history": cmd_from_history,
-         "import-feedback": cmd_import_feedback, "review": cmd_review, "stats": cmd_stats, "delete": cmd_delete,
+         "import-feedback": cmd_import_feedback, "review": cmd_review, "stats": cmd_stats,
+         "blind-ab": cmd_blind_ab, "delete": cmd_delete,
          "score": cmd_score, "configs": cmd_configs, "rerun": cmd_rerun, "run": cmd_run, "export": cmd_export,
          "learn": cmd_learn, "packs": cmd_packs, "pack": cmd_pack, "import-pack": cmd_import_pack,
          "generate": cmd_generate}[a.cmd](a)

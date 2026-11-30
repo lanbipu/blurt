@@ -640,3 +640,32 @@ def test_second_transcript_config_accepts_model_ids_and_whole(home):
     assert c_whole["second"] == "whole" and "second=whole" in c_whole["key"]
     assert c_off["second"] is False and "second=" not in c_off["key"]
     assert c_local["second"] == "qwen3-asr-0.6b-mlx" and "second=qwen3-asr-0.6b-mlx" in c_local["key"]
+
+
+def test_organize_style_and_blind_ab_html(home, tmp_path):
+    cfg = L.parse_spec("mode=windows,cloud=off,style=organize")
+    assert cfg["style"] == "organize" and "style=organize" in cfg["key"]
+    # Blind A/B HTML page renders randomized Left/Right cards with JSON export and reveal
+    items = [
+        {"id": "c1", "tags": ["enum"], "raw": "第一做A第二做B", "text_a": "1. 做 A\n2. 做 B", "text_b": "主要两步：\n1. 做 A\n2. 做 B"},
+        {"id": "c2", "tags": ["filler"], "raw": "嗯那个明天三点开会", "text_a": "明天三点开会。", "text_b": "明天 3:00 开会。"},
+    ]
+    html = L.render_blind_ab_html(items, "structured", "organize", seed=7)
+    assert "structured" in html and "organize" in html and "c1" in html and "c2" in html
+    # Test CLI blind-ab from two saved JSON files
+    fa, fb, out_html = tmp_path / "a.json", tmp_path / "b.json", tmp_path / "ab.html"
+    fa.write_text(json.dumps({"config": {"label": "structured"}, "rows": [
+        {"id": "c1", "tags": ["enum"], "raw": "raw1", "text": "out A1"},
+        {"id": "c2", "tags": ["filler"], "raw": "raw2", "text": "out A2"},
+    ]}), encoding="utf-8")
+    fb.write_text(json.dumps({"config": {"label": "organize"}, "rows": [
+        {"id": "c1", "tags": ["enum"], "raw": "raw1", "text": "out B1"},
+        {"id": "c2", "tags": ["filler"], "raw": "raw2", "text": "out B2"},
+    ]}), encoding="utf-8")
+    import argparse, contextlib, io
+    out_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf):
+        L.cmd_blind_ab(argparse.Namespace(out=str(out_html), a=str(fa), b=str(fb),
+                                          label_a=None, label_b=None, cases=None, limit=40, seed=7))
+    res = json.loads(out_buf.getvalue())
+    assert res["ok"] and res["cases"] == 2 and res["differ"] == 2 and out_html.exists()

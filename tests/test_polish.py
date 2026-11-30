@@ -1099,3 +1099,73 @@ class Stage4WrittenFormsAndCloudNumbers(unittest.TestCase):
             g = polish.guard(r["input"], r["reference"], mode="structured", cloud=True)
             self.assertTrue(g["pass"], f"{r['id']}: {g}")
             self.assertGreaterEqual(polish.list_lines(r["reference"]), r["min_list_lines"], r["id"])
+
+
+class Stage5eOrganizeAndKeptContent(unittest.TestCase):
+    def test_organize_examples_and_good_edits_pass_kept_content(self):
+        # All 3 few-shot examples in ORGANIZE_EXAMPLES (strip prompt header) pass kept_content
+        for q, a in polish.ORGANIZE_EXAMPLES:
+            raw = q.split("Dictation: ", 1)[-1]
+            kc = polish.kept_content(raw, a, [{"term": "Blender"}, {"term": "OpenRV"}, {"term": "UE"}])
+            self.assertTrue(kc["pass"], f"example failed kept_content: {kc}\nraw={raw}\nout={a}")
+        # Written forms notation bijection (slash -> /, dot -> ., Command Shift -> ⌘⇧)
+        kc_wf = polish.kept_content(
+            "终端里跑一下 slash ask，看一下 agents 点 md，按 Command Shift 加 E 导出",
+            "终端里跑一下 /ask，看一下 agents.md，按 ⌘⇧E 导出。",
+        )
+        self.assertTrue(kc_wf["pass"], kc_wf)
+        # Phonetic homophone fix (cloud -> Claude) and self-correction on number (两点哦不三点 -> 3:00)
+        kc_fix = polish.kept_content(
+            "我用 cloud code 测试了一下，下午两点哦不三点开会，预算五万，不对，八万块。",
+            "我用 Claude Code 测试了一下，下午 3:00 开会，预算 8 万块。",
+            [{"term": "Claude Code"}],
+        )
+        self.assertTrue(kc_fix["pass"], kc_fix)
+
+    def test_kept_content_rejects_dropped_numbers_terms_and_summaries(self):
+        # Dropped number
+        r1 = polish.kept_content(
+            "明天下午三点开会，另外需要准备五万块预算和两台测试机。",
+            "明天下午 3:00 开会，另外需要准备两台测试机。",
+        )
+        self.assertFalse(r1["pass"])
+        self.assertEqual(r1["reason"], "number_lost")
+        # Dropped English word in mixed take
+        r2 = polish.kept_content(
+            "先把 Blender 的模型导出，再放到 OpenRV 里面看序列帧。",
+            "先把 Blender 的模型导出，再看序列帧。",
+            [{"term": "Blender"}, {"term": "OpenRV"}],
+        )
+        self.assertFalse(r2["pass"])
+        self.assertEqual(r2["reason"], "term_lost")
+        # Summarized / dropped prose clauses (no numbers dropped -> caught by bigram_low or shrunk)
+        raw_long = (
+            "我们这周要把登录流程重新梳理，前端需要支持扫码和手机号登录方式，"
+            "后端要把风控限流规则加上去，测试同学负责补全异常断网和弱网环境下的回归用例，"
+            "最后周五下午四点前把灰度发布方案发到群里大家评审。"
+        )
+        summary = "这周梳理登录流程，周五下午 4:00 前发灰度方案评审。"
+        r3 = polish.kept_content(raw_long, summary)
+        self.assertFalse(r3["pass"])
+        self.assertIn(r3["reason"], ("bigram_low", "shrunk"))
+
+    def test_engine_organize_falls_back_to_structured_when_kept_content_fails(self):
+        import polish_cloud
+        raw = "明天下午三点开会，需要准备五万块预算和两台测试机，记得同步给研发。"
+        calls = []
+
+        def fake_complete(cfg, msgs, timeout, max_tokens, allow_empty=False):
+            calls.append(msgs[0]["content"][:40])
+            if len(calls) == 1:
+                # Organize response drops "五万块" -> kept_content rejects -> falls back to cloud structure
+                return {"text": "明天下午 3:00 开会，准备两台测试机，记得同步给研发。", "usage": {}, "ms": 50}
+            return {"text": "明天下午 3:00 开会，需要准备 5 万块预算和 2 台测试机，记得同步给研发。", "usage": {}, "ms": 40}
+
+        with mock.patch.object(polish_cloud, "complete", side_effect=fake_complete):
+            res = polish.Engine().organize(
+                raw, cloud={"provider": "deepseek", "key": "test-key"}, local_fallback=False,
+            )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res.get("organize_fallback"), "cloud_organize_number_lost")
+        self.assertFalse(res.get("fell_back"))
+        self.assertIn("5 万", res["text"])
