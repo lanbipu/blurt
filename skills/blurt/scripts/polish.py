@@ -610,8 +610,12 @@ def repair(raw: str, out: str, allowed: set[str] | None = None, drop_max: int = 
                 if text:
                     edits.append((o[j1][1], o[j2 - 1][2], text, text))
                 continue
-            # a misheard word fixed, a custom word spelled: about as long, or all of it from the custom words
-            if len(new) >= len(units(collapse_repeats(raw[r[i1][1]:r[i2 - 1][2]]))) - 1 or (allowed and all(u in allowed for u in new)):
+            # a misheard word fixed, a custom word spelled: about as long, or phonetically close to the replaced raw
+            raw_seg = raw[r[i1][1]:r[i2 - 1][2]]
+            out_seg = out[o[j1][1]:o[j2 - 1][2]]
+            if len(new) >= len(units(collapse_repeats(raw_seg))) - 1 or (
+                allowed and all(u in allowed for u in new) and vocab.span_sounds_like(raw_seg, out_seg)
+            ):
                 continue
         if _droppable(rv, i1, i2, extra, drop_max, rep):
             continue
@@ -655,6 +659,128 @@ def repair(raw: str, out: str, allowed: set[str] | None = None, drop_max: int = 
 def repaired_share(raw: str, spans: list[str]) -> float:
     n = len(units(collapse_repeats(raw))) or 1
     return sum(len(units(x.split("→")[-1])) for x in spans) / n
+
+
+def _splice_unspoken(out: str, start: int, end: int, repl: str, raw: str) -> str:
+    """Replace out[start:end] with `repl` (or remove it when empty), keeping CJK/ASCII spacing clean."""
+    if not repl:
+        left, right = out[:start], out[end:]
+        l = left.rstrip(" ")
+        r = right.lstrip(" ")
+        if not l:
+            return r
+        if not r:
+            return l
+        need_sp = l[-1].isascii() and l[-1].isalnum() and r[0].isascii() and r[0].isalnum()
+        return l + (" " if need_sp else "") + r
+    s = _splice(out, start, end, repl, raw)
+    # _splice trims a space BEFORE CJK repl; also trim a stray space AFTER CJK repl before another CJK char
+    if _is_cjk(repl[-1]):
+        s = re.sub(rf"(?<=[{_CJK}]) +(?=[{_CJK}])", "", s)
+    return s
+
+
+def unspoken_terms(raw: str, out: str, terms: list[dict] | None = None,
+                   context: dict | str | None = None, second: str | None = None) -> tuple[str, list[str]]:
+    """Mechanical guard against hallucinated vocabulary/app/title names (Stage 3a).
+    Any active term, app name, or non-common window-title token introduced in `out` at a diff op where it was not
+    in `raw` is kept ONLY if:
+      (a) an explicit `sounds_like` alias appears in the replaced raw span, OR
+      (b) a contiguous sub-span of the replaced raw span is phonetically close (`vocab.span_sounds_like`), OR
+      (c) `second` (the second ASR transcript) heard it.
+    Otherwise that span is reverted to the raw spoken text (or deleted on pure insertion).
+    → (fixed_out, list_of_reverted_term_names)."""
+    import difflib
+    r_spans, o_spans = unit_spans(raw), unit_spans(out)
+    rv, ov = [u for u, _, _ in r_spans], [u for u, _, _ in o_spans]
+    if not rv or not ov:
+        return out, []
+    sv = units(second or "")
+
+    # Build deduplicated list of protected names (longest unit sequence first)
+    prot: list[tuple[str, list[str], list[str]]] = []
+    seen_u: set[tuple[str, ...]] = set()
+    for t in terms or []:
+        name = t["term"] if isinstance(t, dict) else str(t)
+        cu = units(name)
+        if cu and tuple(cu) not in seen_u:
+            seen_u.add(tuple(cu))
+            prot.append((name, cu, list(t.get("sounds_like") or []) if isinstance(t, dict) else []))
+    ctx = context if isinstance(context, dict) else ({"title": context} if isinstance(context, str) else {})
+    app = vocab.sanitize_context(ctx.get("app"))
+    if app and len(vocab._key(app)) >= 2:
+        cu = units(app)
+        if cu and tuple(cu) not in seen_u:
+            seen_u.add(tuple(cu))
+            prot.append((app, cu, []))
+    title = vocab.sanitize_context(ctx.get("title"))
+    for w in re.findall(r"[A-Za-z][A-Za-z0-9._-]{1,}", title):
+        if w.lower() in vocab._FN:
+            continue
+        cu = units(w)
+        if cu and tuple(cu) not in seen_u:
+            seen_u.add(tuple(cu))
+            prot.append((w, cu, []))
+    if not prot:
+        return out, []
+    prot.sort(key=lambda x: len(x[1]), reverse=True)
+
+    def in_seq(needle: list[str], hay: list[str]) -> bool:
+        n = len(needle)
+        return n > 0 and any(hay[k:k + n] == needle for k in range(len(hay) - n + 1))
+
+    ops = difflib.SequenceMatcher(None, rv, ov, autojunk=False).get_opcodes()
+    edits: list[tuple[int, int, str]] = []
+    reverted: list[str] = []
+
+    for tag, i1, i2, j1, j2 in ops:
+        if tag == "equal" or j1 == j2:
+            continue
+        bad_names: list[str] = []
+        covered_j: set[int] = set()
+        raw_slice = raw[r_spans[i1][1]:r_spans[i2 - 1][2]] if i1 < i2 else ""
+        for name, cu, sls in prot:
+            n = len(cu)
+            lo = max(0, j1 - n + 1)
+            hi = min(len(ov) - n, j2 - 1)
+            for s in range(lo, hi + 1):
+                if ov[s:s + n] != cu:
+                    continue
+                span_j = set(range(s, s + n))
+                if span_j <= covered_j:
+                    continue
+                sub_s, sub_e = max(s, j1), min(s + n, j2)
+                target = name if (sub_s == s and sub_e == s + n) else out[o_spans[sub_s][1]:o_spans[sub_e - 1][2]]
+                target_u = ov[sub_s:sub_e]
+                if in_seq(cu, rv[i1:i2]):
+                    covered_j |= span_j
+                    continue
+                if sv and (in_seq(cu, sv) or in_seq(target_u, sv)):
+                    covered_j |= span_j
+                    continue
+                if i1 == i2:
+                    bad_names.append(name)
+                    covered_j |= span_j
+                    continue
+                ok = vocab.span_sounds_like(raw_slice, target, sls if target == name else ())
+                if not ok and target != name:
+                    ok = vocab.span_sounds_like(raw_slice, name, sls)
+                if not ok:
+                    bad_names.append(name)
+                covered_j |= span_j
+        if bad_names:
+            o_start, o_end = o_spans[j1][1], o_spans[j2 - 1][2]
+            repl = _clean_span(raw_slice) if i1 < i2 else ""
+            edits.append((o_start, o_end, repl))
+            for bn in bad_names:
+                if bn not in reverted:
+                    reverted.append(bn)
+    if not edits:
+        return out, []
+    s = out
+    for start, end, repl in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
+        s = _splice_unspoken(s, start, end, repl, raw)
+    return s, reverted
 
 
 # ------------------------------------------------------------------ the prompts
@@ -1507,7 +1633,9 @@ class Engine:
             g = guard(raw, fixed, allowed, [t["term"] for t in use], context_all(context) or None)
             res["guard"] = g["stats"]
             if g["pass"]:
-                out = fixed
+                out, unspoken = unspoken_terms(raw, fixed, all_terms, context)
+                if unspoken:
+                    res["unspoken"] = unspoken
                 res["text"] = out
                 low, before = out.lower(), raw.lower()
                 res["terms"] = list(dict.fromkeys(t["term"] for t in use if t["term"].lower() in low
@@ -1570,6 +1698,9 @@ class Engine:
             g = guard(src, out, allowed, [t["term"] for t in use], None, mode="structured")
             res["guard"] = g["stats"]
             if g["pass"]:
+                out, unspoken = unspoken_terms(src, out, all_terms, context)
+                if unspoken:
+                    res["unspoken"] = unspoken
                 res.update(text=out, list=list_lines(out) >= 2)
             else:
                 res.update(fell_back=True, reason=g["reason"])
@@ -1766,6 +1897,9 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
               mode="structured" if structured else "light", cloud=True)
     res["guard"] = g["stats"]
     if g["pass"]:
+        out, unspoken = unspoken_terms(raw, out, all_terms, ctx, second=polish_cloud.second_of(ctx))
+        if unspoken:
+            res["unspoken"] = unspoken
         res["text"] = out
         if structured:
             res["list"] = list_lines(out) >= 2

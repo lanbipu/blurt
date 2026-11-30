@@ -1004,3 +1004,42 @@ class WrittenFormsFixture(unittest.TestCase):
                     "keep": ["斜杠"], "drop": ["/"], "untouched": True}
         self.assertFalse(polish.score(neg_case, "文档里这个 / 是什么意思？")["dropped_ok"])
         self.assertTrue(polish.score(neg_case, "文档里这个斜杠是什么意思？")["dropped_ok"])
+
+
+class UnspokenTermsGuard(unittest.TestCase):
+    """Stage 3: mechanical unspoken-terms guard blocks hallucinated vocab/app/title names while keeping real fixes."""
+
+    def test_unspoken_terms_fixture(self):
+        path = Path(__file__).parent / "fixtures" / "polish_unspoken_terms.jsonl"
+        cases = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(cases), 30)
+        for c in cases:
+            with self.subTest(id=c["id"]):
+                terms = polish.vocab.normalize(c.get("terms") or [])
+                fixed, rev = polish.unspoken_terms(c["raw"], c["out"], terms, c.get("context"), c.get("second"))
+                self.assertEqual(sorted(rev), sorted(c["expect_reverted"]), f"{c['id']}: {fixed!r}")
+                if c.get("expect_contains"):
+                    self.assertIn(c["expect_contains"], fixed, f"{c['id']}: {fixed!r}")
+                for bad in c.get("expect_absent") or []:
+                    self.assertNotIn(bad, fixed, f"{c['id']}: {fixed!r}")
+
+    def test_repair_does_not_blindly_allow_unspoken_vocab_replacement(self):
+        # Replacing a 5-unit spoken phrase with an unrelated allowed vocab term ("Claude") is no longer blindly kept
+        raw = "我在这台机器里面查了一下记录"
+        out = "我在 Claude 里面查了一下记录"
+        fixed, spans = polish.repair(raw, out, allowed={"claude"})
+        self.assertTrue(spans)
+        self.assertNotIn("Claude", fixed)
+        # Replacing a phonetically matching CJK transliteration ("迪普西克" -> "DeepSeek") IS kept
+        fixed2, spans2 = polish.repair("我用迪普西克跑了测试", "我用 DeepSeek 跑了测试", allowed={"deepseek"})
+        self.assertEqual(spans2, [])
+        self.assertEqual(fixed2, "我用 DeepSeek 跑了测试")
+
+    def test_false_corrections_fixture_produces_zero_unspoken_reverts_when_kept_as_said(self):
+        path = Path(__file__).parent / "fixtures" / "dictation_false_corrections.jsonl"
+        rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        terms = polish.vocab.normalize(["Claude", "Claude Code", "Cursor", "Gemini", "DeepSeek", "Codex", "worktree", "blurt", "OpenAI"])
+        for r in rows:
+            fixed, rev = polish.unspoken_terms(r["text"], r["text"], terms)
+            self.assertEqual(rev, [])
+            self.assertEqual(fixed, r["text"])

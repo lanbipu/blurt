@@ -474,6 +474,103 @@ def fix_kind(heard: str, fixed: str) -> str | None:
     return None
 
 
+# Cross-language phonetic matcher for the unspoken-terms guard (Stage 3a):
+# English letter pronunciations for short uppercase acronyms (UE -> you-i, MCP -> em-si-pi).
+_LETTER_PHON = {
+    "a": "ei", "b": "bi", "c": "si", "d": "di", "e": "i", "f": "ef", "g": "ji",
+    "h": "eich", "i": "ai", "j": "jei", "k": "kei", "l": "el", "m": "em", "n": "en",
+    "o": "ou", "p": "pi", "q": "kiu", "r": "a", "s": "es", "t": "ti", "u": "you",
+    "v": "vi", "w": "dabliu", "x": "eks", "y": "wai", "z": "zi",
+}
+
+
+def _phonetic(s: str, *, acronym: bool = False, cross: bool = False) -> str:
+    has_cjk = bool(_CJK_RE.search(s or ""))
+    if acronym and not has_cjk and s.isalpha() and s.isupper() and 2 <= len(s) <= 5:
+        p = "".join(_LETTER_PHON.get(c.lower(), c.lower()) for c in s)
+        for a, b in (("ou", "o"), ("ei", "i"), ("ai", "i"), ("y", "i")):
+            p = p.replace(a, b)
+    elif has_cjk:
+        p = pinyin(s).lower()
+        for a, b in (("zh", "z"), ("ch", "q"), ("sh", "s"), ("x", "s"), ("q", "k"), ("c", "s"),
+                     ("j", "g"), ("ng", "n"), ("ao", "o"), ("ou", "o"), ("ei", "i"), ("ie", "i"), ("y", "i")):
+            p = p.replace(a, b)
+    else:
+        p = "".join(c for c in _key(s) if c.isalnum())
+        for a, b in (("ph", "f"), ("ck", "k"), ("qu", "kw"), ("qw", "kw"), ("sh", "s"), ("ch", "q"),
+                     ("th", "t"), ("gh", ""), ("x", "ks"), ("c", "k"), ("j", "g"), ("q", "k"),
+                     ("v", "w"), ("er", "ur"), ("ir", "ur"),
+                     ("ou", "o"), ("au", "o"), ("aw", "o"), ("oa", "o"),
+                     ("ee", "i"), ("ea", "i"), ("ie", "i"), ("ei", "i"), ("oo", "u"), ("y", "i"), ("ng", "n")):
+            p = p.replace(a, b)
+        if len(p) > 2 and p.endswith("e"):
+            p = p[:-1]
+    if cross:
+        p = p.replace("r", "l")
+    return re.sub(r"(.)\1+", r"\1", p)
+
+
+def sounds_like_term(heard: str, term: str) -> bool:
+    """Purely phonetic/orthographic check: could `heard` be a speech-model mishearing of `term`?
+    Used by polish's unspoken-terms guard to allow real fixes (Cloud->Claude, 布兰德->Blender, 迪普西克->DeepSeek,
+    优易->UE, 请问->Qwen, 赛审->session) while rejecting invented names (口喷鸡->Claude, 门槛->LinkedIn,
+    worker->worktree, Code Mode->Codex, AI hot->VPHOT, disguise->DeepSeek)."""
+    h, f = _key(heard), _key(term)
+    if not h or not f:
+        return False
+    if h == f:
+        return True
+    sk = lambda s: re.sub(r"[aeiou]", "", s)  # noqa: E731
+    sim = lambda a, b: 1 - _lev(a, b) / max(len(a), len(b), 1)  # noqa: E731
+    has_cjk_h, has_cjk_f = bool(_CJK_RE.search(heard)), bool(_CJK_RE.search(term))
+    if not has_cjk_h and not has_cjk_f:
+        p1, q1 = _phonetic(heard), _phonetic(term)
+        sk1, sk2 = sk(p1), sk(q1)
+        sr, ss = sim(p1, q1), sim(sk1, sk2)
+        if p1 == q1 or (len(sk1) >= 2 and sk1 == sk2 and sr >= 0.5):
+            return True
+        if len(h) >= 3 and f.startswith(h) and len(h) / len(f) >= 0.55 and not common_word(heard.strip()):
+            return True
+        if common_word(heard.strip()):
+            return (sr >= 0.66 and (p1.startswith(q1) or q1.startswith(p1))) or (sr >= 0.74 and ss >= 0.80)
+        return (sr >= 0.62 and ss >= 0.65) or sr >= 0.67
+    if has_cjk_h and has_cjk_f:
+        p1, q1 = _phonetic(heard), _phonetic(term)
+        return p1 == q1 or sim(p1, q1) >= 0.7
+    p1 = _phonetic(heard, cross=True)
+    cands = [_phonetic(term, cross=True)]
+    if term.isalpha() and term.isupper() and 2 <= len(term) <= 5:
+        cands.append(_phonetic(term, acronym=True, cross=True))
+    best_r = max(sim(p1, q) for q in cands)
+    best_s = max(sim(sk(p1), sk(q)) for q in cands)
+    return best_r >= 0.55 or (best_s >= 0.75 and best_r >= 0.33 and len(sk(p1)) >= 2)
+
+
+def span_sounds_like(raw_slice: str, term: str, sounds_like: list[str] | tuple[str, ...] = ()) -> bool:
+    """Whether `raw_slice` (or any contiguous token sub-span inside it, ignoring bundled fillers) matches `term`
+    either via explicit `sounds_like` aliases or `sounds_like_term()`."""
+    if not raw_slice or not term:
+        return False
+    low_k = _key(raw_slice)
+    if any(_key(sl) and _key(sl) in low_k for sl in sounds_like):
+        return True
+    if sounds_like_term(raw_slice, term):
+        return True
+    toks = _tokens(raw_slice)
+    n = len(toks)
+    if n <= 1:
+        return False
+    max_w = min(n, max(6, len(_tokens(term)) + 3))
+    for i in range(n):
+        for j in range(i + 1, min(n, i + max_w) + 1):
+            if i == 0 and j == n:
+                continue
+            sub = raw_slice[toks[i][1]:toks[j - 1][2]]
+            if sounds_like_term(sub, term):
+                return True
+    return False
+
+
 SENTENCE_PUNCT = "，。、；：！？,;:!?…"
 
 

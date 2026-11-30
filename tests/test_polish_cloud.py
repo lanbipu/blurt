@@ -413,3 +413,21 @@ def test_cloud_structure_light_includes_second_note_and_full_vocab(api):
     assert "Also heard: 我用 Blender 做了一个模型" in body["messages"][-1]["content"]
     # All 56 terms passed to cloud polish without 40-word cap (including Blender despite CJK homophone raw)
     assert "Blender" in body["messages"][-1]["content"] and "Term54" in body["messages"][-1]["content"]
+
+
+def test_cloud_polish_reverts_hallucinated_vocab_or_app_name(api):
+    api.reply = "能登录了，已经改好了 Claude 的请求上限。"
+    r = polish.cloud_polish("能登录了，已经改好了付费的请求上限。", ["Claude"], {"app": "Claude"}, None, cloud(api))
+    assert not r["fell_back"]
+    assert r["unspoken"] == ["Claude"]
+    assert "付费" in r["text"] and "Claude" not in r["text"]
+    assert "Claude" not in r["terms"]
+
+
+def test_cloud_polish_allows_unspoken_term_when_second_transcript_heard_it(api):
+    api.reply = "检查一下 Shadowrocket 的配置。"
+    r = polish.cloud_polish("检查一下奇怪词的配置。", ["Shadowrocket"],
+                            {"app": "Ghostty", "second": "检查一下 Shadowrocket 的配置"}, None, cloud(api))
+    assert not r["fell_back"]
+    assert not r.get("unspoken")
+    assert r["text"] == "检查一下 Shadowrocket 的配置。"
