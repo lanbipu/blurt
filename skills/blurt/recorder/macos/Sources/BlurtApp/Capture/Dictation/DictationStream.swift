@@ -96,8 +96,10 @@ final class DictationStream {
         /// (record.dictation.rehear_window_s)
         var rehear = true
         var rehearWindow = DictationStitch.rehearWindow
-        /// cloud polish gets macOS's transcript of the same audio (§Second transcript)
+        /// cloud polish gets a second recognizer's transcript of the same audio (§Second transcript)
         var second = false
+        /// non-nil on macOS < 26 when using a local complementary ASR model (`asr-second-serve`) instead of AppleSpeech
+        var secondModel: String?
         /// a cloud recogniser: the pieces go to macOS's recogniser (live text), the whole take to the service at key-up
         var wholeAtKeyUp = false
         /// …one that hears the take while it is said (Volcengine): the samples stream to it, its text comes at key-up
@@ -450,7 +452,8 @@ final class DictationStream {
         asrQ.async { self.rehear(w, members, samples, second: self.opt.second && self.opt.voiceGate ? audioW : nil) }
     }
 
-    /// macOS's recogniser on a unit's audio, on its own queue (§Second transcript): its text is the unit's `second`.
+    /// A second recognizer on a unit's audio, on its own queue (§Second transcript): macOS's AppleSpeech on macOS 26+,
+    /// or an installed complementary local model (`asr-second-serve`) on macOS < 26. Its text is the unit's `second`.
     private func hearSecond(_ u: Piece, _ samples: [Float]) {
         guard !samples.isEmpty else { return }
         u.secondAsked = true
@@ -461,11 +464,17 @@ final class DictationStream {
             guard !self.cancelled else { return }
             DictationStream.writeWav(samples, to: url)
             let t0 = CACurrentMediaTime()
-            let r = AppleSpeech.transcribe(url, language: self.opt.language, vocab: self.opt.vocab, purpose: "dictation_second")
+            let r: [String: Any]
+            if let model = self.opt.secondModel {
+                r = Dictation.transcribeSecond(url, model: model, vocab: self.opt.vocab, language: self.opt.language)
+            } else {
+                r = AppleSpeech.transcribe(url, language: self.opt.language, vocab: self.opt.vocab, purpose: "dictation_second")
+            }
             try? FileManager.default.removeItem(at: url)
             let text = (r["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             self.lock.locked { u.second = r["ok"] as? Bool == true && !text.isEmpty ? text : nil }
             emit(["event": "dictation_second", "id": self.id, "unit": u.members == nil ? "piece" : "window", "index": u.index,
+                  "model": self.opt.secondModel ?? "apple",
                   "ok": r["ok"] as? Bool ?? false, "code": r["code"] ?? NSNull(), "chars": text.count,
                   "ms": Int((CACurrentMediaTime() - t0) * 1000)])
         }

@@ -195,29 +195,50 @@ public struct DictationSpeechModels: Equatable {
     public var missing: [String]
     /// the selected model is a cloud service (live text then comes from macOS's recogniser; no hearing again)
     public var selectedCloud = false
+    /// all local ASR model IDs currently installed on this Mac (from `dictation-models` rows)
+    public var installedIDs: [String] = []
+
+    /// Complementary local second-transcript candidates on macOS < 26 (ordered for zero GPU contention first).
+    public static let localSecondCandidates = ["sensevoice-small", "fun-asr-nano-mlx", "qwen3-asr-0.6b-mlx"]
 
     public static let vad = "silero-vad"
 
     public init(selected: String, ready: Bool, selectedInstalled: Bool, recommended: String, recommendedInstalled: Bool,
-                configured: String? = nil, configuredInstalled: Bool = false, missing: [String] = []) {
+                configured: String? = nil, configuredInstalled: Bool = false, missing: [String] = [],
+                installedIDs: [String] = []) {
         self.selected = selected; self.ready = ready; self.selectedInstalled = selectedInstalled
         self.recommended = recommended; self.recommendedInstalled = recommendedInstalled
         self.configured = configured; self.configuredInstalled = configuredInstalled; self.missing = missing
+        self.installedIDs = installedIDs
     }
 
     /// The CLI's answer (or Settings' reload of it). An older answer without `ready` falls back to the rows.
     public init?(_ r: [String: Any]) {
         guard let selected = r["selected"] as? String else { return nil }
         let rows = r["models"] as? [[String: Any]] ?? []
-        func row(_ id: String) -> Bool { rows.contains { $0["id"] as? String == id && $0["installed"] as? Bool == true } }
+        let installed = rows.compactMap { ($0["installed"] as? Bool == true) ? ($0["id"] as? String) : nil }
+        func row(_ id: String) -> Bool { installed.contains(id) }
         let rec = r["recommended"] as? String ?? selected
         let selIn = r["selected_installed"] as? Bool ?? row(selected)
         let configured = r["configured"] as? String
         self.init(selected: selected, ready: r["ready"] as? Bool ?? selIn, selectedInstalled: selIn, recommended: rec,
                   recommendedInstalled: row(rec), configured: configured,
                   configuredInstalled: r["configured_installed"] as? Bool ?? configured.map(row) ?? false,
-                  missing: r["missing"] as? [String] ?? (selIn ? [] : [selected]))
+                  missing: r["missing"] as? [String] ?? (selIn ? [] : [selected]),
+                  installedIDs: installed)
         selectedCloud = r["selected_cloud"] as? Bool ?? false
+    }
+
+    /// Picks an installed complementary local ASR model for macOS < 26 second-transcript ("Also heard") when
+    /// AppleSpeech is unavailable (Stage 2a). Never picks `selected` itself and never downloads.
+    /// `configured`: optional `record.dictation.second_model` ("off"/"none" disables; a specific installed ID wins).
+    public func localSecondModel(configured: String? = nil) -> String? {
+        if let c = configured?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            let low = c.lowercased()
+            if low == "off" || low == "none" { return nil }
+            return installedIDs.contains(c) && c != selected ? c : nil
+        }
+        return Self.localSecondCandidates.first { installedIDs.contains($0) && $0 != selected }
     }
 
     /// Only the VAD is missing (the model is there): the island says that, not "no speech model".

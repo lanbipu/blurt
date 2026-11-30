@@ -88,6 +88,17 @@ func runSelfTest(_ args: [String]) -> Never {
     check("dictation_context_clean",
           DictationContextSanitizer.clean("────────────────────── ❯ ") == ""
           && DictationContextSanitizer.clean("⠋ Claude Code — \u{001B}[32mok\u{001B}[0m ██") == "Claude Code — ok")
+    let sm2a = DictationSpeechModels(["selected": "qwen3-asr-1.7b-mlx", "recommended": "qwen3-asr-1.7b-mlx",
+                                      "ready": true, "models": [
+                                          ["id": "qwen3-asr-1.7b-mlx", "installed": true],
+                                          ["id": "sensevoice-small", "installed": true],
+                                          ["id": "fun-asr-nano-mlx", "installed": true],
+                                      ]])
+    check("dictation_second_model",
+          sm2a?.localSecondModel() == "sensevoice-small"
+          && sm2a?.localSecondModel(configured: "fun-asr-nano-mlx") == "fun-asr-nano-mlx"
+          && sm2a?.localSecondModel(configured: "qwen3-asr-1.7b-mlx") == nil
+          && sm2a?.localSecondModel(configured: "off") == nil)
     try? FileManager.default.removeItem(at: vocab.url.deletingLastPathComponent())
 
     // KeyCombo / Config

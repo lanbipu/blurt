@@ -10,7 +10,7 @@ import Foundation
 final class MemoryPressure {
     static let shared = MemoryPressure()
     private var source: DispatchSourceMemoryPressure?
-    static let servers = ["polish-serve", "asr-serve"]
+    static let servers = ["polish-serve", "asr-serve", "asr-second-serve"]
     private let lock = NSLock()
     private var last: Date?
 

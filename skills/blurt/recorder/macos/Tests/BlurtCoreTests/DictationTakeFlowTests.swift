@@ -198,6 +198,18 @@ final class DictationTakeFlowTests: XCTestCase {
         let old = DictationSpeechModels(["selected": "a", "recommended": "a", "models": [["id": "a", "installed": true]]])!
         XCTAssertTrue(old.ready)
         XCTAssertNil(DictationSpeechModels(["models": []]))
+        // Stage 2a: macOS < 26 complementary local second transcript selection
+        let multi = DictationSpeechModels(["selected": "qwen3-asr-1.7b-mlx", "recommended": "qwen3-asr-1.7b-mlx", "ready": true,
+                                           "models": [
+                                               ["id": "qwen3-asr-1.7b-mlx", "installed": true],
+                                               ["id": "sensevoice-small", "installed": true],
+                                               ["id": "fun-asr-nano-mlx", "installed": true],
+                                           ]])!
+        XCTAssertEqual(multi.localSecondModel(), "sensevoice-small")
+        XCTAssertEqual(multi.localSecondModel(configured: "fun-asr-nano-mlx"), "fun-asr-nano-mlx")
+        XCTAssertNil(multi.localSecondModel(configured: "qwen3-asr-1.7b-mlx"))
+        XCTAssertNil(multi.localSecondModel(configured: "off"))
+        XCTAssertNil(multi.localSecondModel(configured: "not-installed"))
     }
 
     func testWhatDownloadGets() {

@@ -170,6 +170,8 @@ final class Dictation {
     private var holdTimer: Timer?
     private var escRegistered = false
     var polishServer: Process?
+    /// dedicated warm server for macOS < 26 local second transcript (`asr-second-serve`, Stage 2a)
+    var secondSpeechServer: Process?
     /// `polish.py models` said a model is installed and selected (refreshed at launch and by Settings)
     private(set) var polishModel: String?
     private var generation = 0
@@ -373,6 +375,9 @@ final class Dictation {
                 return emit(["event": "dictation_prewarm", "why": why, "skipped": "builtin", "model": m.selected])
             }
             VoiceInput.warmSpeechModel(dictation: true)
+            if Dictation.polishOn, DictationCloud.ready, let sec = self.localSecondModel {
+                self.warmSecondSpeech(modelID: sec)
+            }
             emit(["event": "dictation_prewarm", "why": why, "model": m.selected])
         }
     }
@@ -966,10 +971,35 @@ final class Dictation {
     /// Key went down alone: get the models loaded while the user starts talking. A server that isn't running is
     /// started offline first (no package index lookup: `uv run` checking PyPI after its cache expired took 13 s here,
     /// which is how a cold polish server missed a 19 s dictation); online only if that fails.
+    /// Installed local complementary ASR model for macOS < 26 second transcript ("Also heard", Stage 2a).
+    var localSecondModel: String? {
+        guard !AppleSpeech.available, !AppleSpeech.forDictation, !AppleSpeech.cloudSelected else { return nil }
+        return speechModels?.localSecondModel(configured: Dictation.settings["second_model"] as? String)
+    }
+
+    func warmSecondSpeech(modelID: String) {
+        if !WarmServer.running("asr-second-serve"), secondSpeechServer?.isRunning != true {
+            secondSpeechServer = WarmSpawn.start("transcribe.py",
+                                                 ["serve", "--name", "asr-second-serve", "--model-id", modelID,
+                                                  "--preload", "--no-download"],
+                                                 server: "asr-second-serve")
+        }
+    }
+
+    /// Calls `asr-second-serve` for a window's second transcript (Stage 2a). Returns immediately if the warm server
+    /// isn't ready yet so cold starts never add key-up latency.
+    static func transcribeSecond(_ wav: URL, model: String, vocab: [[String: Any]], language: String) -> [String: Any] {
+        guard WarmServer.running("asr-second-serve") else { return ["ok": false, "code": "not_ready"] }
+        let req: [String: Any] = ["cmd": "note", "wav": wav.path, "language": language, "purpose": "dictation",
+                                  "model_id": model, "vocab": vocab, "no_download": true]
+        return WarmServer.call("asr-second-serve", req, timeout: 3.0) ?? ["ok": false, "code": "timeout"]
+    }
+
     func warm() {
         guard !speechModelMissing, !speechToolsMissing else { return }
         if speechModels?.selected != AppleSpeech.modelID { VoiceInput.warmSpeechModel(dictation: true) }
         guard Dictation.polishOn else { return }
+        if DictationCloud.ready, let sec = localSecondModel { warmSecondSpeech(modelID: sec) }
         warmPolish()
     }
 
@@ -1140,7 +1170,9 @@ final class Dictation {
             opt.wholeAtKeyUp = live || opt.streamCloud
             if !live { opt.streaming = false }
         }
-        opt.second = opt.polish && opt.cloud != nil && appleBeside
+        let localSecond = (!appleBeside && !AppleSpeech.available && !AppleSpeech.forDictation) ? localSecondModel : nil
+        opt.second = opt.polish && opt.cloud != nil && (appleBeside || localSecond != nil)
+        opt.secondModel = appleBeside ? nil : localSecond
         opt.voiceGate = Dictation.onlyMyVoice
         if opt.polish, opt.cloud != nil, !AppleSpeech.forDictation, !appleBeside, AppleSpeech.available {
             AppleSpeech.prepare(via: "second")      // its language's files: the next take has the second transcript
