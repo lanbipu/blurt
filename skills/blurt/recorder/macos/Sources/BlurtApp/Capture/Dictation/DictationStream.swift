@@ -160,6 +160,8 @@ final class DictationStream {
         var second: String?
         var secondAsked = false
         let secondDone = DispatchGroup()
+        /// Stage 2e: compact metadata of the ASR request sent for this piece/window (only written when keepAudio is on)
+        var asrReq: [String: Any]?
         init(index: Int, start: Int, end: Int, hard: Bool, last: Bool = false) {
             self.index = index; self.start = start; self.end = end; self.hard = hard; self.last = last
         }
@@ -522,6 +524,10 @@ final class DictationStream {
         // the text so far, as context: the speech model keeps names consistent across pieces
         let (before, gaps) = lock.locked { (Array(pieces.prefix(p.index).map(\.raw)), pauses) }
         let prior = String(DictationStitch.joinPieces(before, pauses: gaps).suffix(200))
+        let ctxSnap = lock.locked { context }
+        let hintStr = ctxSnap?.hint ?? ""
+        let appStr = ctxSnap?.app ?? ""
+        let beforeStr = ctxSnap?.asrBefore ?? ""
         let t0 = CACurrentMediaTime()
         // a cloud recogniser hears the whole take at key-up: the pieces are macOS's live text only (never billed,
         // never a reason for the safety path)
@@ -530,9 +536,10 @@ final class DictationStream {
             : opt.wholeAtKeyUp
             ? AppleSpeech.transcribe(url, language: opt.language, vocab: opt.vocab, purpose: "dictation_live")
             : Dictation.transcribe(url, vocab: opt.vocab, language: opt.language, prior: prior, budget: 30,
-                                   hint: lock.locked { context }?.hint ?? "", app: lock.locked { context }?.app ?? "",
-                                   before: lock.locked { context }?.asrBefore ?? "",
+                                   hint: hintStr, app: appStr, before: beforeStr,
                                    audioSeconds: Double(samples.count) / NoteVoice.rate)
+        p.asrReq = makeAsrReq(language: opt.language, app: appStr, priorLen: prior.count, hintLen: hintStr.count,
+                              beforeLen: beforeStr.count, answer: answer)
         if opt.voiceGate, verdict == nil, let sp = answer["speaker"] as? [String: Any] {
             judged(p, sp)
             samples = masked(samples, from: p.start)
@@ -605,12 +612,26 @@ final class DictationStream {
         DictationStream.writeWav(samples, to: url)
         let (before, wgaps) = lock.locked { (Array(windows.prefix(w.index).map(\.raw)), windowGaps()) }
         let prior = String(DictationStitch.joinPieces(before, pauses: wgaps).suffix(200))
+        let ctxSnap = lock.locked { context }
+        let hintStr = ctxSnap?.hint ?? ""
+        let appStr = ctxSnap?.app ?? ""
+        let beforeStr = ctxSnap?.asrBefore ?? ""
+        let audioS = Double(samples.count) / NoteVoice.rate
         let t0 = CACurrentMediaTime()
-        let answer = Dictation.transcribe(url, vocab: opt.vocab, language: opt.language, prior: prior, budget: 30,
-                                          hint: lock.locked { context }?.hint ?? "", app: lock.locked { context }?.app ?? "",
-                                          before: lock.locked { context }?.asrBefore ?? "",
-                                          audioSeconds: Double(samples.count) / NoteVoice.rate,
-                                          voiceprint: opt.voiceGate && judgedAll ? false : nil)
+        // Stage 2g: avoid 3–13 s post-key-up rehear stalls on giant windows (25–46 s without pause). If the final
+        // window at key-up is > 25 s with multiple already-transcribed pieces, skip full rehear and decode only any
+        // covered tail piece; otherwise cap post-key-up rehear wait to max(2.5, min(5.0, audioS * 0.25 + 1.5)) s.
+        let skipGiantKeyUp = w.last && audioS > 25.0 && members.count > 1
+        let keyUpCap: Double? = w.last ? max(2.5, min(5.0, audioS * 0.25 + 1.5)) : nil
+        let answer: [String: Any] = skipGiantKeyUp
+            ? ["ok": false, "code": "rehear_skipped_long"]
+            : Dictation.transcribe(url, vocab: opt.vocab, language: opt.language, prior: prior, budget: 30,
+                                   hint: hintStr, app: appStr, before: beforeStr,
+                                   audioSeconds: audioS,
+                                   voiceprint: opt.voiceGate && judgedAll ? false : nil,
+                                   timeoutOverride: keyUpCap)
+        w.asrReq = makeAsrReq(language: opt.language, app: appStr, priorLen: prior.count, hintLen: hintStr.count,
+                              beforeLen: beforeStr.count, answer: answer)
         w.asrSpan = (t0, CACurrentMediaTime())
         if opt.voiceGate, !judgedAll, let sp = answer["speaker"] as? [String: Any] { judged(w, sp) }
         if let s = second { hearSecond(w, masked(s, from: w.start)) }
@@ -620,12 +641,13 @@ final class DictationStream {
         // only my voice: a window that was all someone else answers blank, and that is its text — not a failure
         let noneMine = (answer["speaker"] as? [String: Any])?["match"] as? Bool == false
         let ok = answer["ok"] as? Bool == true && (!text.isEmpty || noneMine)
+        let softFallback = !ok && (answer["code"] as? String == "rehear_timeout" || answer["code"] as? String == "rehear_skipped_long")
         // an answer that lost what the pieces heard (a language half of a mixed window): the pieces' text, already
         // on the live panel as final, stays
         let lost = ok && !noneMine ? DictationStitch.rehearLoss(said: said, answer: text) : nil
         // the last piece, heard only in this window, has no text of its own: heard alone now
         var rescued = true
-        if lost != nil {
+        if lost != nil || softFallback {
             for m in members where m.covered {
                 let a = max(0, m.start - w.start), b = min(samples.count, m.end - w.start)
                 guard b > a else { continue }
@@ -634,8 +656,7 @@ final class DictationStream {
                 let before = lock.locked { members.filter { $0.index < m.index }.map(\.raw) }
                 let r = Dictation.transcribe(mu, vocab: opt.vocab, language: opt.language,
                                              prior: String((prior + DictationStitch.join(before)).suffix(200)), budget: 30,
-                                             hint: lock.locked { context }?.hint ?? "", app: lock.locked { context }?.app ?? "",
-                                             before: lock.locked { context }?.asrBefore ?? "",
+                                             hint: hintStr, app: appStr, before: beforeStr,
                                              audioSeconds: Double(b - a) / NoteVoice.rate, voiceprint: opt.voiceGate ? false : nil)
                 try? FileManager.default.removeItem(at: mu)
                 w.loadMS += r["load_ms"] as? Int ?? 0
@@ -655,10 +676,11 @@ final class DictationStream {
                 w.asr = answer
             } else {
                 // the pieces' own transcripts: never worse than before
-                let said = lost == nil ? said : DictationStitch.joinPieces(members.map(\.raw), pauses: mine)
-                let saidHeard = lost == nil ? saidHeard : DictationStitch.joinPieces(members.map(\.asrText), pauses: mine)
+                let needRejoin = lost != nil || softFallback
+                let said = !needRejoin ? said : DictationStitch.joinPieces(members.map(\.raw), pauses: mine)
+                let saidHeard = !needRejoin ? saidHeard : DictationStitch.joinPieces(members.map(\.asrText), pauses: mine)
                 w.raw = said; w.asrText = saidHeard; w.asr = members.first?.asr; w.piecesText = said
-                if lost == nil || !rescued, members.contains(where: \.covered) {
+                if (!needRejoin || !rescued), members.contains(where: \.covered) {
                     w.asrFailed = true; w.asrCode = answer["code"] as? String ?? "error"
                 }
             }
@@ -1218,17 +1240,37 @@ final class DictationStream {
               "reason": r?["reason"] ?? NSNull(), "cloud": r?["cloud"] as? Bool ?? false])
     }
 
+    /// Stage 2e: compact ASR request/response diagnostic record (lengths + flags only; no raw cursor text).
+    private func makeAsrReq(language: String, app: String, priorLen: Int, hintLen: Int, beforeLen: Int,
+                            answer: [String: Any]) -> [String: Any] {
+        var req: [String: Any] = [
+            "language": language,
+            "vocab_count": opt.vocab.count,
+            "vocab_head": opt.vocab.prefix(12).compactMap { $0["term"] as? String },
+            "prior_len": priorLen,
+            "hint_len": hintLen,
+            "before_len": beforeLen,
+            "echo": answer["echo"] as? Bool ?? false,
+            "context_dump": answer["context_dump"] as? Bool ?? false,
+        ]
+        if !app.isEmpty { req["app"] = app }
+        if let ts = answer["terms"] as? [String], !ts.isEmpty { req["terms"] = ts }
+        return req
+    }
+
     /// One window for the history and the Dictation Lab: its pieces, what they said and what it said.
     private func describeWindow(_ w: Piece) -> [String: Any] {
         let ms = Int(max(0, w.asrSpan.1 - w.asrSpan.0) * 1000)
-        return ["index": w.index, "pieces": w.members.map { Array($0) } ?? [],
-                "start": (Double(w.start) / NoteVoice.rate * 100).rounded() / 100,
-                "end": (Double(w.end) / NoteVoice.rate * 100).rounded() / 100,
-                "pieces_text": w.piecesText, "raw": w.raw, "asr_ms": ms, "heard_again": ms > 0,
-                "polish_in": w.polishInput, "text": w.text, "polish_ms": Int(max(0, w.polishSpan.1 - w.polishSpan.0) * 1000),
-                "fell_back": w.polish?["fell_back"] as? Bool ?? false, "reason": w.polish?["reason"] ?? NSNull(),
-                "cloud_error": w.polish?["cloud_error"] ?? NSNull(),
-                "second": lock.locked { w.second } ?? NSNull()]
+        var o: [String: Any] = ["index": w.index, "pieces": w.members.map { Array($0) } ?? [],
+                                "start": (Double(w.start) / NoteVoice.rate * 100).rounded() / 100,
+                                "end": (Double(w.end) / NoteVoice.rate * 100).rounded() / 100,
+                                "pieces_text": w.piecesText, "raw": w.raw, "asr_ms": ms, "heard_again": ms > 0,
+                                "polish_in": w.polishInput, "text": w.text, "polish_ms": Int(max(0, w.polishSpan.1 - w.polishSpan.0) * 1000),
+                                "fell_back": w.polish?["fell_back"] as? Bool ?? false, "reason": w.polish?["reason"] ?? NSNull(),
+                                "cloud_error": w.polish?["cloud_error"] ?? NSNull(),
+                                "second": lock.locked { w.second } ?? NSNull()]
+        if Dictation.keepAudio, let req = w.asrReq { o["asr_req"] = req }
+        return o
     }
 
     /// One piece for the Dictation Lab (what each stage made of it, and how long it took).
@@ -1244,6 +1286,7 @@ final class DictationStream {
                                 "tag": p.asr?["tag"] ?? NSNull(), "case": p.polish?["case"] ?? NSNull(), "covered": p.covered]
         let g: Double? = p.index < gaps.count ? gaps[p.index] : nil
         o["pause_after"] = g.map { ($0 * 100).rounded() / 100 as Any } ?? NSNull()
+        if Dictation.keepAudio, let req = p.asrReq { o["asr_req"] = req }
         return o
     }
 

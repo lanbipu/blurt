@@ -580,7 +580,7 @@ def parse_spec(spec: str | dict | None) -> dict:
                 raise Fail(f"mode must be pieces, windows or whole, not {v}", "usage")
             cfg["mode"] = v
         elif k == "language":
-            cfg["language"] = None if v in ("", "auto", None) else v
+            cfg["language"] = None if v in ("", None) else v
         elif k == "style":
             lab_styles = (*styles.STYLES, "organize")
             if v not in lab_styles:
@@ -707,13 +707,13 @@ class Servers:
         return False
 
     def asr(self, wav: Path, model: str | None, vocab: bool, prior: str, language: str | None, hint: str = "",
-            before: str = "") -> dict:
+            before: str = "", app: str = "") -> dict:
         """The app's request: the file's words (the server ranks them as it ranks the app's payload — the same terms
         in the same order), the text so far, and the window title / text around the cursor when the case kept them
         (`before`: the field's text before the cursor, which a model that takes it hears as context)."""
         if not self.ensure("asr-serve", "transcribe.py", ["serve", "--purpose", "dictation", "--idle", "300", "--exit-after", "900"]):
             raise Fail("the speech model server did not start", "asr_unavailable")
-        req = {"cmd": "note", "wav": str(wav), "language": language or "auto", "purpose": "dictation",
+        req = {"cmd": "note", "wav": str(wav), "language": language or "", "purpose": "dictation",
                "vocab": True if vocab else []}
         if model:
             req["model_id"] = model
@@ -723,6 +723,8 @@ class Servers:
             req["hint"] = hint
         if before:
             req["before"] = before
+        if app:
+            req["app"] = app
         r = self.call("asr-serve", req, 180)
         for _ in range(2):
             # a fresh server re-runs itself under `uv run --with <the backend's package>` on its first request: that
@@ -764,18 +766,20 @@ class Servers:
         return (d.get("text") or "").strip() if d.get("ok") else ""
 
     def asr_second(self, wav: Path, model: str, vocab: bool, language: str | None, hint: str = "",
-                   before: str = "") -> dict:
+                   before: str = "", app: str = "") -> dict:
         """A second ASR model on its own warm server (`asr-second-serve`), for comparing second-transcript models
         (fun-asr-nano-mlx, sensevoice-small, qwen3-asr-0.6b-mlx) without evicting the primary model."""
         args = ["serve", "--name", "asr-second-serve", "--model-id", model, "--idle", "300", "--exit-after", "900"]
         if not self.ensure("asr-second-serve", "transcribe.py", args):
             raise Fail(f"the second speech model server ({model}) did not start", "asr_unavailable")
-        req = {"cmd": "note", "wav": str(wav), "language": language or "auto", "purpose": "dictation",
+        req = {"cmd": "note", "wav": str(wav), "language": language or "", "purpose": "dictation",
                "model_id": model, "vocab": True if vocab else []}
         if hint:
             req["hint"] = hint
         if before:
             req["before"] = before
+        if app:
+            req["app"] = app
         r = self.call("asr-second-serve", req, 180)
         for _ in range(2):
             if r is not None:
@@ -975,15 +979,21 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     terms: list[str] = []
     hint = asr_hint(context_payload(c)) if cfg.get("context") else ""
     before = asr_before(context_payload(c)) if cfg.get("context") else ""
+    app_name = ((context_payload(c) or {}).get("app") or "") if cfg.get("context") else ""
     extra = {**({"hint": hint} if hint else {}), **({"before": before} if before else {})}
+    if app_name and isinstance(backend, Servers):
+        extra["app"] = app_name
     with tempfile.TemporaryDirectory(prefix="blurt-lab-") as td:
         for i, (a, b, pause, hard) in enumerate(cuts):
             p = Path(td) / f"p{i}.wav"
             write_samples(p, x[a:b])
             prior = join_pieces([q["raw"] for q in pieces], [q["pause_after"] for q in pieces])[-200:] if pieces else ""
+            seg_req = (segs[i].get("asr_req") or {}) if i < len(segs) and isinstance(segs[i], dict) else {}
+            seg_lang = cfg.get("language") or seg_req.get("language")
+            seg_extra = {**extra, **({"app": seg_req["app"]} if isinstance(backend, Servers) and not extra.get("app") and seg_req.get("app") else {})}
             t1 = time.perf_counter()
-            r = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), prior, cfg.get("language"),
-                            **extra)
+            r = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), prior, seg_lang,
+                            **seg_extra)
             ms = int((time.perf_counter() - t1) * 1000)
             asr_ms += ms
             load_ms += int(r.get("load_ms") or 0)
@@ -1603,8 +1613,9 @@ def case_from_history(e: dict, cid: str) -> tuple[dict, Path | None]:
     c["config"] = {"asr_model": e.get("asr_model"), "polish": e.get("polished") is not None or bool(e.get("fell_back")),
                    "polish_model": e.get("model"), "language": e.get("language")}
     # the streamed pieces (kept with the audio since v1.0.2): the windows replay cuts the take where the app did
-    segs = [{"index": i, **{k: p.get(k) for k in ("start", "end", "pause_after", "asr_text", "raw", "polish_in", "text",
-                                                    "polished", "fell_back", "reason")}}
+    segs = [{"index": i, **{k: p.get(k) for k in ("start", "end", "pause_after", "hard", "asr_text", "raw", "polish_in",
+                                                    "text", "polished", "fell_back", "reason")},
+             **({"asr_req": p["asr_req"]} if isinstance(p.get("asr_req"), dict) else {})}
             for i, p in enumerate(e.get("pieces") or [])]
     c["take"] = {"segments": segs, "raw": e.get("raw") or "", "asr_text": e.get("raw") or "", "polished": e.get("polished"),
                  "text": e.get("text") or "", "fitted": e.get("text") or "", "fit": e.get("fitted") or [],

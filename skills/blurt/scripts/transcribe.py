@@ -3785,7 +3785,8 @@ class NoteEngine:
     def load(self, language: str | None = None, model_id: str | None = None):
         a = argparse.Namespace(backend=None, model=None, model_id=model_id, language=language, prompt=None)
         name = resolve_backend(a, "note")
-        if self.backend is None or a.model_id != self.model_id or (language or None) != getattr(self, "language", None):
+        eff_lang = a.language or None
+        if self.backend is None or a.model_id != self.model_id or eff_lang != getattr(self, "language", None):
             if self.backend is not None and a.model_id != self.model_id and hasattr(self.backend, "close"):
                 self.backend.close()     # its model goes before the next one loads (a language change keeps it)
             elif self.backend is not None and hasattr(self.backend, "_ex"):
@@ -3802,7 +3803,7 @@ class NoteEngine:
             finally:
                 if loading:
                     serve_loading(False)
-            self.name, self.model_id, self.language = name, a.model_id, language or None
+            self.name, self.model_id, self.language = name, a.model_id, eff_lang
         return self
 
     def note(self, wav: Path, language: str | None = None, model_id: str | None = None, vocab=None,
@@ -3826,7 +3827,9 @@ class NoteEngine:
         piece waits that long at most. Any other backend (a slow one that can't stop: Whisper on CT2, Qwen3-ASR on the
         CPU) answers Fail "interim_unsupported"."""
         t0 = time.perf_counter()
-        language = None if language in (None, "", "auto") else language
+        # Keep explicit "auto" intact through resolve_backend() so it overrides config's asr.language (Stage 2f).
+        req_lang = None if language in (None, "") else language
+        language = None if req_lang == "auto" else req_lang
         if purpose == "dictation" and not model_id:
             model_id = dictation_models()["selected"]
         x = read_wav(wav)
@@ -3848,13 +3851,13 @@ class NoteEngine:
         was = self.backend
         t_load = time.perf_counter()
         try:
-            self.load(language, model_id)
+            self.load(req_lang, model_id)
         except Fail as e:
             if e.code != "cpu_unsupported":
                 raise
             # its probe just came back empty (FunAsrOnnx._probe): the next model hears this very request
             model_id = dictation_models()["selected"] if purpose == "dictation" else None
-            self.load(language, model_id)
+            self.load(req_lang, model_id)
         load_ms = int((time.perf_counter() - t_load) * 1000) if self.backend is not was else 0
         if stop is not None and not getattr(self.backend, "interruptible", False):
             if not getattr(self.backend, "quick_decode", False):

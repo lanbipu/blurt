@@ -669,3 +669,18 @@ def test_organize_style_and_blind_ab_html(home, tmp_path):
                                           label_a=None, label_b=None, cases=None, limit=40, seed=7))
     res = json.loads(out_buf.getvalue())
     assert res["ok"] and res["cases"] == 2 and res["differ"] == 2 and out_html.exists()
+
+
+def test_case_from_history_preserves_asr_req_and_language_auto_spec(home):
+    e = {"id": "d-1", "duration": 2.0, "app": "Ghostty", "bundle": "com.mitchellh.ghostty",
+         "raw": "Cloud.", "text": "Cloud.",
+         "pieces": [{"start": 0.0, "end": 2.0, "raw": "Cloud.", "asr_text": "Cloud.", "fell_back": False,
+                     "asr_req": {"language": "zh", "app": "Ghostty", "vocab_count": 71, "vocab_head": ["Claude"]}}]}
+    c, _ = L.case_from_history(e, "c-1")
+    assert c["app"] == {"bundle": "com.mitchellh.ghostty"}
+    assert c["take"]["segments"][0]["asr_req"]["vocab_head"] == ["Claude"]
+    assert c["take"]["segments"][0]["asr_req"]["app"] == "Ghostty"
+    # Stage 2f: explicit language=auto stays "auto" in spec (so it overrides asr.language="zh" in config)
+    assert L.parse_spec("language=auto")["language"] == "auto"
+    assert L.parse_spec("language=zh")["language"] == "zh"
+    assert L.parse_spec("mode=windows")["language"] is None

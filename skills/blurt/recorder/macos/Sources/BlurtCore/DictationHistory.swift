@@ -183,6 +183,43 @@ public struct DictationEntry: Identifiable, Hashable {
     }
 }
 
+/// Stage 2e: compact ASR request/response diagnostic record attached to pieces/windows when keepAudio is on.
+public struct DictationASRReqRecord: Hashable {
+    public var language: String
+    public var app: String?
+    public var vocabCount: Int
+    public var vocabHead: [String]
+    public var priorLen: Int
+    public var hintLen: Int
+    public var beforeLen: Int
+    public var echo: Bool
+    public var contextDump: Bool
+    public var terms: [String]
+
+    public init?(json o: [String: Any]) {
+        guard let lang = o["language"] as? String else { return nil }
+        language = lang
+        app = o["app"] as? String
+        vocabCount = o["vocab_count"] as? Int ?? 0
+        vocabHead = o["vocab_head"] as? [String] ?? []
+        priorLen = o["prior_len"] as? Int ?? 0
+        hintLen = o["hint_len"] as? Int ?? 0
+        beforeLen = o["before_len"] as? Int ?? 0
+        echo = o["echo"] as? Bool ?? false
+        contextDump = o["context_dump"] as? Bool ?? false
+        terms = o["terms"] as? [String] ?? []
+    }
+
+    public var json: [String: Any] {
+        var o: [String: Any] = ["language": language, "vocab_count": vocabCount, "vocab_head": vocabHead,
+                                "prior_len": priorLen, "hint_len": hintLen, "before_len": beforeLen,
+                                "echo": echo, "context_dump": contextDump]
+        if let a = app, !a.isEmpty { o["app"] = a }
+        if !terms.isEmpty { o["terms"] = terms }
+        return o
+    }
+}
+
 /// One streamed piece of a kept take (DictationStream.Result.pieces, the keys the Dictation Lab's segments use).
 public struct DictationPieceRecord: Hashable {
     public var start: Double
@@ -201,6 +238,8 @@ public struct DictationPieceRecord: Hashable {
     public var hard = false
     /// heard only as part of its window (the last piece, when the take is heard again): no transcript of its own
     public var covered = false
+    /// Stage 2e: compact ASR request metadata (only kept when keepAudio is on)
+    public var asrReq: DictationASRReqRecord?
 
     public init?(json o: [String: Any]) {
         guard let s = (o["start"] as? NSNumber)?.doubleValue, let e = (o["end"] as? NSNumber)?.doubleValue else { return nil }
@@ -216,6 +255,7 @@ public struct DictationPieceRecord: Hashable {
         fellBack = o["fell_back"] as? Bool ?? false
         reason = o["reason"] as? String
         cloudError = o["cloud_error"] as? String
+        asrReq = (o["asr_req"] as? [String: Any]).flatMap(DictationASRReqRecord.init(json:))
     }
 
     public var json: [String: Any] {
@@ -229,6 +269,7 @@ public struct DictationPieceRecord: Hashable {
         if let ce = cloudError { o["cloud_error"] = ce }
         if hard { o["hard"] = true }
         if covered { o["covered"] = true }
+        if let req = asrReq { o["asr_req"] = req.json }
         return o
     }
 }
@@ -245,6 +286,7 @@ public struct DictationWindowRecord: Hashable {
     public var asrMS: Int
     public var cloudError: String?
     public var second: String?
+    public var asrReq: DictationASRReqRecord?
 
     public init?(json o: [String: Any]) {
         guard let s = (o["start"] as? NSNumber)?.doubleValue, let e = (o["end"] as? NSNumber)?.doubleValue else { return nil }
@@ -255,6 +297,7 @@ public struct DictationWindowRecord: Hashable {
         asrMS = o["asr_ms"] as? Int ?? 0
         cloudError = o["cloud_error"] as? String
         second = o["second"] as? String
+        asrReq = (o["asr_req"] as? [String: Any]).flatMap(DictationASRReqRecord.init(json:))
     }
 
     public var json: [String: Any] {
@@ -262,6 +305,7 @@ public struct DictationWindowRecord: Hashable {
         var o: [String: Any] = ["start": r(start), "end": r(end), "pieces": pieces, "pieces_text": piecesText, "raw": raw, "asr_ms": asrMS]
         if let ce = cloudError { o["cloud_error"] = ce }
         if let sec = second { o["second"] = sec }
+        if let req = asrReq { o["asr_req"] = req.json }
         return o
     }
 }

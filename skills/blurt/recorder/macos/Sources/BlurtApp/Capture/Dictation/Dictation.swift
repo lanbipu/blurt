@@ -1628,7 +1628,7 @@ final class Dictation {
     /// again); nil = the setting decides.
     static func transcribe(_ wav: URL, vocab: [[String: Any]], language: String, prior: String, budget: Double,
                            hint: String = "", app: String = "", before: String = "", audioSeconds: Double,
-                           voiceprint: Bool? = nil) -> [String: Any] {
+                           voiceprint: Bool? = nil, timeoutOverride: Double? = nil) -> [String: Any] {
         if AppleSpeech.forDictation { return AppleSpeech.transcribe(wav, language: language, vocab: vocab, purpose: "dictation") }
         var req: [String: Any] = ["cmd": "note", "wav": wav.path, "language": language, "purpose": "dictation", "vocab": vocab,
                                   "no_download": true]
@@ -1643,8 +1643,9 @@ final class Dictation {
         while WarmServer.running("asr-serve"), !serverGivenUp {
             let t0 = Date()
             // a model still loading (the server's run file says so) gets the time a cold load takes on top
-            let limit = DictationASRFailure.serverTimeout(audioSeconds: audioSeconds,
-                                                          loading: WarmServer.loading("asr-serve"))
+            let loading = WarmServer.loading("asr-serve")
+            let defaultLimit = DictationASRFailure.serverTimeout(audioSeconds: audioSeconds, loading: loading)
+            let limit = (!loading ? timeoutOverride.map { min(defaultLimit, $0) } : nil) ?? defaultLimit
             // a hang is told by the server's behaviour: no answer and no CPU (DictationASRFailure.hung), not the limit;
             // never while its model loads (a load waiting on the disk shows no CPU): the CPU is watched from its end
             let pid = WarmServer.pid("asr-serve")
@@ -1669,6 +1670,10 @@ final class Dictation {
                     emit(["event": "dictation_asr_server", "state": "restarted", "back": up()])
                     continue
                 }
+            } else if timeoutOverride != nil, !hung {
+                // Stage 2g: bounded post-key-up rehear cap expired while server is healthy — fall back to piece
+                // transcripts without tearing down the warm server or spawning a cold CLI.
+                return ["ok": false, "code": "rehear_timeout"]
             } else if hung || Date().timeIntervalSince(t0) >= limit - 0.5 {
                 giveUpOnServer(hung: hung, waited: Date().timeIntervalSince(t0))
                 // a hung server is replaced by a fresh one that loads the model now: this request waits for it rather
