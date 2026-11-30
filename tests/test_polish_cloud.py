@@ -431,3 +431,14 @@ def test_cloud_polish_allows_unspoken_term_when_second_transcript_heard_it(api):
     assert not r["fell_back"]
     assert not r.get("unspoken")
     assert r["text"] == "检查一下 Shadowrocket 的配置。"
+
+
+def test_cloud_polish_repairs_drifted_number_via_numbers_only(api):
+    api.reply = "订阅费是 $99.99。"
+    r = polish.cloud_polish("订阅费是幺九九点九九美元", [], None, None, cloud(api))
+    assert not r["fell_back"]
+    assert r.get("repaired") and "幺九九点九九" in r["text"]
+    # Self-corrected number is NOT reverted
+    api.reply = "预算大概是 8 万块左右。"
+    r2 = polish.cloud_polish("预算大概是五万，不对，八万块左右", [], None, None, cloud(api))
+    assert not r2["fell_back"] and not r2.get("repaired") and r2["text"] == "预算大概是 8 万块左右。"

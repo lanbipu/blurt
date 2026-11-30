@@ -1043,3 +1043,47 @@ class UnspokenTermsGuard(unittest.TestCase):
             fixed, rev = polish.unspoken_terms(r["text"], r["text"], terms)
             self.assertEqual(rev, [])
             self.assertEqual(fixed, r["text"])
+
+
+class Stage4WrittenFormsAndCloudNumbers(unittest.TestCase):
+    def test_same_number_written_forms(self):
+        for a, b in [
+            ("幺九九点九九", "199.99"),
+            ("幺九九点九九", "$199.99"),
+            ("一百三十三", "¥133"),
+            ("五十", "€50"),
+            ("两百", "£200"),
+            ("十七点二点一", "17.2.1"),
+            ("幺九二点幺六八点幺点幺", "192.168.1.1"),
+            ("三点二十", "3:20"),
+            ("九点半", "9:30"),
+            ("八点整", "8:00"),
+            ("七点零五", "7:05"),
+            ("百分之六十", "60%"),
+        ]:
+            self.assertTrue(polish.same_number(a, b), f"{a} vs {b}")
+        for a, b in [
+            ("幺九九点九九", "99.99"),
+            ("幺九九点九九", "$99.99"),
+            ("三十", "3"),
+            ("三点二十", "15:20"),     # no 12h -> 24h conversion
+            ("九点半", "9:20"),
+            ("四十二点零五", "42.5"),
+        ]:
+            self.assertFalse(polish.same_number(a, b), f"{a} vs {b}")
+
+    def test_numbers_only_repair_catches_drift_and_allows_self_correction_and_lists(self):
+        # Catches 幺九九点九九 -> 99.99 and V 三十 -> V3
+        fixed, spans = polish.repair("订阅费是幺九九点九九美元", "订阅费是 $99.99。", numbers_only=True)
+        self.assertTrue(spans and "幺九九点九九" in fixed)
+        fixed2, spans2 = polish.repair("把模型切到 V 三十试试", "把模型切到 V3 试试。", numbers_only=True)
+        self.assertTrue(spans2 and "三十" in fixed2)
+        # Allows valid conversion + self-correction + list numbering + filler removal
+        for raw, out in [
+            ("嗯那个预算大概是五万，我是说八万块左右", "预算大概是 8 万块左右。"),
+            ("订阅费是幺九九点九九美元", "订阅费是 $199.99。"),
+            ("我们下午三点二十开会，九点半集合", "我们下午 3:20 开会，9:30 集合。"),
+            ("首先做测试，其次写文档", "1. 做测试\n2. 写文档"),
+        ]:
+            f_, sp_ = polish.repair(raw, out, numbers_only=True)
+            self.assertEqual(sp_, [], f"{raw} -> {out} wrongly repaired to {f_}")

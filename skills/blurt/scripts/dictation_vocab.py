@@ -767,9 +767,71 @@ def learn(raw: str, corrected: str, explicit: bool = True, path: Path | None = N
     return {"ok": True, "fixes": found, "path": str(path), "written": written}
 
 
+def add_terms(terms: list[str | dict], *, rename: dict[str, str] | None = None,
+              path: Path | None = None, dry_run: bool = False) -> dict:
+    """Add manual active terms (with optional `sounds_like` lists) and/or rename existing terms atomically."""
+    path = Path(path) if path else vocab_file()
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            doc = {}
+    except (OSError, ValueError):
+        doc = {}
+    doc.setdefault("schema", SCHEMA)
+    rows = doc.setdefault("terms", [])
+    renamed, added, updated = [], [], []
+    if rename:
+        for old, new in rename.items():
+            old_s, new_s = old.strip(), new.strip()
+            if not old_s or not new_s or old_s == new_s:
+                continue
+            for r in rows:
+                if r.get("term") == old_s:
+                    r["term"] = new_s
+                    renamed.append(f"{old_s}→{new_s}")
+    by_low = {str(r.get("term") or "").lower(): r for r in rows}
+    for item in terms:
+        if isinstance(item, str):
+            name, sls = item.strip(), []
+        else:
+            name = str(item.get("term") or "").strip()
+            sls = [str(s).strip() for s in item.get("sounds_like") or [] if str(s).strip()]
+        if not name or has_sentence_punctuation(name):
+            continue
+        cur = by_low.get(name.lower())
+        if cur is not None:
+            changed = False
+            if cur.get("state") in ("suggested",):
+                cur["state"] = "active"
+                changed = True
+            if cur.get("term") != name and cur.get("state") == "active":
+                cur["term"] = name
+                changed = True
+            sl = cur.setdefault("sounds_like", [])
+            for s in sls:
+                if s not in sl and _key(s) != _key(name):
+                    sl.append(s)
+                    changed = True
+            if changed:
+                updated.append(name)
+            continue
+        entry = {"term": name, "sounds_like": [s for s in sls if _key(s) != _key(name)],
+                 "source": "manual", "state": "active", "added": _now(), "hits": 0, "seen": 1}
+        rows.append(entry)
+        by_low[name.lower()] = entry
+        added.append(name)
+    written = bool((added or updated or renamed) and not dry_run)
+    if written:
+        _write_doc(path, doc)
+    return {"ok": True, "added": added, "updated": updated, "renamed": renamed,
+            "active_total": sum(1 for r in rows if r.get("state", "active") == "active"),
+            "path": str(path), "written": written}
+
+
 def main(argv=None) -> int:
     """dictation_vocab.py learn --raw TEXT --corrected TEXT [--suggest] [--dry-run] [--file PATH]
-    dictation_vocab.py fixes --raw TEXT --corrected TEXT          what would be learned; writes nothing"""
+    dictation_vocab.py fixes --raw TEXT --corrected TEXT          what would be learned; writes nothing
+    dictation_vocab.py add TERM [TERM ...] [--rename OLD=NEW] [--dry-run] [--file PATH]"""
     import argparse
     ap = argparse.ArgumentParser(prog="dictation_vocab.py", description=main.__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -782,10 +844,26 @@ def main(argv=None) -> int:
         if name == "learn":
             p.add_argument("--suggest", action="store_true", help="a new word only as a suggestion (as the watch does)")
             p.add_argument("--dry-run", action="store_true")
+    pa = sub.add_parser("add")
+    pa.add_argument("terms", nargs="*", help="terms to add (or TERM:alias1,alias2)")
+    pa.add_argument("--rename", action="append", default=[], help="rename OLD=NEW")
+    pa.add_argument("--file", help="vocabulary.json")
+    pa.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     path = Path(a.file) if a.file else None
-    out = learn(a.raw, a.corrected, explicit=not getattr(a, "suggest", False), path=path,
-                dry_run=a.cmd == "fixes" or getattr(a, "dry_run", False))
+    if a.cmd == "add":
+        parsed = []
+        for tok in a.terms:
+            if ":" in tok:
+                nm, _, al = tok.partition(":")
+                parsed.append({"term": nm, "sounds_like": [x for x in al.split(",") if x]})
+            else:
+                parsed.append(tok)
+        ren = dict(x.split("=", 1) for x in a.rename if "=" in x)
+        out = add_terms(parsed, rename=ren, path=path, dry_run=a.dry_run)
+    else:
+        out = learn(a.raw, a.corrected, explicit=not getattr(a, "suggest", False), path=path,
+                    dry_run=a.cmd == "fixes" or getattr(a, "dry_run", False))
     print(json.dumps(out, ensure_ascii=False))
     return 0
 

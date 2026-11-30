@@ -697,3 +697,18 @@ class Stage2ContextAndVocabScale(unittest.TestCase):
         all_ranked = V.ranked(terms, raw="打开布兰德", context="ZetaBybit", limit=None)
         self.assertEqual(len(all_ranked), len(terms))
         self.assertEqual(all_ranked[0]["term"], "ZetaBlender")
+
+    def test_add_terms_and_rename(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "vocabulary.json"
+            p.write_text(json.dumps({"schema": V.SCHEMA, "terms": [
+                {"term": "Linkedin", "sounds_like": [], "source": "manual", "state": "active", "hits": 0, "seen": 1},
+            ]}))
+            r = V.add_terms([{"term": "Blender", "sounds_like": ["布兰德"]}, "Ghostty"],
+                            rename={"Linkedin": "LinkedIn"}, path=p)
+            self.assertTrue(r["written"])
+            self.assertEqual(r["renamed"], ["Linkedin→LinkedIn"])
+            loaded = {t["term"]: t for t in V.load(p)}
+            self.assertIn("LinkedIn", loaded)
+            self.assertNotIn("Linkedin", loaded)
+            self.assertEqual(loaded["Blender"]["sounds_like"], ["布兰德"])

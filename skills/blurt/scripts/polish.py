@@ -169,14 +169,16 @@ _LINE = "\n"   # a line break among units (_added_run)
 def _added_run(out_u: list[str], raw_u: list[str], allowed: set[str]) -> int:
     """The longest run of units at the start or the end of the output that follows nothing that was said: each unit
     and the next one were never said one after the other (pairs, since single CJK characters recur everywhere), and
-    neither is a custom word, a context word or a digit. A run ends at a line break (`_LINE`, Structured): list items
-    of a word each ("1. Speed\n2. Cost") are next to each other only on the page."""
+    neither is a custom word, a context word, a spoken multi-char Latin word, or a digit. A run ends at a line break
+    (`_LINE`, Structured): list items of a word each ("1. Speed\n2. Cost") are next to each other only on the page."""
     pairs = set(zip(raw_u, raw_u[1:]))
+    raw_latin = {u for u in raw_u if len(u) >= 2 and u.isascii()}
 
     def run(seq):
         n = 0
         for a, b in zip(seq, seq[1:]):
-            if (a, b) in pairs or (b, a) in pairs or a in allowed or a.isdigit() or _LINE in (a, b):
+            if (a, b) in pairs or (b, a) in pairs or a in allowed or (a in raw_latin and b in raw_latin) \
+                    or a.isdigit() or b.isdigit() or _LINE in (a, b):
                 break
             n += 1
         return n
@@ -231,8 +233,12 @@ def _cloud_verdict(core_u: list[str], out_u: list[str], n_raw: int, n_core: int,
                    raw: str, out: str, out_for_units: str, allowed: set[str], mode: str) -> str | None:
     """guard(cloud=True): only what is plainly not the dictation any more."""
     cjk = re.compile(rf"[{_CJK}]")
+    # Digits are script-neutral (192.168.1.1, $199.99, 60%): exclude them from the CJK/Latin ratio so converting
+    # Chinese numerals to digits on short sentences never triggers script_swap.
+    non_digit = lambda us: [u for u in us if not u.isdigit()]  # noqa: E731
+    c_nd, o_nd = non_digit(core_u), non_digit(out_u)
     share = lambda us: sum(1 for u in us if cjk.match(u)) / max(1, len(us))  # noqa: E731
-    if core_u and out_u and abs(share(core_u) - share(out_u)) > CLOUD_SCRIPT_SHIFT:
+    if c_nd and o_nd and abs(share(c_nd) - share(o_nd)) > CLOUD_SCRIPT_SHIFT:
         return "script_swap"
     flat, ratio = STRUCT_SHRINK
     numbered = STRUCT_ITEM * list_lines(out) if mode == "structured" else 0
@@ -365,12 +371,13 @@ REPAIR_MAX = 0.4
 DROP_MAX = 2              # units a single left-out span may have and still go (嗯, 那个, um, you know)
 _UNIT_SPAN = re.compile(rf"[{_CJK}]|[A-Za-zＡ-Ｚａ-ｚ]+(?:['’][A-Za-z]+)?|[0-9０-９]")
 # numerals: a notation, compared by value (三十 = 30), never by meaning
-_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "幺": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10_000, "亿": 100_000_000}
 _NUMERAL = set(_CN_DIGITS) | set(_CN_UNITS) | {"点"}
+_CURRENCY_SYM = "$¥€£"
 _NUM_RUN = re.compile(
-    r"(?:百分之)?[零〇一二两三四五六七八九十百千万亿]+(?:点[零〇一二两三四五六七八九]+[万亿]?)?"
-    r"|百分之[0-9]+(?:\.[0-9]+)?|[0-9]+(?:[.,:][0-9]+)*%?"
+    r"(?:百分之)?[零〇幺一二两三四五六七八九十百千万亿]+(?:点(?:半|整|[零〇幺一二两三四五六七八九十]+(?:点[零〇幺一二两三四五六七八九十]+)*[万亿]?))?"
+    r"|百分之[0-9]+(?:\.[0-9]+)?|[$¥€£]?[0-9]+(?:[.,:][0-9]+)*%?"
 )
 _PUNCT_GAP = re.compile(r"[，。、；：！？,.;:!?\n]")
 
@@ -429,13 +436,30 @@ def cn_digits(s: str) -> str | None:
     return None
 
 
+def _cn_part_int(s: str) -> int | None:
+    """Parse one integer/digit segment of a dot-separated or clock expression (十七 → 17, 幺九二 → 192, 零五 → 5)."""
+    v = cn_number(s)
+    if v is not None and abs(v - round(v)) < 1e-9:
+        return int(round(v))
+    d = cn_digits(s)
+    return int(d) if d is not None else None
+
+
 def same_number(said: str, wrote: str) -> bool:
-    """`wrote` is `said` exactly, or the same value in digits (三十 → 30, 十七点二 → 17.2, 五零零 → 500, 二点三点一 →
-    2.3.1, 百分之四十五 → 45%). 一点二万 → 一万二 is not: only a conversion to digits is allowed."""
+    """`wrote` is `said` exactly, or the same value in digits / written notation:
+    三十 → 30, 十七点二点一 → 17.2.1, 幺九九点九九 → $199.99, 五零零 → 500, 百分之四十五 → 45%,
+    三点二十 → 3:20, 九点半 → 9:30, 八点整 → 8:00. Never allows 12/24h conversion or value drift."""
     a = re.sub(r"\s+", "", unicodedata.normalize("NFKC", said))
     b = re.sub(r"\s+", "", unicodedata.normalize("NFKC", wrote))
     if a == b:
         return True
+    # Strip optional leading currency symbol on wrote ($199.99, ¥133, €50, £200)
+    if b and b[0] in _CURRENCY_SYM:
+        b = b[1:]
+        if a and a[0] in _CURRENCY_SYM:
+            a = a[1:]
+        if a == b:
+            return True
     a_pct = a.startswith("百分之") or a.endswith("%")
     b_pct = b.startswith("百分之") or b.endswith("%")
     if a_pct or b_pct:
@@ -443,22 +467,42 @@ def same_number(said: str, wrote: str) -> bool:
             return False
         a_core = a[3:] if a.startswith("百分之") else a[:-1]
         b_core = b[3:] if b.startswith("百分之") else b[:-1]
-        if not a_core or not b_core:
-            return False
-        if not re.fullmatch(r"[0-9.,]+", b_core):
+        if not a_core or not b_core or not re.fullmatch(r"[0-9.,]+", b_core):
             return False
         v, w = cn_number(a_core), cn_number(b_core.replace(",", ""))
         return v is not None and w is not None and abs(v - w) < 1e-9
+    # Clock times: 三点二十 ↔ 3:20, 九点半 ↔ 9:30, 八点整 ↔ 8:00, 七点零五 ↔ 7:05 (no 12/24h conversion)
+    tm = re.fullmatch(r"(\d{1,2}):(\d{2})", b)
+    if tm and "点" in a and a.count("点") == 1:
+        hb, mb = int(tm.group(1)), int(tm.group(2))
+        ha_s, _, ma_s = a.partition("点")
+        ha = _cn_part_int(ha_s)
+        if ha is None:
+            return False
+        if ma_s == "半":
+            ma = 30
+        elif ma_s in ("整", ""):
+            ma = 0
+        else:
+            ma = _cn_part_int(ma_s)
+        return ma is not None and ha == hb and ma == mb
     m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([万亿])", b.replace(",", ""))
     if m:                                                # digits with the unit kept: 一点二万 → 1.2 万, 一万 → 1 万
         v = cn_number(a)
         return v is not None and abs(v - float(m.group(1)) * _CN_UNITS[m.group(2)]) < 1e-6
     if not re.fullmatch(r"[0-9.,:]+", b):
         return False
+    b_clean = b.replace(",", "")
     seq = "".join("." if c == "点" else c if c.isdigit() else str(_CN_DIGITS[c]) if c in _CN_DIGITS else "?" for c in a)
-    if "?" not in seq and seq == b.replace(",", ""):
-        return True                                      # read digit by digit (五零零, a version 二点三点一)
-    v, w = cn_number(a), cn_number(b.replace(",", ""))
+    if "?" not in seq and seq == b_clean:
+        return True                                      # read digit by digit (五零零, 幺九九点九九, 二点三点一)
+    # Multi-part versions / IP addresses (十七点二点一 → 17.2.1, 幺九二点幺六八点幺点幺 → 192.168.1.1)
+    if "点" in a and "." in b_clean:
+        ap, bp = a.split("点"), b_clean.split(".")
+        if len(ap) == len(bp) and len(ap) >= 3 and all(p.isdigit() for p in bp):
+            if all(_cn_part_int(x) == int(y) for x, y in zip(ap, bp)):
+                return True
+    v, w = cn_number(a), cn_number(b_clean)
     return v is not None and w is not None and abs(v - w) < 1e-9
 
 
@@ -543,16 +587,17 @@ def _splice(out: str, start: int, end: int, text: str, raw: str = "") -> str:
 
 
 def _is_num_span(us: list[str]) -> bool:
-    """A span of numerals, optionally prefixed by 百分之 (百分之六, 百分之四十二点五)."""
+    """A span of numerals, optionally prefixed by 百分之 (百分之六) or ending in 点半 / 点整."""
     if not us:
         return True
-    if us[:3] == ["百", "分", "之"] and len(us) > 3:
-        return all(_numeral(u) for u in us[3:])
-    return all(_numeral(u) for u in us)
+    body = us[3:] if us[:3] == ["百", "分", "之"] and len(us) > 3 else us
+    if len(body) >= 2 and body[-1] in ("半", "整") and body[-2] == "点":
+        body = body[:-1]
+    return all(_numeral(u) for u in body)
 
 
 def _expand_num_span(seq: list[str], a: int, b: int) -> tuple[int, int]:
-    """Expand [a, b) across adjacent numerals and a leading 百分之 prefix."""
+    """Expand [a, b) across adjacent numerals, a leading 百分之 prefix, and a trailing 点半 / 点整."""
     if seq[a:a + 3] == ["百", "分", "之"]:
         a += 3
     while a > 0 and _numeral(seq[a - 1]):
@@ -561,12 +606,33 @@ def _expand_num_span(seq: list[str], a: int, b: int) -> tuple[int, int]:
         a -= 3
     while b < len(seq) and _numeral(seq[b]):
         b += 1
+    if b < len(seq) and seq[b] in ("半", "整") and b > a and seq[b - 1] == "点":
+        b += 1
     return a, b
 
 
-def repair(raw: str, out: str, allowed: set[str] | None = None, drop_max: int = DROP_MAX) -> tuple[str, list[str]]:
+def _is_list_marker(out: str, start: int, end: int) -> bool:
+    """Whether out[start:end] is a line-leading numbered list marker like '1.' or '2、'."""
+    line_start = out.rfind("\n", 0, start) + 1
+    if out[line_start:start].strip(" \t"):
+        return False
+    return end < len(out) and out[end] in (".", ")", "）", "、") and out[start:end].isdigit()
+
+
+def _value_in_raw(wrote: str, raw: str, excl_start: int, excl_end: int) -> bool:
+    """Whether `wrote` matches the numeric value of any number run in `raw` outside [excl_start, excl_end)."""
+    for m in _NUM_RUN.finditer(raw):
+        if m.end() <= excl_start or m.start() >= excl_end:
+            if same_number(m.group(), wrote):
+                return True
+    return False
+
+
+def repair(raw: str, out: str, allowed: set[str] | None = None, drop_max: int = DROP_MAX,
+           numbers_only: bool = False) -> tuple[str, list[str]]:
     """→ (out with the dropped spans and changed numbers of `raw` put back, the spans put back). Mechanical: a span goes
-    back unless it was said twice, moved, or no longer than `drop_max` units."""
+    back unless it was said twice, moved, or no longer than `drop_max` units.
+    `numbers_only=True` (cloud polish): only verify numeric values, never revert cloud filler/self-correction cleanup."""
     import difflib
     r, o = unit_spans(raw), unit_spans(out)
     rv, ov = [u for u, _, _ in r], [u for u, _, _ in o]
@@ -582,22 +648,51 @@ def repair(raw: str, out: str, allowed: set[str] | None = None, drop_max: int = 
         if tag in ("equal", "insert") or set(range(i1, i2)) & done_raw:
             continue
         lost, new = rv[i1:i2], ov[j1:j2]
-        # numerals left out of a number that is still there (三千五百 → 三千五, 四十二点五 → 四十二, 百分之六 → 6%):
+        # numerals left out of a number that is still there (三千五百 → 三千五, 四十二点五 → 四十二, 百分之六 → 6%),
+        # or a number run bundled with dropped currency/unit words or self-corrections (幺九九点九九美元 → $99.99,
+        # 一百九十九点九九美金一个月 → $199.99/月, 五万，不对，八万 → 8 万):
         touches = (j1 > 0 and _numeral(ov[j1 - 1])) or (j1 < len(ov) and _numeral(ov[j1]))
-        if _is_num_span(lost) and _is_num_span(new) and lost and (new or touches):
+        lost_runs: list[tuple[int, int]] = []
+        if _is_num_span(lost):
+            lost_runs = [(i1, i2)]
+        elif new and _is_num_span(new):
+            # Extract contiguous numeral runs inside `lost` without spanning across non-numeral words
+            k = i1
+            while k < i2:
+                if _numeral(rv[k]):
+                    s_k = k
+                    while k < i2 and _numeral(rv[k]):
+                        k += 1
+                    lost_runs.append((s_k, k))
+                else:
+                    k += 1
+        if lost_runs and _is_num_span(new) and lost and (new or touches):
             if not new:                                 # the number run in the output around where they went
                 j1, j2 = (j1 - 1, j1) if j1 > 0 and _numeral(ov[j1 - 1]) else (j1, j1 + 1)
-            # a number said one way and written another: the whole number run on both sides
-            a, b = _expand_num_span(rv, i1, i2)
             c, d = _expand_num_span(ov, j1, j2)
-            r_end = r[b - 1][2] + (1 if raw[r[b - 1][2]:r[b - 1][2] + 1] == "%" else 0)
+            o_start = o[c][1]
             o_end = o[d - 1][2] + (1 if out[o[d - 1][2]:o[d - 1][2] + 1] == "%" else 0)
-            said, wrote = raw[r[a][1]:r_end], out[o[c][1]:o_end]
-            said_elsewhere = _seq_in(ov[c:d], rv[:a] + ["|"] + rv[b:])      # a value said elsewhere in the dictation
-            if not same_number(said, wrote) and not said_elsewhere and not (set(range(c, d)) & done_out):
-                edits.append((o[c][1], o_end, said, f"{wrote}→{said}"))
+            if numbers_only and _is_list_marker(out, o_start, o_end):
+                continue
+            wrote = out[o_start:o_end]
+            expanded = []
+            for la, lb in lost_runs:
+                ea, eb = _expand_num_span(rv, la, lb)
+                rs = r[ea][1]
+                re_ = r[eb - 1][2] + (1 if raw[r[eb - 1][2]:r[eb - 1][2] + 1] == "%" else 0)
+                expanded.append((ea, eb, rs, re_, raw[rs:re_]))
+            if any(same_number(sd, wrote) for _, _, _, _, sd in expanded):
+                continue
+            # Use the last contiguous run as the replacement target (self-correction puts the revised value last)
+            a, b, r_start, r_end, said = expanded[-1]
+            said_elsewhere = (_seq_in(ov[c:d], rv[:a] + ["|"] + rv[b:])
+                              or _value_in_raw(wrote, raw, r_start, r_end))
+            if not said_elsewhere and not (set(range(c, d)) & done_out):
+                edits.append((o_start, o_end, said, f"{wrote}→{said}"))
                 done_out |= set(range(c, d))
                 done_raw |= set(range(a, b))
+            continue
+        if numbers_only:
             continue
         if tag == "replace" and lost and all(map(_numeral, lost)) and not any(map(_numeral, new)):
             pass                                        # a number replaced by words: put back below
@@ -784,6 +879,10 @@ def unspoken_terms(raw: str, out: str, terms: list[dict] | None = None,
 
 
 # ------------------------------------------------------------------ the prompts
+# Shared written-form rules (Stage 4a): single source of truth in polish_cloud.WRITTEN_FORMS (re-exported here).
+# Local small models keep digits-only unless measured to follow the full set without regressing polish_eval.
+from polish_cloud import WRITTEN_FORMS  # noqa: E402, F401
+
 # Light (the default): tidy what was said, keep every word of it. The prompt describes the behaviour; the examples are
 # varied on purpose (no single phrasing to latch onto). Self-corrections are the speaker's words too: Light keeps them.
 SYSTEM = """You clean up text that a speech recognizer typed while someone was dictating. Reply with the cleaned text only: no preface, no quotes, no notes.
@@ -1897,6 +1996,11 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
               mode="structured" if structured else "light", cloud=True)
     res["guard"] = g["stats"]
     if g["pass"]:
+        # Stage 4c: verify numeric values on cloud output (catches 幺九九点九九 → 99.99, V 三十 → V3) without
+        # undoing self-corrections or filler removal.
+        out, num_repaired = repair(raw, out, numbers_only=True)
+        if num_repaired:
+            res["repaired"] = num_repaired
         out, unspoken = unspoken_terms(raw, out, all_terms, ctx, second=polish_cloud.second_of(ctx))
         if unspoken:
             res["unspoken"] = unspoken
