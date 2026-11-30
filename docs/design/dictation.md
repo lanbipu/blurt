@@ -1360,8 +1360,39 @@ past its time (4 s + 6 ms a character), an answer the guard refuses — is answe
   `cloud_hint_shown` once it was seen; an older `cloud_hint` = false counts as seen). After that, Settings only.
 - Everywhere polish runs: dictation's windows and the safety path, Structured, reformat-last, a snap's / voice note's
   structuring pass. The Lab: `cloud=on` (the key from `BLURT_POLISH_API_KEY`).
+- **2026-12 quality & speed updates** ([dictation-eval-2026-12.md](dictation-eval-2026-12.md)):
+  - **Uncapped vocabulary + frequency-tier ASR ranking + context hygiene**: cloud polish receives all active vocabulary
+    terms ranked by relevance (no 40-term cap); Qwen3-ASR's 64-term prompt ranks proven high-hit terms (`hits >= 5`,
+    `hits >= 1`) ahead of zero-hit manual entries so expanding vocabulary never pushes frequent defaults off the prompt
+    head; TUI box-drawing/ANSI/spinner chrome is stripped before prompting (`DictationContextSanitizer` /
+    `dictation_vocab.sanitize_context`).
+  - **Written forms & numeric guard**: shared `WRITTEN_FORMS` prompt rules cover currency, percentages, clock times
+    (without 12/24 h conversion), dates/weekdays, versions/IPs, slash commands, paths/flags, emails/URLs, Mac
+    shortcuts, and spelled-out letters; `repair(..., numbers_only=True)` runs on cloud output to catch numeric drift
+    (e.g. `幺九九点九九 → 99.99`, `V 三十 → V3`) while preserving dates, ranges, ratios, `H.264`/`H.265`, self-corrections
+    and list markers (2/2 real drifts caught, 0/772 false reverts on historical replay).
+  - **Unspoken-terms mechanical guard** (`polish.unspoken_terms`): runs after `guard()` on both cloud and local paths;
+    reverts any introduced vocabulary/app/window-title name that was not spoken and has no phonetic/alphanumeric match
+    in `raw` or `second` (27/27 hallucinated substitutions caught, 0 false reverts across 810 historical takes; window-title
+    tokens are stripped from `history.jsonl` `unspoken` when `keep_audio` is off).
+  - **Functional filler cleanup, enumeration lists, provider fallback**: `LIGHT` rule 3 describes fillers by role rather
+    than a fixed word list; `structure_light_system()` drops `LIGHT`'s paragraph rule so `SYSTEM_STRUCTURE` governs
+    lists and paragraphs cleanly; transient cloud errors (including `cloud_auth`) try secondary configured providers
+    (`fallbacks`, deduplicated by endpoint) within a shared deadline (3.5 s Light / 6.0 s Structured) before falling back
+    to local Gemma.
+  - **Organize mode (Lab-only Phase 1)**: `SYSTEM_ORGANIZE` + mechanical `kept_content(raw, out, terms)` guard
+    (numeric value parity, vocab/Latin term retention, non-numeral CJK bigram recall ≥ 0.55, unit length ratio
+    0.65–1.15) with automatic fallback to Structured; `dictation_lab.py blind-ab` generates blind randomized A/B pages.
+  - **Connection pool, key-down warm, parallel Auto, bounded post-key-up rehear**: `polish_cloud.py` pools keep-alive
+    `http.client` connections per host (HTTP proxy `CONNECT` + `urllib` fallback with `truststore` for HTTPS/SOCKS/auth
+    proxies, TLS 1.3 `NewSessionTicket`-safe liveness check, monotonic + wall-clock TTL for Mac lid sleep, auto-retrying
+    stale sockets once) and reports `connect_ms` / `ttfb_ms` / `total_ms` / `reused`; launch prewarm and key-down
+    `Dictation.warm()` fire `cloud_warm` (0 API tokens); `polish.py serve` handles connections on a `ThreadPoolExecutor`
+    (keeping local MLX serialized on `Engine._exec`); Auto + cloud runs Light and list-checking `structure(light: true)`
+    in parallel; post-key-up rehear is bounded via server-side `max_s` (never falling through to a cold CLI) and skips
+    full rehear on > 25 s final windows.
 
-### Second transcript: cloud polish hears macOS's reading too (2026-10-31)
+### Second transcript: cloud polish hears a second reading too (2026-10-31; macOS 15 local fallback 2026-12-01)
 
 The eval (dictation-eval-2026-10-31.md §2.3, §4.2) found cloud polish given the recogniser's text alone made the
 founder's takes *worse* (Qwen3-ASR 1.7B 2.50 → 3.16 %: it deletes what the speaker said and guesses names from the
@@ -1388,8 +1419,17 @@ names 79 → 89 %). macOS's own recogniser runs on every Mac with macOS 26, in-p
   `thinking: disabled` answer with no reasoning tokens, 0.72 / 0.84 s). The history keeps each window's `second`
   (`windows[].second`), and `dictation_second` / `dictation_polish_take` are logged.
 - **The Lab** replays it: `cloud=on` hears each window with macOS's recogniser (`Servers.second`: the Blurt executable's
-  `--speech`) and polishes the take once (`second=off`: window by window without it, as before); its config key adds
-  `second=apple`.
+  `--speech`) and polishes the take once (`second=off`: window by window without it, as before); `second=whole` or
+  `second=<asr_model_id>` (on a dedicated `asr-second-serve` warm server) lets the Lab compare local second
+  recognisers.
+- **macOS < 26 local second transcript (2026-12-01)**: on macOS 13–15 where macOS 26's SpeechAnalyzer is unavailable,
+  `DictationSpeechModels.localSecondModel(configured:ramGB:)` picks an installed complementary local ASR model
+  (default order: `sensevoice-small`, plus `fun-asr-nano-mlx` / `qwen3-asr-0.6b-mlx` on ≥ 24 GB Macs, never matching
+  the primary model and never downloading; overridable via `record.dictation.second_model` or `"off"`). `sensevoice-small`
+  runs on CPU ONNX (97 ms p50 vs primary Qwen3-ASR 1.7B's 470 ms Metal decode → 0 GPU contention and 0 extra key-up wait,
+  with 20.60% complementary oracle WER vs 25.05% alone across 80 personal takes). `opt.second` is enabled only once
+  `asr-second-serve` is warm and loaded (so cold starts never suppress streaming polish), and `DictationStream.structure()`
+  with `oneCall` (`structure_light`) also passes `Also heard` (`SECOND_NOTE`) and propagates full polish metadata.
 
 Re-measured with the shipped code on the founder's 95 takes (the eval's harness, references and scorer; DeepSeek V4.1
 Flash on Model Studio; each cloud row run two or three times — one run moves by up to ±0.2 points, a single take that
@@ -1790,7 +1830,10 @@ whole take), **(b)** kept as a mechanical safety net that doesn't interpret mean
 | Sounds-likes (`dictation_vocab.apply`: the seed's "codec → Codex", "type less → Typeless", "cloud code → Claude Code", and every learned one) | rewrote what was heard into the term, also with polish off | **(a)** (v0.9, audit dict024 / arch088: "a better video codec" became "…video Codex", "you can type less" "you can Typeless"): a sounds-like only ranks the word as relevant, so the speech model and polish are told about it; nothing is substituted. The seed ships none |
 | English label ("Dictation (English: keep it in English)") | stops Gemma translating an English dictation | **(b)**: chosen by script (no CJK, some Latin), a note to the model |
 | `clean_output` label regex (Output: / Dictation: …), think blocks, code fences, quotes | the model's output format | **(b)**: format, not the speaker's words (the Chinese labels 输出 / 结果 / 润色后 … are gone) |
-| Numbers (`cn_number`, `same_number`, `_NUMERAL`) | "numbers stay as said" in the repair; Structured's `number` check | **(b)**: a notation compared by value |
+| Numbers (`cn_number`, `same_number`, `_NUMERAL`, `_CURRENCY_SYM`) | "numbers stay as said" in the repair (incl. cloud `numbers_only`), Structured's `number` check, and Organize's `kept_content`; supports `幺=1`, `百分之N ↔ N%`, clock times (`三点二十 ↔ 3:20`, `九点半 ↔ 9:30`, no 12/24 h conversion), versions/IPs, `$¥€£` | **(b)**: a notation compared by value |
+| Unspoken-terms guard (`polish.unspoken_terms`, `dictation_vocab.span_sounds_like`) | reverts vocabulary/app/window-title names introduced in polish when neither `raw` (phonetically or via `sounds_like`) nor `second` contains them | **(b)**: alignment + phonetic similarity |
+| Organize content-retention guard (`polish.kept_content`) | checks numeric value parity, vocab/Latin retention (with `_WRITTEN_NOTATION` symbol bijection), non-numeral CJK bigram recall ≥ 0.55, and unit length ratio 0.65–1.15; falls back to Structured on failure | **(b)**: mechanical coverage only, no filler word lists |
+| TUI chrome sanitizer (`DictationContextSanitizer.clean`, `dictation_vocab.sanitize_context`) | strips ANSI escapes, box-drawing, Braille spinners, block elements and control chars from cursor/title/app context before prompting | **(b)**: Unicode range / escape stripping |
 | CJK–Latin spacing, no space between two CJK characters, overlap trim at the cursor (`DictationFit`), echo strip (`strip_echo`), hard-cut overlap (`dropOverlap`), commit split at marks, `keepCase`, list-line counting | layout and alignment | **(b)** |
 | Learning from the user's fixes (`DictationLearn.fixes`, `dictation_vocab.fixes`: function-word list, pinyin / consonant similarity) | which edits become vocabulary | kept for now: not on the typed text's path (it only suggests words, the user confirms); a candidate for the same treatment |
 | Eval-only lists (`polish.py score`'s `_EVAL_FILLERS`, the lab scorer's) | measuring | kept: measurement, not the pipeline |
@@ -2542,7 +2585,12 @@ mainland China). Until then dictation types the raw transcript. `mlx-lm` is adde
   apart in the field, or `suggest`: the list chip shown; folded into `reformats`);
 - since v0.9: `asr_tags` (per piece, the speech model's language tag: `tag`, `p_en` / `p_<lang>` without the Words,
   `p_en_words` with them, `margin` to the English line, `redone` — §Code-switching), and `insert` can be `held` (a
-  password field had the focus: neither typed nor copied).
+  password field had the focus: neither typed nor copied);
+- since 2026-12: `cloud_error` (why cloud polish fell back, on entries, pieces and windows), `polish_path`
+  (`cloud_light` | `cloud_structure_light` | `cloud_structure` | `local` | `none`), `unspoken` (names reverted by the
+  unspoken-terms guard), `windows[].second`, and (only when `keep_audio` is on) `pieces[].asr_req` /
+  `windows[].asr_req` (compact ASR request diagnostics: `language`, `app`, `vocab_count`, `vocab_head`, lengths of
+  `prior`/`hint`/`before`, `echo`, `context_dump`, `terms`).
 
 **Delete** (⌫, the detail's button) says so on the island with **Undo** (⌘Z does the same); the entries' kept
 recordings wait in `audio/.deleted/` for two minutes and Undo puts them back, so Retry and Add to Lab still work on
