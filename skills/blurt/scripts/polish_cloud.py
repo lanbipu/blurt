@@ -541,7 +541,18 @@ def _send(url: str, body: dict, headers: dict, timeout: float) -> dict:
             resp = conn.getresponse()
             t_hdr = time.perf_counter()
             ttfb_ms = int((t_hdr - t_req0) * 1000)
-            raw = resp.read()
+            chunks = []
+            while True:
+                rem = timeout - (time.perf_counter() - t_start)
+                if rem <= 0:
+                    raise TimeoutError("body read timeout")
+                if conn.sock is not None:
+                    conn.sock.settimeout(max(0.05, rem))
+                chunk = resp.read1(16384)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            raw = b"".join(chunks)
             t_body = time.perf_counter()
             body_ms = int((t_body - t_hdr) * 1000)
         except _RETRY_EXC:

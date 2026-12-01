@@ -1375,11 +1375,20 @@ past its time (4 s + 6 ms a character), an answer the guard refuses — is answe
     reverts any introduced vocabulary/app/window-title name that was not spoken and has no phonetic/alphanumeric match
     in `raw` or `second` (27/27 hallucinated substitutions caught, 0 false reverts across 810 historical takes; window-title
     tokens are stripped from `history.jsonl` `unspoken` when `keep_audio` is off).
-  - **Functional filler cleanup, enumeration lists, provider fallback**: `LIGHT` rule 3 describes fillers by role rather
-    than a fixed word list; `structure_light_system()` drops `LIGHT`'s paragraph rule so `SYSTEM_STRUCTURE` governs
-    lists and paragraphs cleanly; transient cloud errors (including `cloud_auth`) try secondary configured providers
-    (`fallbacks`, deduplicated by endpoint) within a shared deadline (3.5 s Light / 6.0 s Structured) before falling back
-    to local Gemma.
+  - **Functional filler cleanup, enumeration lists, provider fallback & hedged backup (Stage 5b)**: `LIGHT` rule 3
+    describes fillers by role rather than a fixed word list; `structure_light_system()` drops `LIGHT`'s paragraph rule
+    so `SYSTEM_STRUCTURE` governs lists and paragraphs cleanly; transient cloud errors (including `cloud_auth`) try
+    secondary configured providers (`fallbacks`, deduplicated by endpoint) within a shared deadline (3.5 s Light /
+    6.0 s Structured) before falling back to local Gemma. Stage 5b adds opt-in parallel hedging behind a default-OFF
+    switch (`record.dictation.cloud_hedge`, `CLOUD_HEDGE_DEFAULT = False` until backup provider quality comparison
+    passes against primary): when enabled, cloud requests run on a dedicated `cloud-hedge` thread pool (separate from
+    `serve`'s 6 `polish-req` threads), enforce a wall-clock deadline (`CLOUD_STRUCTURE_TIMEOUT = 6.0 s + 6 ms/char`,
+    explicit `structure_timeout_ms` wins, local `STRUCTURE_TIMEOUT = 10 s` unchanged; reserving ≥ 2.5 s for backup),
+    and when the primary call is slow (> `2.0 s + 1.5 ms/char`) or fails early with a retryable error, also send the
+    same text to the first distinct configured backup service in parallel — the first answer that passes the guard
+    wins, while the losing request finishes naturally so its keep-alive socket returns cleanly to the pool without
+    polluting later requests. Privacy: when slow, the same text may be sent to the user's already-configured backup
+    cloud service (never to an unconfigured service or the same endpoint twice).
   - **Organize mode (Lab-only Phase 1)**: `SYSTEM_ORGANIZE` + mechanical `kept_content(raw, out, terms)` guard
     (numeric value parity, vocab/Latin term retention, non-numeral CJK bigram recall ≥ 0.55, unit length ratio
     0.65–1.15) with automatic fallback to Structured; `dictation_lab.py blind-ab` generates blind randomized A/B pages.

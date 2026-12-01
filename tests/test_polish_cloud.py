@@ -833,3 +833,396 @@ def test_eval_cloud_mode_and_repeat_without_mlx(api, tmp_path, monkeypatch, caps
         {"id": "c-2", "passed": 0, "repeat": 1},
     ]
     assert api.seen[0]["body"]["messages"][0]["content"] == C.LIGHT
+
+
+# ------------------------------------------------------------------ Stage 5b: parallel hedge + wall-clock timeout
+class _SlowFake:
+    """Threading HTTP/1.1 keep-alive fake API with configurable delay, status, reply fn, or byte-by-byte trickle."""
+
+    def __init__(self, handler_fn):
+        from http.server import ThreadingHTTPServer
+
+        self.seen = []
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.handler_fn = handler_fn
+        parent = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = json.loads(raw)
+                with parent.lock:
+                    parent.seen.append(body)
+                action = parent.handler_fn(body, self)
+                if action is None:
+                    return
+                status = action.get("status", 200)
+                if status != 200:
+                    self.send_response(status)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                d = json.dumps({
+                    "choices": [{"message": {"content": action["reply"]}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(d)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                if action.get("trickle"):
+                    step = float(action["trickle"])
+                    self.wfile.flush()
+                    for i in range(len(d)):
+                        if parent.stop.is_set():
+                            return
+                        try:
+                            self.wfile.write(d[i:i + 1])
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        parent.stop.wait(step)
+                else:
+                    self.wfile.write(d)
+                    self.wfile.flush()
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.srv.server_port}/v1"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.stop.set()
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def test_hedge_switch_default_off_preserves_legacy_behavior(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    assert polish.CLOUD_HEDGE_DEFAULT is False
+    assert polish.cloud_hedge_enabled() is False
+    assert polish.STRUCTURE_TIMEOUT == 10.0
+    assert polish.CLOUD_STRUCTURE_TIMEOUT == 6.0
+
+    # Even with tiny HEDGE_AFTER, switch OFF must NOT start backup while primary is merely slow
+    monkeypatch.setattr(polish, "HEDGE_AFTER", 0.05)
+    C.clear_pool()
+    p = _SlowFake(lambda b, h: (time.sleep(0.18), {"reply": "主服务慢慢返回了。"})[1])
+    b = _SlowFake(lambda b, h: {"reply": "备用服务快速返回。"})
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p",
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+        r = polish.cloud_polish("主服务慢慢返回了", [], None, None, cfg)
+        assert not r["fell_back"] and r["text"] == "主服务慢慢返回了。"
+        assert len(b.seen) == 0
+        assert r["cloud_timing"]["hedged"] is False
+    finally:
+        C.clear_pool()
+        p.close(); b.close()
+
+
+def test_hedge_primary_slow_backup_fast_primary_fast_no_backup_and_error_immediate(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+
+    p_mode = {"delay": 0.45, "status": 200, "reply": "我们先装依赖然后跑测试。"}
+    b_mode = {"delay": 0.02, "status": 200, "reply": "我们先装依赖，然后跑测试。"}
+
+    def p_fn(body, h):
+        if p_mode["delay"] > 0:
+            time.sleep(p_mode["delay"])
+        return {"status": p_mode["status"], "reply": p_mode["reply"]}
+
+    def b_fn(body, h):
+        if b_mode["delay"] > 0:
+            time.sleep(b_mode["delay"])
+        return {"status": b_mode["status"], "reply": b_mode["reply"]}
+
+    p = _SlowFake(p_fn)
+    b = _SlowFake(b_fn)
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True,
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+
+        # 1) Primary slow, backup fast -> backup wins
+        monkeypatch.setattr(polish, "HEDGE_AFTER", 0.08)
+        t0 = time.perf_counter()
+        r1 = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, cfg)
+        dt1 = time.perf_counter() - t0
+        assert not r1["fell_back"] and r1["text"] == "我们先装依赖，然后跑测试。"
+        assert dt1 < 0.35
+        assert r1["cloud_timing"]["hedged"] is True
+        assert r1["cloud_timing"]["won"] == "fallback"
+        assert r1["cloud_timing"]["service"] == "dashscope"
+        assert r1["cloud_timing"]["fallback_from"] == "deepseek"
+        time.sleep(0.45)  # let loser finish cleanly
+
+        # 2) Primary fast (< HEDGE_AFTER) -> backup is NOT called
+        p.seen.clear(); b.seen.clear()
+        p_mode["delay"] = 0.01
+        monkeypatch.setattr(polish, "HEDGE_AFTER", 0.5)
+        r2 = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, cfg)
+        assert not r2["fell_back"] and r2["text"] == "我们先装依赖然后跑测试。"
+        assert len(p.seen) == 1 and len(b.seen) == 0
+        assert r2["cloud_timing"]["hedged"] is False
+
+        # 3) Primary immediately errors (503) -> backup launches immediately without waiting HEDGE_AFTER (2.0 s)
+        p.seen.clear(); b.seen.clear()
+        p_mode.update(delay=0.0, status=503)
+        monkeypatch.setattr(polish, "HEDGE_AFTER", 2.0)
+        t0 = time.perf_counter()
+        r3 = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, cfg)
+        dt3 = time.perf_counter() - t0
+        assert not r3["fell_back"] and r3["text"] == "我们先装依赖，然后跑测试。"
+        assert dt3 < 0.5
+        assert len(p.seen) == 1 and len(b.seen) == 1
+        assert r3["cloud_timing"]["fallback_from"] == "deepseek"
+    finally:
+        C.clear_pool()
+        p.close(); b.close()
+
+
+def test_hedge_7s_primary_delay_finishes_under_3_5s(tmp_path, monkeypatch):
+    """Plan §7 gate: injecting 7 s delay on primary returns end-to-end <= 3.5 s via backup with real 2.0 s HEDGE_AFTER."""
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    stop_slow = threading.Event()
+
+    def p_fn(body, h):
+        stop_slow.wait(7.0)
+        return {"reply": "主服务很慢才返回。"}
+
+    p = _SlowFake(p_fn)
+    b = _SlowFake(lambda body, h: (time.sleep(0.05), {"reply": "备用服务准时返回了结果。"})[1])
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True,
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+        t0 = time.perf_counter()
+        r = polish.cloud_polish("备用服务准时返回了结果", [], None, None, cfg, mode="structure_light")
+        elapsed = time.perf_counter() - t0
+        assert not r["fell_back"] and r["text"] == "备用服务准时返回了结果。"
+        assert elapsed <= 3.5, f"expected <= 3.5 s, took {elapsed:.2f} s"
+        assert r["cloud_timing"]["hedged"] is True and r["cloud_timing"]["won"] == "fallback"
+    finally:
+        stop_slow.set()
+        C.clear_pool()
+        p.close(); b.close()
+
+
+def test_hedge_guard_refusal_waits_for_valid_result_and_both_slow_falls_back_to_local(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    monkeypatch.setattr(polish, "HEDGE_AFTER", 0.05)
+
+    raw = "第一是把测试环境搭好，第二是文档要更新一下然后发给小李，第三是周五之前把演示准备好这个比较急"
+    good_reply = "第一是把测试环境搭好，第二是文档要更新一下然后发给小李，第三是周五之前把演示准备好，这个比较急。"
+    bad_reply = "搭测试环境。"  # fails guard (cloud_shrunk)
+
+    # Backup arrives first with guard-failing summary; primary arrives later with valid output -> primary wins
+    p = _SlowFake(lambda body, h: (time.sleep(0.25), {"reply": good_reply})[1])
+    b = _SlowFake(lambda body, h: (time.sleep(0.01), {"reply": bad_reply})[1])
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True,
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+        r = polish.cloud_polish(raw, [], None, None, cfg)
+        assert not r["fell_back"] and r["text"] == good_reply
+        assert r["cloud_timing"]["hedged"] is True and r["cloud_timing"]["won"] == "primary"
+    finally:
+        C.clear_pool()
+        p.close(); b.close()
+
+    # Both arrive and BOTH fail guard -> returns primary's failure result
+    p_bad = _SlowFake(lambda body, h: (time.sleep(0.25), {"reply": bad_reply})[1])
+    b_bad = _SlowFake(lambda body, h: (time.sleep(0.01), {"reply": "Sure! Here is a totally different English answer for you."})[1])
+    try:
+        cfg_bad = {"provider": "deepseek", "base_url": p_bad.url, "model": "m1", "key": "sk-p", "hedge": True,
+                   "fallbacks": [{"provider": "dashscope", "base_url": b_bad.url, "model": "m2", "key": "sk-b"}]}
+        rb = polish.cloud_polish(raw, [], None, None, cfg_bad)
+        assert rb["fell_back"] and rb["reason"] == "cloud_shrunk"
+        assert rb["cloud_timing"]["service"] == "deepseek" and rb["cloud_timing"]["hedged"] is True
+    finally:
+        C.clear_pool()
+        p_bad.close(); b_bad.close()
+
+    # Both slow -> wall-clock cloud_timeout, then Engine falls back to local model
+    stop_both = threading.Event()
+    p2 = _SlowFake(lambda body, h: (stop_both.wait(5.0), {"reply": good_reply})[1])
+    b2 = _SlowFake(lambda body, h: (stop_both.wait(5.0), {"reply": good_reply})[1])
+    try:
+        cfg2 = {"provider": "deepseek", "base_url": p2.url, "model": "m1", "key": "sk-p", "hedge": True,
+                "fallbacks": [{"provider": "dashscope", "base_url": b2.url, "model": "m2", "key": "sk-b"}]}
+        eng = polish.Engine()
+        monkeypatch.setattr(eng, "_light", lambda *a, **k: {"ok": True, "text": "本地兜底结果。", "fell_back": False, "ms": 5})
+        monkeypatch.setattr(eng, "cased", lambda res, *a: res)
+        t0 = time.perf_counter()
+        rl = eng.polish(raw, terms=[], timeout=0.35, cloud=cfg2)
+        elapsed = time.perf_counter() - t0
+        assert not rl["fell_back"] and rl["text"] == "本地兜底结果。"
+        assert rl["cloud_error"] == "cloud_timeout"
+        assert elapsed < 0.9
+    finally:
+        stop_both.set()
+        C.clear_pool()
+        p2.close(); b2.close()
+
+
+def test_hedge_late_loser_does_not_pollute_next_pooled_request(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    monkeypatch.setattr(polish, "HEDGE_AFTER", 0.05)
+
+    def extract_text(body):
+        return body["messages"][-1]["content"].split("Dictation: ", 1)[-1]
+
+    def p_fn(body, h):
+        txt = extract_text(body)
+        if "第一句" in txt:
+            time.sleep(0.30)
+            return {"reply": "这是第一句测试内容！"}
+        return {"reply": txt + "。"}
+
+    def b_fn(body, h):
+        txt = extract_text(body)
+        if "第一句" in txt:
+            time.sleep(0.01)
+            return {"reply": "这是第一句测试内容。"}
+        time.sleep(0.05)
+        return {"reply": txt + "！"}
+
+    p = _SlowFake(p_fn)
+    b = _SlowFake(b_fn)
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True,
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+        # Request 1: backup wins while primary is still reading in background
+        r1 = polish.cloud_polish("这是第一句测试内容", [], None, None, cfg)
+        assert not r1["fell_back"] and r1["text"] == "这是第一句测试内容。"
+        assert r1["cloud_timing"]["won"] == "fallback"
+
+        # Request 2 immediately (while Request 1's primary is still in flight)
+        r2 = polish.cloud_polish("这是第二句测试内容", [], None, None, cfg)
+        assert not r2["fell_back"] and r2["text"] == "这是第二句测试内容。"
+
+        # Wait for Request 1's losing primary to finish & return its keep-alive socket to pool, then send Request 3
+        time.sleep(0.35)
+        r3 = polish.cloud_polish("这是第三句测试内容", [], None, None, cfg)
+        assert not r3["fell_back"] and r3["text"] == "这是第三句测试内容。"
+        assert r3["cloud_timing"]["reused"] is True
+    finally:
+        C.clear_pool()
+        p.close(); b.close()
+
+
+def test_hedge_no_backup_or_same_endpoint_sends_only_once(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    monkeypatch.setattr(polish, "HEDGE_AFTER", 0.04)
+
+    p = _SlowFake(lambda body, h: (time.sleep(0.15), {"reply": "只有一个服务处理。"})[1])
+    try:
+        # No fallbacks
+        cfg_none = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True}
+        r1 = polish.cloud_polish("只有一个服务处理", [], None, None, cfg_none)
+        assert not r1["fell_back"] and len(p.seen) == 1 and r1["cloud_timing"]["hedged"] is False
+
+        # Fallback pointing to the SAME endpoint -> still only 1 request
+        p.seen.clear()
+        cfg_same = {**cfg_none, "fallbacks": [{"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p"}]}
+        r2 = polish.cloud_polish("只有一个服务处理", [], None, None, cfg_same)
+        assert not r2["fell_back"] and len(p.seen) == 1 and r2["cloud_timing"]["hedged"] is False
+    finally:
+        C.clear_pool()
+        p.close()
+
+
+def test_hedge_wall_clock_enforced_on_byte_by_byte_trickle(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    # Headers return immediately; body trickles 1 byte every 30 ms (~3 s total), never triggering per-recv socket timeout
+    p = _SlowFake(lambda body, h: {"reply": "这段正文会一个字节一个字节慢慢发出来，用来验证墙钟总时限。", "trickle": 0.03})
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True}
+        t0 = time.perf_counter()
+        r = polish.cloud_polish("这段正文会慢慢发出来", [], None, None, cfg, mode="structure_light", timeout=0.35)
+        elapsed = time.perf_counter() - t0
+        assert r["fell_back"] and r["reason"] == "cloud_timeout"
+        assert elapsed < 0.75, f"wall-clock timeout not enforced: {elapsed:.2f} s"
+    finally:
+        C.clear_pool()
+        p.close()
+
+
+def test_hedge_six_concurrent_structure_requests_on_serve_no_deadlock(tmp_path, monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    monkeypatch.setattr(polish, "RUN_DIR", tmp_path / "run")
+    monkeypatch.setattr(polish, "SERVE_FILE", tmp_path / "run" / "polish-serve.json")
+    monkeypatch.setattr(polish, "supported", lambda: False)
+    monkeypatch.setattr(polish, "HEDGE_AFTER", 0.05)
+    C.clear_pool()
+
+    stop_slow = threading.Event()
+    p = _SlowFake(lambda body, h: (stop_slow.wait(4.0), {"reply": "主服务超时。"})[1])
+    b = _SlowFake(lambda body, h: (time.sleep(0.02), {"reply": "并发结构化请求成功。"})[1])
+
+    orig_emit = polish.emit
+    monkeypatch.setattr(polish, "emit", lambda o: None)
+    monkeypatch.setattr(polish, "server_exit", lambda code=0: None)
+    srv_args = type("A", (), {"preload": False, "model_id": None, "idle": 60, "exit_after": 60, "parent": None, "priority": None})()
+    srv_th = threading.Thread(target=polish.cmd_serve, args=(srv_args,), daemon=True)
+    srv_th.start()
+    try:
+        deadline = time.time() + 3.0
+        while not polish.SERVE_FILE.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        assert polish.SERVE_FILE.exists()
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True,
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+
+        def call_one(i):
+            return polish._server_call({
+                "cmd": "structure", "text": "嗯并发结构化请求成功", "light": True,
+                "cloud": cfg, "local_fallback": False, "timeout": 3.0,
+            }, timeout=5.0)
+
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            results = list(ex.map(call_one, range(6)))
+        elapsed = time.perf_counter() - t0
+        assert all(r and r.get("ok") and not r.get("fell_back") and r.get("text") == "并发结构化请求成功。" for r in results), results
+        assert all(r.get("cloud_timing", {}).get("hedged") is True and r["cloud_timing"]["won"] == "fallback" for r in results)
+        assert elapsed < 2.0, f"6 concurrent hedged structure requests took too long ({elapsed:.2f} s)"
+    finally:
+        stop_slow.set()
+        polish._server_call({"cmd": "exit"}, timeout=2.0)
+        srv_th.join(timeout=3.0)
+        monkeypatch.setattr(polish, "emit", orig_emit)
+        C.clear_pool()
+        p.close(); b.close()
+
+
+def test_hedge_respects_explicit_structure_timeout_ms(tmp_path, monkeypatch):
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    # Unset -> CLOUD_STRUCTURE_TIMEOUT = 6.0 (local STRUCTURE_TIMEOUT remains 10.0)
+    assert polish._cloud_structure_timeout_s() == 6.0
+    assert polish.structure_timeout_s() == 10.0
+    # Explicit user structure_timeout_ms wins for both cloud and local
+    (tmp_path / "config.json").write_text(json.dumps({"record": {"dictation": {"structure_timeout_ms": 8500}}}), encoding="utf-8")
+    assert polish._cloud_structure_timeout_s() == 8.5
+    assert polish.structure_timeout_s() == 8.5

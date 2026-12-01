@@ -131,6 +131,7 @@ Across 204 historical cloud Structured takes:
 Mitigations implemented:
 - **Stage 5a (observability)**: per-call `cloud` timings (`service`, `prep_ms`, `connect_ms`, `ttfb_ms`, `body_ms`, `total_ms`, `reused`, `wait_ms`, `hedged`, `won`, `fallback_from`) persisted to `history.jsonl` (single object for one call, array for multi-call takes like Auto), `dictation_cloud_slow` logged to `CaptureLog` when `total_ms > 2000`, and `dictation_lab.py stats` aggregates cloud `ttfb_ms` / `total_ms` p50/p95/p99 and `reused` / `hedged` rates.
 - **Stage 5c (pre-warm TTL & key-up refresh)**: unused pooled sockets use a **12 s** TTL while used sockets keep **55 s** (`_warm_one` 60 % freshness check uses each entry's own TTL), and `DictationStream.finish()` fires a non-blocking `cloud_warm` at key-up in parallel with last-piece ASR.
+- **Stage 5b (parallel backup hedging + wall-clock deadline)**: implemented in `polish.cloud_polish()` behind a default-OFF switch (`record.dictation.cloud_hedge`, `CLOUD_HEDGE_DEFAULT = False`). Local fake-server tests verify 7 s primary delay completes `≤ 3.5 s` via backup, guard-refusal fallback, byte-by-byte trickle wall-clock enforcement, clean keep-alive pool isolation, and 6 concurrent `structure` calls without deadlock. Live 80-case Lab and backup-provider `structure_light` quality comparison are *not yet run* (`BLURT_POLISH_API_KEY` not set); switch stays OFF until backup passes within 2 pp of primary.
 
 ## 7. Mixed-English, spelled-out words, and evaluation harness (2026-12-01)
 

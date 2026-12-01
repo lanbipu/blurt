@@ -44,7 +44,7 @@ import re
 import socket
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as _futures_wait
 import time
 import unicodedata
 import urllib.request
@@ -2327,19 +2327,192 @@ def cloud_translate(text: str, target: str, cloud: dict, timeout: float | None =
 
 
 CLOUD_TIMEOUT = 4.0            # seconds for a Light window in the cloud (DeepSeek Flash: median 0.95 s, p90 2.1 s)
+CLOUD_STRUCTURE_TIMEOUT = 6.0  # seconds wall-clock base for cloud Structured when hedge switch is on (local stays 10 s)
 CLOUD_PER_CHAR = 0.006         # … and this much more a character of input (an 800-character take: 3.5 s)
+HEDGE_AFTER = 2.0              # seconds before launching backup in parallel (when cloud_hedge switch is on)
+HEDGE_PER_CHAR = 0.0015        # +1.5 ms/char so long takes (> 1300 chars) don't spuriously hedge
+CLOUD_BACKUP_MIN_TIMEOUT = 2.5 # minimum remaining wall-clock slice reserved for backup when total_limit allows
+CLOUD_HEDGE_DEFAULT = False    # default OFF until backup quality comparison passes with BLURT_POLISH_API_KEY
+CLOUD_HEDGE_WORKERS = 12       # dedicated pool (6 serve threads * primary+backup), lazily spawned
 
 
 _CLOUD_RETRY_CODES = {"cloud_timeout", "cloud_network", "cloud_rate_limited", "cloud_server", "cloud_empty", "cloud_auth"}
+_cloud_hedge_lock = threading.Lock()
+_cloud_hedge_exec: ThreadPoolExecutor | None = None
+
+
+def _cloud_hedge_pool() -> ThreadPoolExecutor:
+    global _cloud_hedge_exec
+    with _cloud_hedge_lock:
+        if _cloud_hedge_exec is None:
+            _cloud_hedge_exec = ThreadPoolExecutor(max_workers=CLOUD_HEDGE_WORKERS, thread_name_prefix="cloud-hedge")
+        return _cloud_hedge_exec
+
+
+def cloud_hedge_enabled(cloud: dict | None = None) -> bool:
+    """Whether Stage 5b (parallel backup hedging + 6 s wall-clock cloud structure timeout) is enabled.
+    Defaults to OFF (CLOUD_HEDGE_DEFAULT = False); when OFF, cloud_polish() behaves identically to before."""
+    if isinstance(cloud, dict) and isinstance(cloud.get("hedge"), bool):
+        return cloud["hedge"]
+    v = dictation_config().get("cloud_hedge")
+    if isinstance(v, bool):
+        return v
+    return CLOUD_HEDGE_DEFAULT
+
+
+def _cloud_structure_timeout_s() -> float:
+    """Cloud Structured base timeout when Stage 5b is on: explicit user structure_timeout_ms wins, else 6.0 s
+    (local STRUCTURE_TIMEOUT = 10.0 s is untouched)."""
+    try:
+        v = dictation_config().get("structure_timeout_ms")
+        if v:
+            return max(1.0, float(v) / 1000)
+    except (TypeError, ValueError):
+        pass
+    return CLOUD_STRUCTURE_TIMEOUT
+
+
+def _cloud_endpoint(cloud: dict) -> str:
+    import polish_cloud
+    try:
+        return polish_cloud.settings(cloud)["base_url"].rstrip("/").lower()
+    except polish_cloud.CloudError:
+        return str(cloud.get("base_url") or "").rstrip("/").lower()
+
+
+def _cloud_timeout_result(raw: str, context: dict | str | None, structured: bool,
+                          primary_service: str, model_label: str | None, ms: int, hedged: bool) -> dict:
+    res = {
+        "ok": True, "raw": raw, "text": raw, "polished": None, "fell_back": True,
+        "reason": "cloud_timeout", "error": "no answer in time", "terms": [], "cloud": True,
+        "context": bool(context_text(context) or (isinstance(context, dict) and
+                                                  (context.get("dictated") or context.get("recent")))),
+        "cloud_timing": {**_make_cloud_timing(primary_service, 0, None, ms), "hedged": hedged},
+        "ms": ms,
+    }
+    if model_label:
+        res["model"] = model_label
+    if structured:
+        res.update(structured=None, list=False)
+    return res
+
+
+def _cloud_polish_hedged(text: str, terms: list | None, context: dict | str | None, variant: str | None, cloud: dict,
+                         mode: str = "light", timeout: float | None = None) -> dict:
+    """Stage 5b: dedicated `cloud-hedge` pool, wall-clock total deadline (6 s + 6 ms/char for Structured, 4 s + 6 ms/char
+    for Light), and parallel backup after `HEDGE_AFTER = 2.0 s + 1.5 ms/char` (or immediately on primary retryable error).
+    First result that passes the guard wins; losing in-flight call finishes naturally so its keep-alive socket returns
+    cleanly to the pool without contaminating subsequent requests."""
+    import polish_cloud
+    t0 = time.perf_counter()
+    raw = (text or "").strip()
+    structured = mode in ("structure", "structure_light", "organize")
+    if len(units(raw)) <= 2:
+        res = {"ok": True, "raw": raw, "text": raw, "polished": None, "fell_back": False, "reason": "short", "terms": [],
+               "cloud": True, "context": bool(context_text(context) or (isinstance(context, dict) and
+                                                                        (context.get("dictated") or context.get("recent")))),
+               "ms": 0}
+        if structured:
+            res.update(structured=None, list=False)
+        return res
+
+    fallbacks = list((cloud or {}).get("fallbacks") or []) if isinstance(cloud, dict) else []
+    primary = {k: v for k, v in (cloud or {}).items() if k not in ("fallbacks", "hedge")} if isinstance(cloud, dict) else cloud
+    primary_ep = _cloud_endpoint(primary) if isinstance(primary, dict) else ""
+    primary_service = str(primary.get("provider") or "custom") if isinstance(primary, dict) else "custom"
+    model_label = None
+    try:
+        pcfg = polish_cloud.settings(primary)
+        primary_service = pcfg["provider"]
+        model_label = pcfg["provider"] + ":" + pcfg["model"]
+    except polish_cloud.CloudError:
+        pass
+
+    backup = next((fb for fb in fallbacks
+                   if isinstance(fb, dict) and _cloud_endpoint(fb) and _cloud_endpoint(fb) != primary_ep), None)
+
+    default_total = (_cloud_structure_timeout_s() if structured else CLOUD_TIMEOUT) + CLOUD_PER_CHAR * len(raw)
+    total_limit = min(timeout, default_total) if (timeout and timeout > 0) else default_total
+    deadline = t0 + total_limit
+    pool = _cloud_hedge_pool()
+    p_fut = pool.submit(_cloud_polish_one, text, terms, context, variant, primary, mode, total_limit)
+
+    if backup is None:
+        done, _ = _futures_wait({p_fut}, timeout=max(0.0, deadline - time.perf_counter()))
+        if p_fut in done:
+            return p_fut.result()
+        ms = int((time.perf_counter() - t0) * 1000)
+        return _cloud_timeout_result(raw, context, structured, primary_service, model_label, ms, hedged=False)
+
+    hedge_raw = HEDGE_AFTER + HEDGE_PER_CHAR * len(raw)
+    backup_min = min(CLOUD_BACKUP_MIN_TIMEOUT, total_limit * 0.5)
+    hedge_delay = min(hedge_raw, max(0.0, total_limit - backup_min))
+
+    wait1 = min(hedge_delay, max(0.0, deadline - time.perf_counter()))
+    done, _ = _futures_wait({p_fut}, timeout=wait1)
+    if p_fut in done:
+        p_res = p_fut.result()
+        if not p_res.get("fell_back") or p_res.get("reason") not in _CLOUD_RETRY_CODES:
+            return p_res
+        # Primary failed early with a retryable error -> launch backup immediately without waiting HEDGE_AFTER
+        rem = deadline - time.perf_counter()
+        if rem <= 0:
+            return {**p_res, "ms": int((time.perf_counter() - t0) * 1000)}
+        b_fut = pool.submit(_cloud_polish_one, text, terms, context, variant, backup, mode, rem)
+        done2, _ = _futures_wait({b_fut}, timeout=max(0.0, deadline - time.perf_counter()))
+        ms = int((time.perf_counter() - t0) * 1000)
+        if b_fut in done2:
+            b_res = b_fut.result()
+            if not b_res.get("fell_back"):
+                ct = {**(b_res.get("cloud_timing") or {}), "hedged": False, "fallback_from": primary_service}
+                return {**b_res, "cloud_fallback_from": p_res.get("reason"), "cloud_timing": ct, "ms": ms}
+        return {**p_res, "ms": ms}
+
+    # Primary still running past hedge_delay -> launch backup in parallel
+    rem = deadline - time.perf_counter()
+    if rem <= 0:
+        ms = int((time.perf_counter() - t0) * 1000)
+        return _cloud_timeout_result(raw, context, structured, primary_service, model_label, ms, hedged=False)
+    b_fut = pool.submit(_cloud_polish_one, text, terms, context, variant, backup, mode, rem)
+
+    pending = {p_fut, b_fut}
+    results: dict[str, dict] = {}
+    while pending:
+        rem = deadline - time.perf_counter()
+        if rem <= 0:
+            break
+        done, pending = _futures_wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
+        if not done:
+            break
+        for fut in done:
+            who = "primary" if fut is p_fut else "fallback"
+            ri = fut.result()
+            results[who] = ri
+            if not ri.get("fell_back"):
+                ms = int((time.perf_counter() - t0) * 1000)
+                ct = {**(ri.get("cloud_timing") or {}), "hedged": True, "won": who}
+                if who == "fallback":
+                    ct["fallback_from"] = primary_service
+                return {**ri, "cloud_timing": ct, "ms": ms}
+
+    ms = int((time.perf_counter() - t0) * 1000)
+    if "primary" in results:
+        pr = results["primary"]
+        ct = {**(pr.get("cloud_timing") or {}), "hedged": True}
+        return {**pr, "cloud_timing": ct, "ms": ms}
+    return _cloud_timeout_result(raw, context, structured, primary_service, model_label, ms, hedged=True)
 
 
 def cloud_polish(text: str, terms: list | None, context: dict | str | None, variant: str | None, cloud: dict,
                  mode: str = "light", timeout: float | None = None) -> dict:
     """The user's cloud model (polish_cloud), checked by the guard (cloud=True) → polish's usual answer; a failure is
     {"fell_back": True, "reason": "cloud_<code>"} — tries configured secondary cloud providers (`cloud["fallbacks"]`)
-    within a bounded shared fallback budget before the caller falls back to the local model."""
+    within a bounded shared fallback budget before the caller falls back to the local model. When `cloud_hedge_enabled`
+    is True (Stage 5b), uses the dedicated `cloud-hedge` pool with parallel backup and wall-clock deadlines."""
+    if cloud_hedge_enabled(cloud):
+        return _cloud_polish_hedged(text, terms, context, variant, cloud, mode, timeout)
     fallbacks = list((cloud or {}).get("fallbacks") or []) if isinstance(cloud, dict) else []
-    primary = {k: v for k, v in (cloud or {}).items() if k != "fallbacks"} if isinstance(cloud, dict) else cloud
+    primary = {k: v for k, v in (cloud or {}).items() if k not in ("fallbacks", "hedge")} if isinstance(cloud, dict) else cloud
     res = _cloud_polish_one(text, terms, context, variant, primary, mode, timeout)
     if not res.get("fell_back") or res.get("reason") not in _CLOUD_RETRY_CODES or not fallbacks:
         return res
