@@ -111,6 +111,22 @@ final class DictationHistoryTests: XCTestCase {
         XCTAssertEqual(backAuto.cloud?.last?.fallbackFrom, "deepseek")
     }
 
+    func testScreenFieldSurvivesRoundTripAndPrune() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dh-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let h = DictationHistory(url: dir.appendingPathComponent("history.jsonl"))
+        var e = entry("d-s", "hello", Date().timeIntervalSince1970)
+        e.screen = "Squirrel.app | zsh prompt"
+        h.append(e)
+        XCTAssertEqual(e.json["screen"] as? String, "Squirrel.app | zsh prompt")
+        XCTAssertEqual(h.prune(days: 30), 0)
+        let back = try XCTUnwrap(h.load().first)
+        XCTAssertEqual(back.screen, "Squirrel.app | zsh prompt")
+        XCTAssertNil(back.context)
+        // Older entries without "screen" read as nil
+        XCTAssertNil(entry("d-old", "hi", 1).screen)
+    }
+
     /// v0.9 dogfood: Undo of a delete brought back a row without its recording (Retry and Add to Lab gone). The
     /// recording now waits aside until Undo is unlikely.
     func testADeletedRecordingComesBackWithUndoAndGoesLater() throws {

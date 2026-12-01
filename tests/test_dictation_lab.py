@@ -735,3 +735,31 @@ def test_review_fixes_html_escape_mixed_tz_stats_and_explicit_protocol(home):
         ], "jobs": {"polish": {"service": "myproxy", "model": "claude-haiku"}}}}
     }), encoding="utf-8")
     assert L._cloud_v2_config()["protocol"] == "anthropic"
+
+
+def test_case_from_history_carries_screen_without_changing_included_rule(home):
+    hd = home / "dictation"
+    (hd / "audio").mkdir(exist_ok=True)
+    wav = tone(hd / "audio" / "d-term.wav", 1.0)
+    e = {"id": "d-term", "duration": 1.0, "app": "Ghostty", "bundle": "com.mitchellh.ghostty",
+         "raw": "check squirrel", "text": "Check squirrel.", "audio": "audio/d-term.wav",
+         "context": "secret debug context", "screen": "Squirrel.app terminal tail"}
+    c, got_wav = L.case_from_history(e, "c-term")
+    assert got_wav == wav
+    assert c["context"] == {"included": False, "screen": "Squirrel.app terminal tail"}
+    assert "secret" not in json.dumps(c, ensure_ascii=False)
+    assert L.validate(c) == []
+    # Stage 4a: included rule unchanged — screen is neither sent to ASR/polish nor exported
+    assert L.context_payload(c) is None
+    assert "context" not in L.manifest_row(c, include_context=True)
+    # Without screen, context stays {"included": False}
+    c_plain, _ = L.case_from_history({"id": "d-plain", "raw": "hi", "text": "hi"}, "c-plain")
+    assert c_plain["context"] == {"included": False}
+    # Stage 4a replay: FakePipeline receives neither screen in ASR before/hint nor in polish context
+    fake = FakePipeline({1.0: "check squirrel"}, polish=lambda _t: "Check squirrel.")
+    cfg = {**L.parse_spec("mode=whole,context=on"), "polish": True, "vocab": False}
+    L.run_case(c, cfg, fake, wav=wav)
+    asr_calls = [x for x in fake.calls if "secs" in x]
+    pol_calls = [x for x in fake.calls if "polish" in x]
+    assert asr_calls and all(x["before"] == "" and x["hint"] == "" for x in asr_calls)
+    assert pol_calls and all(x["context"] is None for x in pol_calls)

@@ -560,6 +560,8 @@ scratch servers, the 43 references): 1.7B 3.21 %, 0.6B 3.82 % — the prototype'
 `rehear_window_s` = 10 the same code gives the old 3.65 / 4.76 %. (The latencies above are the study's; the re-runs ran
 four at a time and their timings aren't comparable.)
 
+- **30 s hard cap tested, not adopted (2026-12-01)**: `transcribe.py` already splits windows via `group_chunks(max_len=30, max_gap=1.0)` on VAD boundaries, so `mlx-qwen3-asr`'s `MAX_CHUNK_SECONDS` does not fire on rehear windows. Replaying all 32 labeled Lab cases > 30 s (Qwen3-ASR 1.7B pure ASR) with a 30 s hard cap changed 31/32 windowings and worsened WER (30.76 % → 30.98 %; excluding 1 echo outlier 23.39 % → 24.12 %; 9 better / 14 worse; windows 201 → 254, un-reheard single-piece windows 27 → 35), and adding `max_gap=3` regressed further (30.95 % / 31.06 %). Capping in `finish()` would also create an extra non-`last` window at key-up outside `skipGiantKeyUp` and `keyUpCap` stall guards. See `dictation-eval-2026-12.md` §7.3.
+
 ### Cloud recognition: the whole take at key-up (2026-10-31)
 
 The 2026-10-31 eval (dictation-eval-2026-10-31.md §4.1) replayed the app's cloud path — Qwen3-ASR Flash on Model Studio
@@ -2088,6 +2090,14 @@ stores only `context_used`; the text itself only with `keep_audio` (on unless tu
 - A streamed dictation's pieces get the polished text so far appended to "before the cursor".
 - The speech model gets the last 300 characters before the cursor too (§Field context), and is read for it with
   polish off as well (before 2026-10-31 the field was read only when polish was on).
+- (2026-12-01, Stage 4a) Terminals whose `AXSelectedTextRange` does not locate the cursor inside `AXValue`
+  (`DictationTerminalTail.usesTail`: terminal bundle via `DictationAppCategory.isTerminal` and `(0, 0)` or `length > 0`,
+  as in Ghostty) clear `before`, `after`, and `selection` (stopping top-of-scrollback `"Last login…"` from reaching
+  polish) and store the cleaned screen bottom (`DictationTerminalTail.tail`: last 6,000 UTF-16 code units aligned to
+  composed character boundaries, cleaned via `DictationContextSanitizer.clean`, capped to 500 characters; never reading
+  `AXVisibleCharacterRange`) in `DictationContext.screen`. In Stage 4a, `screen` is **record-only**: omitted from
+  `payload`, `asrBefore`, `hint`, and `debugText`, and never sent to any cloud service. Terminal.app (`location > 0 &&
+  length == 0`) keeps normal cursor slicing. `dictation_context` and `dictation context` log only `"screen"` char count.
 
 ### Field context (2026-10-31)
 
@@ -2123,6 +2133,15 @@ in it go first). Given the text itself as context, a model that takes free text 
   heard); the history keeps the field's text only with `keep_audio`, as before. Cost: a few dozen prefill tokens, no
   measurable latency.
 - **The Lab** replays it: `context=on` (the default) sends a case's kept `before` (`dictation_lab.asr_before`).
+- **Ghostty AX behavior & terminal tail (2026-12-01)**: verified on Ghostty 1.4.0 and upstream source — with no
+  selection `AXSelectedTextRange = (0, 0)` (old slicing read top-of-scrollback as `after`, leaving `before_len = 0` on
+  18/18 Ghostty takes); `AXVisibleCharacterRange` is always `(0, totalCharacters)` counted in Swift `Character` rather
+  than UTF-16 (truncates tails with emoji — never used); with a selection `location` is a viewport cell offset
+  (`y * cols + x`), unrelated to `AXValue` UTF-16 indices. Stage 4a records `screen` to `history.jsonl` (only with
+  `keep_audio`) and carries it into `dictation_lab.py` `case_from_history` (`context.screen`, leaving `context.included`
+  unchanged) without feeding ASR or polish yet; Stage 4b will run offline A/B (none vs 300-char tail vs
+  `DictationTerminalTail.words`) once ≥ 30 real takes with `screen` accumulate. `screen` is never sent to cloud polish
+  or cloud ASR.
 
 ## Auto-learn
 
@@ -2608,7 +2627,10 @@ mainland China). Until then dictation types the raw transcript. `mlx-lm` is adde
   unspoken-terms guard), `windows[].second`, `cloud` (per-call cloud polish timings: `{service, prep_ms, connect_ms,
   ttfb_ms, body_ms, total_ms, reused, wait_ms, hedged, won?, fallback_from?}`, stored as an object for one call and an
   array when a take makes multiple calls such as Auto style; numbers, booleans and service names only — never text or
-  keys), and (only when `keep_audio` is on) `pieces[].asr_req` /
+  keys), `screen` (Stage 4a sanitized terminal screen tail; kept only with `keep_audio` when non-empty — not blocked
+  by `context_used == false`, stored separately from `context` so `|` in terminal output never breaks
+  `title — before|after` parsing, stripped alongside `context` by `feedback.py --no-context`, and never sent to cloud
+  services), and (only when `keep_audio` is on) `pieces[].asr_req` /
   `windows[].asr_req` (compact ASR request diagnostics: `language`, `app`, `vocab_count`, `vocab_head`, lengths of
   `prior`/`hint`/`before`, `echo`, `context_dump`, `terms`).
 

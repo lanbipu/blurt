@@ -1371,7 +1371,7 @@ final class Dictation {
             self.context = c
             self.stream?.setContext(c)          // the pieces polished from now on see it
             emit(["event": "dictation_context", "id": self.entryID, "found": c != nil, "before": c?.before.count ?? 0,
-                  "after": c?.after.count ?? 0, "title": !(c?.title.isEmpty ?? true)])
+                  "after": c?.after.count ?? 0, "screen": c?.screen.count ?? 0, "title": !(c?.title.isEmpty ?? true)])
         }
         if DictationInsert.testMode { return done(DictationContext.capture()) }
         DispatchQueue.global(qos: .userInitiated).async {

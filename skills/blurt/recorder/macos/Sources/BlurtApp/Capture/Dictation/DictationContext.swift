@@ -20,15 +20,17 @@ final class DictationField {
     private let element: AXUIElement?
     private weak var textView: NSTextView?
     let app: String?
+    let bundle: String?
     let pid: pid_t?
 
-    private init(element: AXUIElement?, textView: NSTextView?, app: String?, pid: pid_t?) {
-        self.element = element; self.textView = textView; self.app = app; self.pid = pid
+    private init(element: AXUIElement?, textView: NSTextView?, app: String?, bundle: String?, pid: pid_t?) {
+        self.element = element; self.textView = textView; self.app = app; self.bundle = bundle; self.pid = pid
     }
 
     /// One of our own text views (a paste's landing check reads it).
     static func of(_ tv: NSTextView) -> DictationField {
-        DictationField(element: nil, textView: tv, app: "Blurt", pid: ProcessInfo.processInfo.processIdentifier)
+        DictationField(element: nil, textView: tv, app: "Blurt", bundle: Bundle.main.bundleIdentifier,
+                       pid: ProcessInfo.processInfo.processIdentifier)
     }
 
     /// The field with the keyboard focus now, or nil (none, no Accessibility, a password field, an element without
@@ -36,7 +38,8 @@ final class DictationField {
     static func focused() -> DictationField? {
         if DictationInsert.testMode {
             guard let tv = DictationTestPad.textView else { return nil }
-            return DictationField(element: nil, textView: tv, app: "Blurt", pid: ProcessInfo.processInfo.processIdentifier)
+            return DictationField(element: nil, textView: tv, app: "Blurt", bundle: Bundle.main.bundleIdentifier,
+                                  pid: ProcessInfo.processInfo.processIdentifier)
         }
         guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
         let sys = AXUIElementCreateSystemWide()
@@ -50,8 +53,8 @@ final class DictationField {
         guard AXUIElementGetPid(el, &pid) == .success, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
         let role = string(el, kAXRoleAttribute), sub = string(el, kAXSubroleAttribute)
         if role == "AXSecureTextField" || sub == "AXSecureTextField" { return nil }
-        let app = NSRunningApplication(processIdentifier: pid)?.localizedName
-        return DictationField(element: el, textView: nil, app: app, pid: pid)
+        let running = NSRunningApplication(processIdentifier: pid)
+        return DictationField(element: el, textView: nil, app: running?.localizedName, bundle: running?.bundleIdentifier, pid: pid)
     }
 
     /// Electron apps (Claude, Slack, VS Code, Notion, Obsidian…) build their Accessibility tree only once a client asks
@@ -176,9 +179,9 @@ final class DictationField {
 /// The text around the cursor when the dictation started: polish's spelling hints, and the speech model's context.
 struct DictationContext {
     static let chars = 500
-    var before = "", after = "", selection = "", title = "", app = ""
+    var before = "", after = "", selection = "", screen = "", title = "", app = ""
 
-    var isEmpty: Bool { before.isEmpty && after.isEmpty && selection.isEmpty && title.isEmpty && app.isEmpty }
+    var isEmpty: Bool { before.isEmpty && after.isEmpty && selection.isEmpty && screen.isEmpty && title.isEmpty && app.isEmpty }
     var payload: [String: Any] {
         ["before": DictationContextSanitizer.clean(before),
          "after": DictationContextSanitizer.clean(after),
@@ -204,6 +207,25 @@ struct DictationContext {
     /// for the history, only with keep_audio (the Lab, feedback reports)
     var debugText: String { "\(title) — \(before)|\(selection.isEmpty ? "" : "[\(selection)]")\(after)" }
 
+    /// Splits a field's full text and selection into before/selection/after, or into `screen` (cleaned terminal tail)
+    /// when a terminal does not expose a usable cursor offset in `AXValue` (Stage 4a: recorded only, never in
+    /// `payload`, `asrBefore`, `hint`, or `debugText`).
+    mutating func populate(text: String, selection sel: NSRange, bundle: String?) {
+        if DictationTerminalTail.usesTail(isTerminal: DictationAppCategory.isTerminal(bundle: bundle), selection: sel) {
+            before = ""
+            after = ""
+            selection = ""
+            screen = DictationTerminalTail.tail(text)
+        } else {
+            let ns = text as NSString
+            let lo = min(max(0, sel.location), ns.length), hi = min(ns.length, lo + max(0, sel.length))
+            before = ns.substring(with: NSRange(location: max(0, lo - DictationContext.chars), length: lo - max(0, lo - DictationContext.chars)))
+            selection = String(ns.substring(with: NSRange(location: lo, length: hi - lo)).prefix(DictationContext.chars))
+            after = ns.substring(with: NSRange(location: hi, length: min(DictationContext.chars, ns.length - hi)))
+            screen = ""
+        }
+    }
+
     static func capture() -> DictationContext? {
         var field = DictationField.focused()
         // an Electron app asked for its tree a moment ago (the key-down): the first time, it can take a few hundred ms
@@ -217,11 +239,7 @@ struct DictationContext {
         c.app = f.app ?? ""
         c.title = f.windowTitle ?? ""
         if let (text, sel) = f.read() {
-            let ns = text as NSString
-            let lo = min(max(0, sel.location), ns.length), hi = min(ns.length, lo + max(0, sel.length))
-            c.before = ns.substring(with: NSRange(location: max(0, lo - chars), length: lo - max(0, lo - chars)))
-            c.selection = String(ns.substring(with: NSRange(location: lo, length: hi - lo)).prefix(chars))
-            c.after = ns.substring(with: NSRange(location: hi, length: min(chars, ns.length - hi)))
+            c.populate(text: text, selection: sel, bundle: f.bundle)
         }
         return c.isEmpty ? nil : c
     }

@@ -572,6 +572,7 @@ extension Dictation {
             // "Don't keep" (retention 0): no entry, so no recording either
             let keep = (Dictation.keepAudio && Dictation.retentionDays > 0) || labKeep
             if !keep { try? FileManager.default.removeItem(at: take.wav) }
+            let screenText = take.context?.screen ?? ""
             var entry = DictationEntry(id: id, time: take.started, app: AppNames.name(for: bundle, running: app),
                                        bundle: bundle, duration: take.duration, raw: r.asrText, polished: r.polished, text: text,
                                        model: r.model, fellBack: r.fellBack, reason: r.reason,
@@ -581,6 +582,9 @@ extension Dictation {
                                        context: Dictation.keepAudio && r.contextUsed ? take.context?.debugText : nil,
                                        timing: timing.filter { DictationEntry.timingKeys.contains($0.key) },
                                        repaired: r.repaired.isEmpty ? nil : r.repaired, fitted: fitted.isEmpty ? nil : fitted)
+            if Dictation.keepAudio && (r.contextUsed || !screenText.isEmpty) && !screenText.isEmpty {
+                entry.screen = screenText
+            }
             entry.style = styleRecord
             entry.fellBackParts = r.fellBackParts
             entry.translate = r.translation

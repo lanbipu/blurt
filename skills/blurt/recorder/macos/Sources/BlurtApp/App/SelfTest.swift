@@ -48,6 +48,7 @@ func runSelfTest(_ args: [String]) -> Never {
     entryA.cloudError = "timeout"
     entryA.polishPath = "cloud_structure_light"
     entryA.unspoken = ["Claude"]
+    entryA.screen = "Squirrel.app | zsh prompt"
     let ct1 = DictationCloudTiming(service: "deepseek", prepMS: 2, connectMS: 0, ttfbMS: 80, bodyMS: 420,
                                    totalMS: 500, reused: true, waitMS: 3, hedged: false)
     let ct2 = DictationCloudTiming(service: "dashscope", prepMS: 1, connectMS: 20, ttfbMS: 120, bodyMS: 500,
@@ -76,7 +77,8 @@ func runSelfTest(_ args: [String]) -> Never {
           && backA?.unspoken == ["Claude"] && backA?.windows?.first?.cloudError == "timeout"
           && backA?.windows?.first?.second == "hello"
           && (entryA.json["cloud"] is [String: Any]) && (entryC.json["cloud"] is [[String: Any]])
-          && backA?.cloud == [ct1] && backC?.cloud == [ct1, ct2], after.map(\.id))
+          && backA?.cloud == [ct1] && backC?.cloud == [ct1, ct2]
+          && backA?.screen == "Squirrel.app | zsh prompt" && backC?.screen == nil, after.map(\.id))
     try? FileManager.default.removeItem(at: hist.url.deletingLastPathComponent())
 
     // Dictation's listener: a tap made before Input Monitoring is made again once it is granted; Accessibility alone → monitor
@@ -102,6 +104,53 @@ func runSelfTest(_ args: [String]) -> Never {
     check("dictation_context_clean",
           DictationContextSanitizer.clean("────────────────────── ❯ ") == ""
           && DictationContextSanitizer.clean("⠋ Claude Code — \u{001B}[32mok\u{001B}[0m ██") == "Claude Code — ok")
+    // Stage 4a: terminal tail extraction (record-only, never in payload/asrBefore/hint/debugText)
+    let termTop = "Last login: Mon Dec 1\n" + String(repeating: "old scrollback\n", count: 450)
+    let termBottom = "╭────╮\n│ \u{001B}[32m⠋\u{001B}[0m Squirrel.app ██ │\n╰────╯\nprompt_tail" + String(repeating: "\n   \n", count: 60)
+    let termTail = DictationTerminalTail.tail(termTop + termBottom)
+    let emojiSample = "top " + String(repeating: "a", count: 20) + "🚀 mid 👨‍👩‍👧‍👦 end_tok"
+    let emojiNS = emojiSample as NSString
+    let emojiTail1 = DictationTerminalTail.tail(emojiSample, raw: emojiNS.length - (emojiNS.range(of: "🚀").location + 1), chars: 500)
+    let emojiTail2 = DictationTerminalTail.tail(emojiSample, raw: emojiNS.length - (emojiNS.range(of: "👨‍👩‍👧‍👦").location + 4), chars: 500)
+    let wordsOut = DictationTerminalTail.words(
+        "cd a alpha beta alpha Squirrel.app C++ sk-1234567890abcdef1234567890 01234567890123456789abcdef DictationContextSanitizer",
+        limit: 300
+    )
+    let wordsCap = DictationTerminalTail.words("first second third fourth fifth", limit: 12)
+    var ghosttyCtx = DictationContext()
+    ghosttyCtx.app = "Ghostty"
+    ghosttyCtx.title = "zsh"
+    ghosttyCtx.populate(text: termTop + termBottom, selection: NSRange(location: 0, length: 0), bundle: "com.mitchellh.ghostty")
+    var ghosttySelCtx = DictationContext()
+    ghosttySelCtx.populate(text: termTop + termBottom, selection: NSRange(location: 10, length: 6), bundle: "com.mitchellh.ghostty")
+    var termAppCtx = DictationContext()
+    termAppCtx.populate(text: "hello world cursor", selection: NSRange(location: 6, length: 0), bundle: "com.apple.Terminal")
+    var notesCtx = DictationContext()
+    notesCtx.populate(text: "notes text", selection: NSRange(location: 0, length: 0), bundle: "com.apple.Notes")
+    var screenOnlyCtx = DictationContext()
+    screenOnlyCtx.screen = "tail"
+    check("dictation_terminal_tail",
+          DictationTerminalTail.usesTail(isTerminal: true, selection: NSRange(location: 0, length: 0))
+          && DictationTerminalTail.usesTail(isTerminal: true, selection: NSRange(location: 42, length: 8))
+          && !DictationTerminalTail.usesTail(isTerminal: true, selection: NSRange(location: 120, length: 0))
+          && !DictationTerminalTail.usesTail(isTerminal: false, selection: NSRange(location: 0, length: 0))
+          && !DictationTerminalTail.usesTail(isTerminal: false, selection: NSRange(location: 10, length: 5))
+          && !termTail.contains("Last login") && termTail.contains("Squirrel.app") && termTail.contains("prompt_tail")
+          && !termTail.contains("╭") && termTail.count <= 500
+          && DictationTerminalTail.tail("──────────\n   \n⠋⠙") == ""
+          && emojiTail1.contains("🚀") && emojiTail1.contains("end_tok") && !emojiTail1.contains("\u{FFFD}")
+          && emojiTail2.contains("👨") && emojiTail2.contains("👦") && emojiTail2.contains("end_tok") && !emojiTail2.contains("\u{FFFD}")
+          && wordsOut == "beta alpha Squirrel.app C++ DictationContextSanitizer"
+          && wordsCap == "fourth fifth"
+          && ghosttyCtx.before.isEmpty && ghosttyCtx.after.isEmpty && ghosttyCtx.selection.isEmpty
+          && ghosttyCtx.screen.contains("Squirrel.app")
+          && ghosttyCtx.payload["screen"] == nil && (ghosttyCtx.payload["after"] as? String) == ""
+          && ghosttyCtx.asrBefore.isEmpty && !ghosttyCtx.hint.contains("Squirrel") && !ghosttyCtx.debugText.contains("Squirrel")
+          && ghosttySelCtx.before.isEmpty && ghosttySelCtx.after.isEmpty && ghosttySelCtx.selection.isEmpty
+          && ghosttySelCtx.screen.contains("Squirrel.app")
+          && termAppCtx.before == "hello " && termAppCtx.after == "world cursor" && termAppCtx.screen.isEmpty
+          && notesCtx.before.isEmpty && notesCtx.after == "notes text" && notesCtx.screen.isEmpty
+          && !screenOnlyCtx.isEmpty)
     let sm2a = DictationSpeechModels(["selected": "qwen3-asr-1.7b-mlx", "recommended": "qwen3-asr-1.7b-mlx",
                                       "ready": true, "models": [
                                           ["id": "qwen3-asr-1.7b-mlx", "installed": true],

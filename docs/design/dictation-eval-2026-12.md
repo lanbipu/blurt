@@ -149,3 +149,29 @@ Mitigations implemented:
   - `repair(numbers_only=True)`: **0 / 800** changes.
   - `unspoken_terms`: **0 / 800** changes (`polish_unspoken_terms.jsonl` 31/31 pass).
   - `repair()` (full local): **14 / 800** changes — all 14 contained spelled-out letter sequences (`M D`, `A N T I`, `U E`, `A P P`/`P A S T E`, `P T`, `O K`, `S U R G E`, `G B`, `C G`, `A G Y`, `V P`, `U I`, `N I K I`, `A I`), eliminating false spelled-word rollbacks (`UE`, `APP`, `Paste`, `PT`, `OK`, `Surge`, `479GB`, `AGY`, `VP`, `UI`, `NIKI`); **0 / 786** non-spelled takes changed.
+
+### 7.3 Rehear 30 s hard cap (not adopted) & Ghostty terminal-tail context (Stage 4a)
+
+#### 30 s rehear hard cap — evaluated and rejected
+`transcribe.py`'s `group_chunks(max_len=30, max_gap=1.0)` already splits rehear windows along VAD pauses before calling `mlx-qwen3-asr`, so `MAX_CHUNK_SECONDS` does not trigger. Across all 32 labeled Lab cases > 30 s (Qwen3-ASR 1.7B pure ASR, 1 run each; 31/32 windowings changed):
+
+| Configuration | WER | WER (excl. 1 echo outlier) | CER | Terms | Better / worse vs baseline |
+|---|---:|---:|---:|---:|---:|
+| Shipped baseline | **30.76%** | **23.39%** | 28.96% | 22 / 38 | — |
+| 30 s hard cap | 30.98% | 24.12% | 28.81% | 24 / 38 | 9 / 14 |
+| Baseline + `max_gap=3` | 30.95% | 23.59% | 29.21% | 20 / 38 | 2 / 4 |
+| 30 s hard cap + `max_gap=3` | 31.06% | 24.19% | 28.89% | 23 / 38 | 9 / 15 |
+
+Window count rose 201 → 254 (mean length 27.9 → 22.1 s, un-reheard single-piece windows 27 → 35), and capping inside `finish()` would create an extra non-`last` window at key-up outside `skipGiantKeyUp` / `keyUpCap` protection. Decision: **not adopted**.
+
+#### Real Ghostty tail context probe & Stage 4a (record-only)
+Re-testing real Ghostty bottom-tail text (not hand-written answer sentences) on the two reference mixed-English takes showed partial help on ordinary English words (`Spotlight`, `Squirrel` with extracted Latin words) while spelled-out letter sequences still require polish:
+
+| `before` context | W0 `Squirrel` | W0 `行首` | W1 `Spotlight` | 11:31 `Squirrel` |
+|---|---|---|---|---|
+| None | ✗ | ✗ Hangul | ✗ | ✗ |
+| Neutral sentence (no target words) | ✗ | ✗ Hangul | ✓ | not run |
+| Real Ghostty 300-char tail (contains `Squirrel.app`) | ✗ | ✗ `行楼` | ✓ | ✗ |
+| Latin word list extracted from real tail | ✗ | ✗ `行楼` | ✓ | ✓ |
+
+Stage 4a ships `BlurtCore/DictationTerminalTail.swift` (`usesTail`, `tail`, `words`) and persists `screen` to `history.jsonl` (only with `keep_audio`, stripped by `feedback.py --no-context`, carried into `dictation_lab.py` `case_from_history` without changing `context.included`) while clearing top-of-scrollback `before`/`after`/`selection` on Ghostty. `screen` is **not** passed to ASR or polish yet; Stage 4b offline A/B waits for ≥ 30 real takes with `screen`.

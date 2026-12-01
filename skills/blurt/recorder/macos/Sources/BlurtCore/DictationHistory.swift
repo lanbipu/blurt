@@ -58,6 +58,9 @@ public struct DictationEntry: Identifiable, Hashable {
     /// that text itself — kept only when record.dictation.keep_audio is on (the default), as long as the entry
     /// (record.dictation.retention_days, 30)
     public var context: String?
+    /// sanitized terminal screen tail (Stage 4a, kept only with keep_audio, separate from `context` so `|` in terminal
+    /// output cannot corrupt `title — before|after`; never sent to cloud services)
+    public var screen: String?
     /// per-stage times (ms): asr_ms, polish_ms, load_ms (model loads waited for), total_ms (key-up → paste), segments
     /// (pieces transcribed while talking); nil in older entries
     public var timing: [String: Int]?
@@ -129,6 +132,7 @@ public struct DictationEntry: Identifiable, Hashable {
         if let t = termsApplied { o["terms_applied"] = t }
         if let c = contextUsed { o["context_used"] = c }
         if let c = context { o["context"] = c }
+        if let s = screen, !s.isEmpty { o["screen"] = s }
         for (k, v) in timing ?? [:] where DictationEntry.timingKeys.contains(k) { o[k] = v }
         if let r = repaired, !r.isEmpty { o["repaired"] = r }
         if let f = fitted, !f.isEmpty { o["fitted"] = f }
@@ -168,6 +172,7 @@ public struct DictationEntry: Identifiable, Hashable {
         termsApplied = o["terms_applied"] as? [String]
         contextUsed = o["context_used"] as? Bool
         context = o["context"] as? String
+        screen = o["screen"] as? String
         var t: [String: Int] = [:]
         for k in DictationEntry.timingKeys { if let v = o[k] as? Int { t[k] = v } }
         timing = t.isEmpty ? nil : t

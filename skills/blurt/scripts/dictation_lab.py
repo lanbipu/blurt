@@ -1633,6 +1633,8 @@ def case_from_history(e: dict, cid: str) -> tuple[dict, Path | None]:
                  "language": e.get("language"), "asr_model": e.get("asr_model"), "polish_model": e.get("model"),
                  "tags": e.get("asr_tags") or [], **tag_summary(e.get("asr_tags") or [])}
     c["reference"] = e.get("corrected") or e.get("text") or None    # a starting point for the ground truth
+    if isinstance(e.get("screen"), str) and e["screen"]:
+        c["context"]["screen"] = e["screen"]
     return c, wav if has_audio else None
 
 
@@ -1715,8 +1717,14 @@ def import_feedback(d: Path, rid: str | None = None) -> dict:
         c["device"], c["app_version"] = report.get("device") or {}, version
         c["feedback"] = {"report": rid, "platform": report.get("platform"), "created": report.get("created"),
                          "context_included": bool(report.get("context_included")), "models": report.get("models")}
-        if report.get("context_included") and isinstance(e.get("context"), str) and e["context"]:
-            c["context"] = {"included": True, **_context_from_debug(e["context"])}
+        if report.get("context_included"):
+            ctx = _context_from_debug(e["context"]) if isinstance(e.get("context"), str) and e["context"] else {}
+            if isinstance(e.get("screen"), str) and e["screen"]:
+                ctx["screen"] = e["screen"]
+            if ctx:
+                c["context"] = {"included": True, **ctx}
+        else:
+            c["context"] = {"included": False}
         cd = case_path(cid)
         cd.mkdir(parents=True)
         wav = _feedback_audio(d, t.get("audio"))

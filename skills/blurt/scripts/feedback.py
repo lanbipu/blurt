@@ -108,8 +108,8 @@ def history_lines(ids: list[str], context: bool) -> list[str]:
                 continue
         elif o.get("id") not in want:
             continue
-        if not context and "context" in o:
-            o = {k: v for k, v in o.items() if k != "context"}
+        if not context and ("context" in o or "screen" in o):
+            o = {k: v for k, v in o.items() if k not in ("context", "screen")}
             ln = json.dumps(o, ensure_ascii=False, sort_keys=True)
         out.append(ln)
     return out
@@ -280,7 +280,7 @@ def build(ids: list[str], context: bool, out: Path, app_version: str, app_build:
                 own = [ln for ln in lines if e["id"] in ln]
                 rows.append({"id": e["id"], "t": e.get("t"), "app": e.get("app"), "duration": e.get("duration"),
                              "text": (e.get("text") or "")[:80], "has_audio": bool(wav),
-                             "has_context": bool(context and e.get("context")),
+                             "has_context": bool(context and (e.get("context") or e.get("screen"))),
                              "bytes": (sent.stat().st_size if sent else 0) + sum(len(ln.encode()) + 1 for ln in own)})
             report = {"schema": SCHEMA, "created": now_iso(), "platform": platform_name(),
                       "app": {"version": app_version, "build": app_build}, "device": dev, "dictation": settings,
