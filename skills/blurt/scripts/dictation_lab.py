@@ -23,6 +23,10 @@ configurations and run them all again after a change (a regression run). Everyth
                                                       each heard again in one pass (default mode=whole,polish=off)
                                                       beside what was typed, with flags (fell_back, heard_differently,
                                                       seam_marks, spelled_letters, numeral_format) for a reviewer
+  dictation_lab.py stats [--since ISO]                history summary: polish path shares, latency percentiles,
+                                                      filler residue, enumeration→list rate, paragraphing rate,
+                                                      pause-period artifacts, second transcript coverage and unspoken
+                                                      term counts
   dictation_lab.py delete ID…                         remove cases (their folder: audio, case.json, runs)
   dictation_lab.py score --ref T --hyp T [--terms A,B]   metrics + the diff (CJK by character, Latin by word)
   dictation_lab.py configs                            the ASR / polish models there are, and the presets
@@ -67,6 +71,7 @@ Storage: $BLURT_HOME/dictation/lab/cases/<id>/ {audio.wav, case.json, runs.jsonl
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
@@ -479,6 +484,45 @@ def settings() -> dict:
     return d if isinstance(d, dict) else {}
 
 
+def _cloud_v2_config() -> dict | None:
+    """Resolve the active cloud polish service from v2 `record.cloud` (CloudServices.swift), or None when set to
+    local / absent."""
+    cloud = (global_config().get("record") or {}).get("cloud")
+    if not isinstance(cloud, dict):
+        return None
+    services = [s for s in (cloud.get("services") or []) if isinstance(s, dict) and s.get("id")]
+    if not services:
+        return None
+    job = (cloud.get("jobs") or {}).get("polish")
+    if job == "local":
+        return None
+    svc = None
+    model = ""
+    if isinstance(job, dict) and job.get("service"):
+        svc = next((s for s in services if s.get("id") == job["service"]), None)
+        model = str(job.get("model") or "")
+    else:
+        for pref in ("deepseek", "dashscope"):
+            svc = next((s for s in services if s.get("preset") == pref or s.get("id") == pref), None)
+            if svc:
+                break
+        svc = svc or services[0]
+    if not svc:
+        return None
+    preset = str(svc.get("preset") or svc.get("id") or "")
+    base_url = str(svc.get("base_url") or "")
+    if not base_url and preset == "dashscope" and svc.get("region") == "global":
+        base_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    proto = str(svc.get("protocol") or ("anthropic" if "anthropic" in preset else ""))
+    return {"provider": preset, "service_id": svc.get("id"), "base_url": base_url, "model": model, "protocol": proto}
+
+
+def _cloud_configured() -> bool:
+    if isinstance((global_config().get("record") or {}).get("cloud"), dict):
+        return _cloud_v2_config() is not None
+    return bool((settings().get("cloud_polish") or {}).get("on"))
+
+
 def parse_spec(spec: str | dict | None) -> dict:
     """SPEC → {"label", "asr", "polish" (bool), "polish_model", "vocab", "context", "mode", "language"}; None values
     mean "as the app is set" (resolved by the servers: dictation's model, the selected polish model)."""
@@ -503,7 +547,7 @@ def parse_spec(spec: str | dict | None) -> dict:
            "context": s.get("context", True) is not False, "mode": "pieces", "language": None, "style": None,
            "category": None, "rehear": s.get("rehear", True) is not False,
            # "current" polishes as the app does: in the cloud when it is on and the key came along (--key-stdin)
-           "cloud": bool((s.get("cloud_polish") or {}).get("on")) and bool(os.environ.get("BLURT_POLISH_API_KEY")),
+           "cloud": _cloud_configured() and bool(os.environ.get("BLURT_POLISH_API_KEY")),
            # cloud polish gets macOS's transcript of the same audio as "Also heard" (the app: wherever macOS's
            # recogniser runs, docs/design/dictation.md §Second transcript); second=off replays it without
            "second": True}
@@ -521,16 +565,27 @@ def parse_spec(spec: str | dict | None) -> dict:
         elif k in ("vocab", "context", "rehear", "cloud"):
             cfg[k] = onoff(v)
         elif k == "second":
-            cfg["second"] = str(v).lower() in ("apple", "on", "1", "true", "yes") if not isinstance(v, bool) else v
+            if isinstance(v, bool):
+                cfg["second"] = v
+            else:
+                sv = str(v).strip()
+                low = sv.lower()
+                if low in ("off", "false", "0", "no", "none", ""):
+                    cfg["second"] = False
+                elif low in ("apple", "on", "1", "true", "yes"):
+                    cfg["second"] = True
+                else:
+                    cfg["second"] = sv        # "whole" or an ASR model_id (e.g. fun-asr-nano-mlx, sensevoice-small)
         elif k == "mode":
             if v not in ("pieces", "windows", "whole"):
                 raise Fail(f"mode must be pieces, windows or whole, not {v}", "usage")
             cfg["mode"] = v
         elif k == "language":
-            cfg["language"] = None if v in ("", "auto", None) else v
+            cfg["language"] = None if v in ("", None) else v
         elif k == "style":
-            if v not in styles.STYLES:
-                raise Fail(f"style must be one of {', '.join(styles.STYLES)}, not {v}", "usage")
+            lab_styles = (*styles.STYLES, "organize")
+            if v not in lab_styles:
+                raise Fail(f"style must be one of {', '.join(lab_styles)}, not {v}", "usage")
             cfg["style"] = v
         elif k in ("category", "app"):
             if v not in styles.CATEGORIES:
@@ -551,9 +606,13 @@ def config_key(cfg: dict) -> str:
              f"mode={cfg.get('mode') or 'pieces'}"]
     if cfg.get("language"):
         parts.append(f"language={cfg['language']}")
+    sec = cfg.get("second", True)
     if cfg.get("cloud") and cfg.get("polish"):
-        # with macOS's transcript as a second opinion (runs from before it keep "cloud=on": they had none)
-        parts.append("cloud=on" + (",second=apple" if cfg.get("second", True) else ""))
+        # with macOS's (or another model's) transcript as a second opinion (runs from before it keep "cloud=on")
+        sec_tag = (",second=apple" if sec is True else f",second={sec}" if sec else "")
+        parts.append("cloud=on" + sec_tag)
+    elif isinstance(sec, str) and sec:
+        parts.append(f"second={sec}")
     # only when on: the runs from before hearing again keep their keys
     if cfg.get("rehear") and (cfg.get("mode") or "pieces") != "whole":
         parts.append("rehear=on")
@@ -591,8 +650,8 @@ def cmd_configs(_a) -> None:
         {"label": "no context", "spec": "context=off"},
         {"label": "whole take", "spec": "mode=whole"},
     ]
-    # cloud polish set up (record.dictation.cloud_polish): the two side by side — this Mac's model and the cloud's
-    if (settings().get("cloud_polish") or {}).get("on") and os.environ.get("BLURT_POLISH_API_KEY"):
+    # cloud polish set up (record.cloud or legacy record.dictation.cloud_polish): the two side by side
+    if _cloud_configured() and os.environ.get("BLURT_POLISH_API_KEY"):
         presets[1:1] = [{"label": "cloud polish", "spec": "cloud=on"}, {"label": "local polish", "spec": "cloud=off"}]
     emit({"ok": True, "asr": {"selected": asr.get("selected"), "models": [m for m in asr.get("models") or [] if m.get("installed")]},
           "polish": {"selected": pol.get("selected"), "models": [m for m in pol.get("models") or [] if m.get("installed")]},
@@ -649,13 +708,13 @@ class Servers:
         return False
 
     def asr(self, wav: Path, model: str | None, vocab: bool, prior: str, language: str | None, hint: str = "",
-            before: str = "") -> dict:
+            before: str = "", app: str = "") -> dict:
         """The app's request: the file's words (the server ranks them as it ranks the app's payload — the same terms
         in the same order), the text so far, and the window title / text around the cursor when the case kept them
         (`before`: the field's text before the cursor, which a model that takes it hears as context)."""
         if not self.ensure("asr-serve", "transcribe.py", ["serve", "--purpose", "dictation", "--idle", "300", "--exit-after", "900"]):
             raise Fail("the speech model server did not start", "asr_unavailable")
-        req = {"cmd": "note", "wav": str(wav), "language": language or "auto", "purpose": "dictation",
+        req = {"cmd": "note", "wav": str(wav), "language": language or "", "purpose": "dictation",
                "vocab": True if vocab else []}
         if model:
             req["model_id"] = model
@@ -665,6 +724,8 @@ class Servers:
             req["hint"] = hint
         if before:
             req["before"] = before
+        if app:
+            req["app"] = app
         r = self.call("asr-serve", req, 180)
         for _ in range(2):
             # a fresh server re-runs itself under `uv run --with <the backend's package>` on its first request: that
@@ -705,13 +766,67 @@ class Servers:
             return ""
         return (d.get("text") or "").strip() if d.get("ok") else ""
 
-    def structure(self, text: str, model: str | None, vocab: bool, timeout: float | None = None) -> dict:
+    def asr_second(self, wav: Path, model: str, vocab: bool, language: str | None, hint: str = "",
+                   before: str = "", app: str = "") -> dict:
+        """A second ASR model on its own warm server (`asr-second-serve`), for comparing second-transcript models
+        (fun-asr-nano-mlx, sensevoice-small, qwen3-asr-0.6b-mlx) without evicting the primary model."""
+        args = ["serve", "--name", "asr-second-serve", "--model-id", model, "--idle", "300", "--exit-after", "900"]
+        if not self.ensure("asr-second-serve", "transcribe.py", args):
+            raise Fail(f"the second speech model server ({model}) did not start", "asr_unavailable")
+        req = {"cmd": "note", "wav": str(wav), "language": language or "", "purpose": "dictation",
+               "model_id": model, "vocab": True if vocab else []}
+        if hint:
+            req["hint"] = hint
+        if before:
+            req["before"] = before
+        if app:
+            req["app"] = app
+        r = self.call("asr-second-serve", req, 180)
+        for _ in range(2):
+            if r is not None:
+                break
+            time.sleep(1)
+            if self.ensure("asr-second-serve", "transcribe.py", args):
+                r = self.call("asr-second-serve", req, 180)
+        if not r or not r.get("ok"):
+            raise Fail((r or {}).get("error") or "second speech model failed", (r or {}).get("code") or "asr_failed")
+        return r
+
+    def structure(self, text: str, model: str | None, vocab: bool, timeout: float | None = None,
+                  light: bool = False, context: dict | None = None, variant: str | None = None) -> dict:
         """polish.py serve's structuring pass (Structured, Auto), as the app calls it at key-up."""
         if not self.ensure("polish-serve", "polish.py", ["serve", "--idle", "300", "--exit-after", "900"]):
             return {"ok": True, "text": text, "fell_back": True, "reason": "unavailable"}
         req = {"cmd": "structure", "text": text, "vocab": None if vocab else []}
         if self.cloud:
             req["cloud"] = self.cloud
+        if light:
+            req["light"] = True
+        if context:
+            req["context"] = context
+        if variant:
+            req["variant"] = variant
+        if timeout:
+            req["timeout"] = timeout
+        if model:
+            req["model"] = model
+        r = self.call("polish-serve", req, (timeout or 10) + 120)
+        if not r or not r.get("ok"):
+            return {"ok": True, "text": text, "fell_back": True, "reason": (r or {}).get("code") or "timeout"}
+        return r
+
+    def organize(self, text: str, model: str | None, vocab: bool, timeout: float | None = None,
+                 context: dict | None = None, variant: str | None = None) -> dict:
+        """polish.py serve's Organize pass (Stage 5e, Lab-only Phase 1)."""
+        if not self.ensure("polish-serve", "polish.py", ["serve", "--idle", "300", "--exit-after", "900"]):
+            return {"ok": True, "text": text, "fell_back": True, "reason": "unavailable"}
+        req = {"cmd": "organize", "text": text, "vocab": None if vocab else []}
+        if self.cloud:
+            req["cloud"] = self.cloud
+        if context:
+            req["context"] = context
+        if variant:
+            req["variant"] = variant
         if timeout:
             req["timeout"] = timeout
         if model:
@@ -828,9 +943,10 @@ def tag_summary(tags: list[dict]) -> dict:
 
 
 def cloud_settings() -> dict:
-    """The cloud model the app is set to (record.dictation.cloud_polish), the key from BLURT_POLISH_API_KEY (the app
-    keeps its own in the Keychain)."""
-    c = dict(settings().get("cloud_polish") or {})
+    """The cloud model the app is set to (v2 `record.cloud`, falling back to legacy `record.dictation.cloud_polish`),
+    the key from BLURT_POLISH_API_KEY (the app keeps its own in the Keychain)."""
+    v2 = _cloud_v2_config()
+    c = v2 if v2 is not None else dict(settings().get("cloud_polish") or {})
     key = os.environ.get("BLURT_POLISH_API_KEY") or ""
     if not key:
         raise Fail("cloud=on needs BLURT_POLISH_API_KEY", "usage")
@@ -864,15 +980,21 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     terms: list[str] = []
     hint = asr_hint(context_payload(c)) if cfg.get("context") else ""
     before = asr_before(context_payload(c)) if cfg.get("context") else ""
+    app_name = ((context_payload(c) or {}).get("app") or "") if cfg.get("context") else ""
     extra = {**({"hint": hint} if hint else {}), **({"before": before} if before else {})}
+    if app_name and isinstance(backend, Servers):
+        extra["app"] = app_name
     with tempfile.TemporaryDirectory(prefix="blurt-lab-") as td:
         for i, (a, b, pause, hard) in enumerate(cuts):
             p = Path(td) / f"p{i}.wav"
             write_samples(p, x[a:b])
             prior = join_pieces([q["raw"] for q in pieces], [q["pause_after"] for q in pieces])[-200:] if pieces else ""
+            seg_req = (segs[i].get("asr_req") or {}) if i < len(segs) and isinstance(segs[i], dict) else {}
+            seg_lang = cfg.get("language") or seg_req.get("language")
+            seg_extra = {**extra, **({"app": seg_req["app"]} if isinstance(backend, Servers) and not extra.get("app") and seg_req.get("app") else {})}
             t1 = time.perf_counter()
-            r = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), prior, cfg.get("language"),
-                            **extra)
+            r = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), prior, seg_lang,
+                            **seg_extra)
             ms = int((time.perf_counter() - t1) * 1000)
             asr_ms += ms
             load_ms += int(r.get("load_ms") or 0)
@@ -900,10 +1022,14 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
                     p = Path(td) / f"w{len(windows)}.wav"
                     write_samples(p, x[ms_[0]["a"]:ms_[-1]["b"]])
                     prior = join_pieces([q["raw"] for q in windows], [q["pause_after"] for q in windows])[-200:]
+                    g_req = next(((segs[i].get("asr_req") or {}) for i in g
+                                  if i < len(segs) and isinstance(segs[i], dict) and segs[i].get("asr_req")), {})
+                    g_lang = cfg.get("language") or g_req.get("language")
+                    g_extra = {**extra, **({"app": g_req["app"]} if isinstance(backend, Servers) and not extra.get("app") and g_req.get("app") else {})}
                     t1 = time.perf_counter()
                     try:
-                        r = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), prior, cfg.get("language"),
-                                        **extra)
+                        r = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), prior, g_lang,
+                                        **g_extra)
                         t = (r.get("text") or "").strip()
                         # an answer that lost what the pieces heard (a language half): the pieces' text, as the app
                         w["lost"] = stitch.rehear_loss(said, t) if t else None
@@ -914,23 +1040,44 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
                     w["asr_ms"] = int((time.perf_counter() - t1) * 1000)
                     asr_ms += w["asr_ms"]
                 windows.append(w)
-        # cloud polish's second opinion (the app: DictationStream's second transcript): macOS's recogniser on each
-        # window's audio (each piece's without hearing again); on a take sent whole (a cloud recogniser at key-up), on
-        # the take's own pieces, joined — they were the live text while talking
+        # cloud polish's second opinion (the app: DictationStream's second transcript): macOS's recogniser (or a
+        # configured local model / whole-take pass) on each window's audio (each piece's without hearing again); on a
+        # take sent whole (a cloud recogniser at key-up), on the take's own pieces, joined.
         seconds: list[str] = []
-        want_second = bool(cfg.get("cloud") and cfg.get("polish") and cfg.get("second", True)
-                           and hasattr(backend, "second"))
+        second_ms = 0
+        sec_opt = cfg.get("second", True)
+        explicit_second = isinstance(sec_opt, str) and bool(sec_opt)
+        want_second = bool((explicit_second or (cfg.get("cloud") and cfg.get("polish") and sec_opt))
+                           and (sec_opt == "whole" or (explicit_second and hasattr(backend, "asr_second"))
+                                or hasattr(backend, "second")))
         if want_second:
-            spans = [(ms_[0]["a"], ms_[-1]["b"]) for ms_ in ([pieces[i] for i in w["pieces"]] for w in windows)] if windows \
-                else [(q["a"], q["b"]) for q in pieces]
-            if cfg.get("mode") == "whole" and len(segs) > 1:
-                spans = [(int(float(g_.get("start", 0)) * SR), int(float(g_.get("end", 0)) * SR)) for g_ in segs]
-            for k, (a, b) in enumerate(spans):
-                p = Path(td) / f"s{k}.wav"
-                write_samples(p, x[max(0, a):min(len(x), b)])
-                seconds.append(backend.second(p, cfg.get("language")))
-            if cfg.get("mode") == "whole" and len(spans) > 1:
-                seconds = [join_pieces(seconds, [g_.get("pause_after") for g_ in segs])]
+            case_req = next(((s.get("asr_req") or {}) for s in segs if isinstance(s, dict) and s.get("asr_req")), {})
+            sec_lang = cfg.get("language") or case_req.get("language")
+            sec_extra = {**extra, **({"app": case_req["app"]} if isinstance(backend, Servers) and not extra.get("app") and case_req.get("app") else {})}
+            if sec_opt == "whole":
+                p = Path(td) / "second_whole.wav"
+                write_samples(p, x)
+                t1 = time.perf_counter()
+                r2 = backend.asr(p, cfg.get("asr"), bool(cfg.get("vocab")), "", sec_lang, **sec_extra)
+                second_ms += int((time.perf_counter() - t1) * 1000)
+                seconds = [(r2.get("text") or "").strip()]
+            else:
+                spans = [(ms_[0]["a"], ms_[-1]["b"]) for ms_ in ([pieces[i] for i in w["pieces"]] for w in windows)] if windows \
+                    else [(q["a"], q["b"]) for q in pieces]
+                if cfg.get("mode") == "whole" and len(segs) > 1:
+                    spans = [(int(float(g_.get("start", 0)) * SR), int(float(g_.get("end", 0)) * SR)) for g_ in segs]
+                for k, (a, b) in enumerate(spans):
+                    p = Path(td) / f"s{k}.wav"
+                    write_samples(p, x[max(0, a):min(len(x), b)])
+                    t1 = time.perf_counter()
+                    if isinstance(sec_opt, str) and sec_opt != "apple":
+                        r2 = backend.asr_second(p, sec_opt, bool(cfg.get("vocab")), sec_lang, **sec_extra)
+                        seconds.append((r2.get("text") or "").strip())
+                    else:
+                        seconds.append(backend.second(p, sec_lang))
+                    second_ms += int((time.perf_counter() - t1) * 1000)
+                if cfg.get("mode") == "whole" and len(spans) > 1:
+                    seconds = [join_pieces(seconds, [g_.get("pause_after") for g_ in segs])]
     for q in pieces:
         q.pop("a", None); q.pop("b", None)
     units = windows or pieces
@@ -940,8 +1087,10 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     raw = join_pieces([q["raw"] for q in units], [q["pause_after"] for q in units])
     heard = join_pieces([q["asr_text"] for q in units], [q["pause_after"] for q in units])
     tags = [q["tag"] for q in units if q.get("tag")]
+    sec_joined = (seconds[0] if sec_opt == "whole" and seconds
+                  else join_pieces([q.get("second") or "" for q in units], [q["pause_after"] for q in units])) or None
     out = {"segments": pieces, "raw": raw, "asr_text": heard, "polished": None, "text": raw, "fell_back": False,
-           "second": join_pieces([q.get("second") or "" for q in units], [q["pause_after"] for q in units]) or None,
+           "second": sec_joined,
            "reason": None, "repaired": [], "terms_applied": terms, "asr_model": model, "polish_model": None,
            "language": language, "tags": tags, **tag_summary(tags)}
     if windows:
@@ -965,18 +1114,42 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
         answers.append(r)
         return r
 
-    def structure(text: str) -> dict:
+    def structure(text: str, *, light: bool = False, wctx: dict | None = None) -> dict:
         # Structured / Auto: the polish model's structuring pass over the whole take (polish.py `structure`)
         nonlocal structure_ms
         t1 = time.perf_counter()
-        r = backend.structure(text, cfg.get("polish_model"), bool(cfg.get("vocab")))
+        kw = {"light": True, "context": wctx, **extra} if light else {}
+        r = backend.structure(text, cfg.get("polish_model"), bool(cfg.get("vocab")), **kw)
         structure_ms = int((time.perf_counter() - t1) * 1000)
         return r
     # cloud polish with the second transcript runs once over the whole take at key-up, as in the app
     # (DictationStream.polishAtKeyUp): window by window it made the founder's takes worse (docs/design/dictation.md
     # §Second transcript)
-    at_keyup = want_second and any(seconds)
-    if cfg.get("polish") and raw.strip() and style != "verbatim" and cfg.get("mode") == "windows" and not at_keyup and \
+    at_keyup = want_second and bool(sec_joined)
+    one_call_structured = bool(cfg.get("cloud") and cfg.get("polish") and style == "structured"
+                               and can_structure and at_keyup)
+    if style == "organize" and cfg.get("polish") and raw.strip() and hasattr(backend, "organize"):
+        wctx = {**(ctx or {}), "second": sec_joined} if sec_joined else ctx
+        t1 = time.perf_counter()
+        o_ = backend.organize(raw, cfg.get("polish_model"), bool(cfg.get("vocab")), context=wctx, **extra)
+        structure_ms = int((time.perf_counter() - t1) * 1000)
+        load_ms += int(o_.get("load_ms") or 0)
+        out.update(polished=o_.get("polished"), text=(o_.get("text") or raw), fell_back=bool(o_.get("fell_back")),
+                   reason=o_.get("reason") if o_.get("fell_back") else None, repaired=o_.get("repaired") or [],
+                   polish_model=o_.get("model"), context_used=bool(o_.get("context")), last_polish_ms=0,
+                   organize={k: o_.get(k) for k in ("list", "fell_back", "reason", "organize_fallback",
+                                                    "kept_content", "ms", "unspoken")})
+        out["terms_applied"] += [t for t in o_.get("terms") or [] if t not in out["terms_applied"]]
+    elif one_call_structured and raw.strip():
+        wctx = {**(ctx or {}), "second": sec_joined} if sec_joined else ctx
+        s_ = structure(raw, light=True, wctx=wctx)
+        structured = {**s_, "input": raw}
+        load_ms += int(s_.get("load_ms") or 0)
+        out.update(polished=s_.get("polished"), text=(s_.get("text") or raw), fell_back=bool(s_.get("fell_back")),
+                   reason=s_.get("reason") if s_.get("fell_back") else None, repaired=s_.get("repaired") or [],
+                   polish_model=s_.get("model"), context_used=bool(s_.get("context")), last_polish_ms=0)
+        out["terms_applied"] += [t for t in s_.get("terms") or [] if t not in out["terms_applied"]]
+    elif cfg.get("polish") and raw.strip() and style != "verbatim" and cfg.get("mode") == "windows" and not at_keyup and \
             (len(units) > 1 or (style == "structured" and can_structure)):
         t1 = time.perf_counter()
         guard = getattr(backend, "guard", None)
@@ -999,8 +1172,7 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
         out["terms_applied"] += [t for a in answers for t in a.get("terms") or [] if t not in out["terms_applied"]]
     elif cfg.get("polish") and raw.strip() and style != "verbatim":
         t1 = time.perf_counter()
-        sec = join_pieces([q.get("second") or "" for q in units], [q["pause_after"] for q in units])
-        r = one(raw, {**(ctx or {}), "second": sec} if sec else ctx)
+        r = one(raw, {**(ctx or {}), "second": sec_joined} if sec_joined else ctx)
         polish_ms = int((time.perf_counter() - t1) * 1000)
         load_ms += int(r.get("load_ms") or 0)
         out.update(polished=r.get("polished"), text=(r.get("text") or raw), fell_back=bool(r.get("fell_back")),
@@ -1016,12 +1188,16 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
                                                               "input")}
     # the style: the structured text (Structured; Auto only when it is a list) and the app category's variant of light
     t2 = time.perf_counter()
-    light_text = out.get("light") or out["text"]
-    s_text = structured.get("text") if structured and not structured.get("fell_back") else None
-    st = styles.apply_style(light_text if s_text is not None else out["text"], style, cat, s_text)
-    out.update(text=st["text"], style={"style": style, "category": cat, "rendered": st["rendered"], "variant": st["variant"]})
-    out["timings"] = {"asr_ms": asr_ms, "polish_ms": polish_ms, "structure_ms": structure_ms, "load_ms": load_ms,
-                      "style_ms": int((time.perf_counter() - t2) * 1000),
+    if style == "organize":
+        out["style"] = {"style": "organize", "category": cat, "rendered": "organize",
+                        "variant": extra.get("variant") or "plain"}
+    else:
+        light_text = out.get("light") or out["text"]
+        s_text = structured.get("text") if structured and not structured.get("fell_back") else None
+        st = styles.apply_style(light_text if s_text is not None else out["text"], style, cat, s_text)
+        out.update(text=st["text"], style={"style": style, "category": cat, "rendered": st["rendered"], "variant": st["variant"]})
+    out["timings"] = {"asr_ms": asr_ms, "second_ms": second_ms, "polish_ms": polish_ms, "structure_ms": structure_ms,
+                      "load_ms": load_ms, "style_ms": int((time.perf_counter() - t2) * 1000),
                       "last_polish_ms": out.get("last_polish_ms", 0), "last_asr_ms": last_asr_ms,
                       "windows": len(windows),
                       "after_keyup_ms": out.get("last_polish_ms", 0) + structure_ms,
@@ -1086,6 +1262,8 @@ def regression(cfg: dict, backend, ids: list[str] | None = None, save: bool = Tr
             if r["outputs"].get("structured"):
                 st = r["outputs"]["structured"]
                 row["structured"] = {k: st.get(k) for k in ("list", "fell_back", "reason", "ms")}
+            if r["outputs"].get("organize"):
+                row["organize"] = r["outputs"]["organize"]
             row["changed_text"] = row["before_text"] is not None and row["before_text"] != row["text"]
             if save:
                 add_run(c["id"], {"at": now_iso(), "key": cfg["key"], "label": cfg.get("label"), **r})
@@ -1443,8 +1621,9 @@ def case_from_history(e: dict, cid: str) -> tuple[dict, Path | None]:
     c["config"] = {"asr_model": e.get("asr_model"), "polish": e.get("polished") is not None or bool(e.get("fell_back")),
                    "polish_model": e.get("model"), "language": e.get("language")}
     # the streamed pieces (kept with the audio since v1.0.2): the windows replay cuts the take where the app did
-    segs = [{"index": i, **{k: p.get(k) for k in ("start", "end", "pause_after", "asr_text", "raw", "polish_in", "text",
-                                                    "polished", "fell_back", "reason")}}
+    segs = [{"index": i, **{k: p.get(k) for k in ("start", "end", "pause_after", "hard", "asr_text", "raw", "polish_in",
+                                                    "text", "polished", "fell_back", "reason")},
+             **({"asr_req": p["asr_req"]} if isinstance(p.get("asr_req"), dict) else {})}
             for i, p in enumerate(e.get("pieces") or [])]
     c["take"] = {"segments": segs, "raw": e.get("raw") or "", "asr_text": e.get("raw") or "", "polished": e.get("polished"),
                  "text": e.get("text") or "", "fitted": e.get("text") or "", "fit": e.get("fitted") or [],
@@ -1454,6 +1633,8 @@ def case_from_history(e: dict, cid: str) -> tuple[dict, Path | None]:
                  "language": e.get("language"), "asr_model": e.get("asr_model"), "polish_model": e.get("model"),
                  "tags": e.get("asr_tags") or [], **tag_summary(e.get("asr_tags") or [])}
     c["reference"] = e.get("corrected") or e.get("text") or None    # a starting point for the ground truth
+    if isinstance(e.get("screen"), str) and e["screen"]:
+        c["context"]["screen"] = e["screen"]
     return c, wav if has_audio else None
 
 
@@ -1538,6 +1719,8 @@ def import_feedback(d: Path, rid: str | None = None) -> dict:
                          "context_included": bool(report.get("context_included")), "models": report.get("models")}
         if report.get("context_included") and isinstance(e.get("context"), str) and e["context"]:
             c["context"] = {"included": True, **_context_from_debug(e["context"])}
+        else:
+            c["context"] = {"included": False}
         cd = case_path(cid)
         cd.mkdir(parents=True)
         wav = _feedback_audio(d, t.get("audio"))
@@ -1780,6 +1963,428 @@ def cmd_learn(a) -> None:
     emit(learn(a.raw, a.corrected))
 
 
+# ------------------------------------------------------------------ history stats (0c)
+_STATS_ENUM = re.compile(
+    r"(?:第\s*[1一][\s\S]+?第\s*[2二]|首先[\s\S]+?(?:其次|最后|然后)|一是[\s\S]+?二是|一、[\s\S]+?二、|"
+    r"\bfirst(?:ly)?\b[\s\S]+?\bsecond(?:ly)?\b)",
+    re.I,
+)
+_STATS_PAUSE_STOP = re.compile(r"(?:的|了|这个|那个|然后|就是|所以|但是|因为|而且|或者|如果|其实|嗯|呃|啊)[。.]")
+_STATS_FILLERS = ("然后", "就是", "这个", "那个", "就是说", "嗯", "呃")
+_STATS_CORE_FILLERS = ("然后", "就是", "这个")
+
+
+def _percentile(vals: list[int | float], p: float) -> int | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int((len(s) - 1) * p + 0.5)))
+    return int(round(s[idx]))
+
+
+def _infer_polish_path(e: dict) -> str:
+    """Which polish path ran on a history entry: explicit `polish_path` when recorded, else inferred from style/model."""
+    p = e.get("polish_path")
+    if isinstance(p, str) and p:
+        return p
+    style = e.get("style")
+    model = e.get("model") or ""
+    if style == "verbatim":
+        return "none"
+    if ":" in model:
+        return "cloud_structure" if style == "structured" and (e.get("structure_ms") or 0) > 0 and not (e.get("polish_ms") or 0) else "cloud_light"
+    if model:
+        return "local"
+    if style == "structured" and (e.get("structure_ms") or 0) > 0:
+        return "cloud_structure"
+    return "none"
+
+
+def history_stats(entries: list[dict], since: str | None = None) -> dict:
+    """Aggregate quality & latency stats over history entries (dictation.load output)."""
+    if since:
+        entries = [e for e in entries if (e.get("t") or "") >= since]
+    entries = sorted(entries, key=lambda e: e.get("t") or "")
+    takes = [e for e in entries if (e.get("raw") or "").strip()]
+    failed = [e for e in entries if not (e.get("raw") or "").strip()]
+
+    fail_reasons: dict[str, int] = {}
+    for e in failed:
+        r = str(e.get("reason") or "empty")
+        fail_reasons[r] = fail_reasons.get(r, 0) + 1
+
+    path_counts: dict[str, int] = {}
+    cloud_errors: dict[str, int] = {}
+    style_counts: dict[str, int] = {}
+    lat_all: list[int] = []
+    lat_by_style: dict[str, list[int]] = {}
+    lat_by_path: dict[str, list[int]] = {}
+    asr_ms_all: list[int] = []
+    polish_ms_all: list[int] = []
+    struct_ms_all: list[int] = []
+
+    raw_chars = text_chars = 0
+    raw_fillers = {f: 0 for f in _STATS_FILLERS}
+    text_fillers = {f: 0 for f in _STATS_FILLERS}
+
+    enum_total = enum_listed = 0
+    long_total = long_para = 0
+    long_sentences = 0
+    pause_stop_takes = 0
+    unspoken_takes = unspoken_total = 0
+    win_total = win_second = 0
+    cloud_ttfb: list[int] = []
+    cloud_body: list[int] = []
+    cloud_total: list[int] = []
+    cloud_calls = cloud_reused = cloud_hedged = 0
+
+    prev_ts: datetime | None = None
+    quick_resay = 0
+
+    for e in takes:
+        raw = str(e.get("raw") or "")
+        txt = str(e.get("text") or "")
+        st = str(e.get("style") or "unknown")
+        path = _infer_polish_path(e)
+        path_counts[path] = path_counts.get(path, 0) + 1
+        style_counts[st] = style_counts.get(st, 0) + 1
+        if e.get("cloud_error"):
+            ce = str(e["cloud_error"])
+            cloud_errors[ce] = cloud_errors.get(ce, 0) + 1
+
+        tms = e.get("total_ms")
+        if isinstance(tms, (int, float)) and tms >= 0:
+            lat_all.append(int(tms))
+            lat_by_style.setdefault(st, []).append(int(tms))
+            group = "cloud" if path.startswith("cloud") else path
+            lat_by_path.setdefault(group, []).append(int(tms))
+        for key, bucket in (("asr_ms", asr_ms_all), ("polish_ms", polish_ms_all), ("structure_ms", struct_ms_all)):
+            v = e.get(key)
+            if isinstance(v, (int, float)) and v > 0:
+                bucket.append(int(v))
+
+        raw_chars += len(raw)
+        text_chars += len(txt)
+        for f in _STATS_FILLERS:
+            raw_fillers[f] += raw.count(f)
+            text_fillers[f] += txt.count(f)
+
+        if _STATS_ENUM.search(raw):
+            enum_total += 1
+            if styles.list_lines(txt) >= 2:
+                enum_listed += 1
+
+        if len(txt) >= 150:
+            long_total += 1
+            if "\n" in txt:
+                long_para += 1
+
+        for seg in re.split(r"[。！？!?.\n]+", txt):
+            if len(seg.strip()) >= 80:
+                long_sentences += 1
+
+        if _STATS_PAUSE_STOP.search(txt):
+            pause_stop_takes += 1
+
+        unsp = e.get("unspoken")
+        if isinstance(unsp, list) and unsp:
+            unspoken_takes += 1
+            unspoken_total += len(unsp)
+
+        for w in e.get("windows") or []:
+            if isinstance(w, dict):
+                win_total += 1
+                if (w.get("second") or "").strip():
+                    win_second += 1
+
+        cloud_field = e.get("cloud")
+        cloud_items = (cloud_field if isinstance(cloud_field, list)
+                       else [cloud_field] if isinstance(cloud_field, dict) else [])
+        for ci in cloud_items:
+            if not isinstance(ci, dict):
+                continue
+            cloud_calls += 1
+            if ci.get("reused") is True:
+                cloud_reused += 1
+            if ci.get("hedged") is True:
+                cloud_hedged += 1
+            v = ci.get("ttfb_ms")
+            if isinstance(v, (int, float)) and v >= 0:
+                cloud_ttfb.append(int(v))
+            v = ci.get("body_ms")
+            if isinstance(v, (int, float)) and v >= 0:
+                cloud_body.append(int(v))
+            v = ci.get("total_ms")
+            if isinstance(v, (int, float)) and v >= 0:
+                cloud_total.append(int(v))
+
+        ts_str = e.get("t")
+        if isinstance(ts_str, str):
+            try:
+                cur_ts = datetime.fromisoformat(ts_str)
+                if prev_ts is not None and 0 < (cur_ts - prev_ts).total_seconds() <= 15:
+                    quick_resay += 1
+                prev_ts = cur_ts
+            except (ValueError, TypeError):
+                pass
+
+    def lat_summary(xs: list[int]) -> dict:
+        return {"n": len(xs), "p50": _percentile(xs, 0.5), "p90": _percentile(xs, 0.9),
+                "p95": _percentile(xs, 0.95), "over_2500": sum(1 for v in xs if v > 2500)}
+
+    n_takes = len(takes)
+    per100 = lambda cnt, ch: round(cnt * 100 / ch, 2) if ch else 0.0  # noqa: E731
+    core_raw = sum(raw_fillers[f] for f in _STATS_CORE_FILLERS)
+    core_text = sum(text_fillers[f] for f in _STATS_CORE_FILLERS)
+
+    return {
+        "total_entries": len(entries),
+        "takes": n_takes,
+        "failed_or_cancelled": len(failed),
+        "failed_reasons": fail_reasons,
+        "date_range": {"first": entries[0].get("t") if entries else None, "last": entries[-1].get("t") if entries else None},
+        "total_minutes": round(sum(float(e.get("duration") or 0) for e in takes) / 60, 1),
+        "styles": style_counts,
+        "paths": {k: {"count": v, "share": round(v / n_takes, 4) if n_takes else 0.0} for k, v in sorted(path_counts.items())},
+        "cloud_errors": cloud_errors,
+        "latency_ms": {
+            "total": lat_summary(lat_all),
+            "by_style": {k: lat_summary(v) for k, v in sorted(lat_by_style.items())},
+            "by_path": {k: lat_summary(v) for k, v in sorted(lat_by_path.items())},
+            "asr": lat_summary(asr_ms_all),
+            "polish": lat_summary(polish_ms_all),
+            "structure": lat_summary(struct_ms_all),
+        },
+        "fillers_per_100_chars": {
+            "core_raw": per100(core_raw, raw_chars),
+            "core_text": per100(core_text, text_chars),
+            "by_word": {f: {"raw": per100(raw_fillers[f], raw_chars), "text": per100(text_fillers[f], text_chars)}
+                        for f in _STATS_FILLERS},
+        },
+        "enumerations": {"spoken": enum_total, "listed": enum_listed,
+                         "rate": round(enum_listed / enum_total, 4) if enum_total else None},
+        "paragraphs_150": {"long_takes": long_total, "paragraphed": long_para,
+                           "rate": round(long_para / long_total, 4) if long_total else None},
+        "long_sentences_80": long_sentences,
+        "pause_stop_takes": {"count": pause_stop_takes, "rate": round(pause_stop_takes / n_takes, 4) if n_takes else 0.0},
+        "unspoken": {"takes": unspoken_takes, "total": unspoken_total},
+        "second_transcript": {"windows": win_total, "with_second": win_second,
+                              "rate": round(win_second / win_total, 4) if win_total else None},
+        "quick_resay_15s": {"count": quick_resay, "rate": round(quick_resay / n_takes, 4) if n_takes else 0.0},
+        "cloud": {
+            "calls": cloud_calls,
+            "ttfb_ms": {"n": len(cloud_ttfb), "p50": _percentile(cloud_ttfb, 0.5),
+                        "p95": _percentile(cloud_ttfb, 0.95), "p99": _percentile(cloud_ttfb, 0.99)},
+            "body_ms": {"n": len(cloud_body), "p50": _percentile(cloud_body, 0.5),
+                        "p95": _percentile(cloud_body, 0.95), "p99": _percentile(cloud_body, 0.99)},
+            "total_ms": {"n": len(cloud_total), "p50": _percentile(cloud_total, 0.5),
+                         "p95": _percentile(cloud_total, 0.95), "p99": _percentile(cloud_total, 0.99)},
+            "reused_rate": round(cloud_reused / cloud_calls, 4) if cloud_calls else None,
+            "hedged_rate": round(cloud_hedged / cloud_calls, 4) if cloud_calls else None,
+        },
+    }
+
+
+def cmd_stats(a) -> None:
+    import dictation  # noqa: PLC0415
+    path = Path(a.history).expanduser() if getattr(a, "history", None) else blurt_home() / "dictation" / "history.jsonl"
+    entries = dictation.load(path)
+    emit({"ok": True, "since": a.since, **history_stats(entries, since=a.since)})
+
+
+# ------------------------------------------------------------------ blind A/B HTML comparison (Stage 5e)
+def _load_ab_rows(spec_or_path: str, ids: list[str] | None, backend) -> tuple[str, dict[str, dict]]:
+    """Load rows from a saved `run --json` file OR run a live config spec."""
+    p = Path(spec_or_path).expanduser()
+    if p.is_file():
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        rows = doc.get("rows") or []
+        label = (doc.get("config") or {}).get("label") or p.stem
+        return label, {r["id"]: r for r in rows if isinstance(r, dict) and r.get("id") and r.get("text") is not None}
+    cfg = parse_spec(spec_or_path)
+    res = regression(cfg, backend, ids=ids, save=False)
+    return cfg.get("label") or spec_or_path, {r["id"]: r for r in res["rows"] if r.get("text") is not None}
+
+
+def render_blind_ab_html(items: list[dict], label_a: str, label_b: str, seed: int = 42) -> str:
+    """Self-contained HTML page for blind side-by-side voting (randomized Left/Right, reveal, JSON export)."""
+    import random
+    rng = random.Random(seed)
+    cards = []
+    for idx, it in enumerate(items, 1):
+        swap = bool(rng.getrandbits(1))
+        left_is = "b" if swap else "a"
+        cards.append({
+            "idx": idx,
+            "id": it["id"],
+            "tags": it.get("tags") or [],
+            "raw": it.get("raw") or "",
+            "left": it["text_b"] if swap else it["text_a"],
+            "right": it["text_a"] if swap else it["text_b"],
+            "left_is": left_is,
+            "same": (it["text_a"] or "").strip() == (it["text_b"] or "").strip(),
+        })
+    payload = json.dumps({"label_a": label_a, "label_b": label_b, "seed": seed, "cards": cards}, ensure_ascii=False)
+    payload = payload.replace("</", "<\\/")
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Blurt Blind A/B ({html.escape(label_a)} vs {html.escape(label_b)})</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; max-width: 1120px; margin: 24px auto; padding: 0 20px 60px; color: #1d1d1f; background: #f5f5f7; }}
+  h1 {{ font-size: 22px; margin: 0 0 6px; }}
+  .bar {{ display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 18px; padding: 12px 14px; background: #fff; border-radius: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.06); position: sticky; top: 8px; z-index: 10; }}
+  .bar button {{ padding: 7px 14px; border-radius: 8px; border: 1px solid #d2d2d7; background: #fff; cursor: pointer; font-size: 13px; }}
+  .bar button.primary {{ background: #0071e3; color: #fff; border-color: #0071e3; }}
+  .summary {{ margin-left: auto; font-size: 13px; color: #444; }}
+  .card {{ background: #fff; border-radius: 12px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }}
+  .meta {{ font-size: 12px; color: #6e6e73; display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }}
+  .tag {{ background: #f0f0f5; padding: 2px 7px; border-radius: 6px; }}
+  .cols {{ display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }}
+  .pane {{ border: 2px solid #e5e5ea; border-radius: 10px; padding: 12px; background: #fafafa; white-space: pre-wrap; line-height: 1.55; font-size: 14px; }}
+  .pane.chosen {{ border-color: #0071e3; background: #f0f7ff; }}
+  .pane h3 {{ margin: 0 0 8px; font-size: 12px; color: #6e6e73; font-weight: 600; display: flex; justify-content: space-between; }}
+  .controls {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; font-size: 13px; }}
+  .controls button {{ padding: 5px 12px; border-radius: 7px; border: 1px solid #d2d2d7; background: #fff; cursor: pointer; }}
+  .controls button.active {{ background: #0071e3; color: #fff; border-color: #0071e3; }}
+  details {{ margin-top: 8px; font-size: 12px; color: #555; }}
+  .reveal-box {{ display: none; background: #fff; border-radius: 12px; padding: 16px; margin-bottom: 18px; border: 1px solid #0071e3; }}
+  .reveal-box.show {{ display: block; }}
+</style>
+</head>
+<body>
+<h1>Blurt 盲选对比（左右随机，投票后可揭晓）</h1>
+<div class="bar">
+  <span id="progress">0 / 0 已选</span>
+  <button id="btn-export" class="primary">导出投票 JSON</button>
+  <button id="btn-reveal">揭晓 A / B 统计</button>
+  <button id="btn-reset">清空本地记录</button>
+  <span class="summary" id="hint">目标：新版胜出 ≥ 70% 且丢内容 = 0</span>
+</div>
+<div class="reveal-box" id="reveal"></div>
+<div id="list"></div>
+<script>
+const DATA = {payload};
+const KEY = "blurt_blind_ab_" + DATA.label_a + "_" + DATA.label_b + "_" + DATA.seed;
+let votes = {{}};
+try {{ votes = JSON.parse(localStorage.getItem(KEY) || "{{}}"); }} catch (_) {{}}
+let revealed = false;
+
+function save() {{ localStorage.setItem(KEY, JSON.stringify(votes)); render(); }}
+
+function stats() {{
+  let a = 0, b = 0, tie = 0, dropA = 0, dropB = 0, voted = 0;
+  for (const c of DATA.cards) {{
+    const v = votes[c.id];
+    if (!v || !v.pick) continue;
+    voted++;
+    const leftModel = c.left_is;
+    const rightModel = leftModel === "a" ? "b" : "a";
+    if (v.pick === "tie") tie++;
+    else if ((v.pick === "left" && leftModel === "a") || (v.pick === "right" && rightModel === "a")) a++;
+    else b++;
+    if (v.drop_left) {{ if (leftModel === "a") dropA++; else dropB++; }}
+    if (v.drop_right) {{ if (rightModel === "a") dropA++; else dropB++; }}
+  }}
+  return {{ a, b, tie, dropA, dropB, voted, total: DATA.cards.length }};
+}}
+
+function render() {{
+  const s = stats();
+  document.getElementById("progress").textContent = `${{s.voted}} / ${{s.total}} 已选`;
+  const rb = document.getElementById("reveal");
+  if (revealed) {{
+    const decided = s.a + s.b;
+    const pctB = decided ? Math.round(s.b * 1000 / decided) / 10 : 0;
+    const pctAllB = s.voted ? Math.round(s.b * 1000 / s.voted) / 10 : 0;
+    rb.className = "reveal-box show";
+    rb.innerHTML = `<strong>揭晓结果</strong>：${{esc(DATA.label_a)}} 胜 <b>${{s.a}}</b>，${{esc(DATA.label_b)}} 胜 <b>${{s.b}}</b>，平局 <b>${{s.tie}}</b>（未平局中 ${{esc(DATA.label_b)}} 占 <b>${{pctB}}%</b>，全部已选中占 <b>${{pctAllB}}%</b>）。<br>丢内容标记：${{esc(DATA.label_a)}} = <b>${{s.dropA}}</b>，${{esc(DATA.label_b)}} = <b>${{s.dropB}}</b>。`;
+  }} else {{
+    rb.className = "reveal-box";
+  }}
+  const root = document.getElementById("list");
+  root.innerHTML = "";
+  for (const c of DATA.cards) {{
+    const v = votes[c.id] || {{}};
+    const el = document.createElement("div");
+    el.className = "card";
+    const leftTag = revealed ? (c.left_is === "a" ? DATA.label_a : DATA.label_b) : "Left";
+    const rightTag = revealed ? (c.left_is === "a" ? DATA.label_b : DATA.label_a) : "Right";
+    el.innerHTML = `
+      <div class="meta"><strong>#${{c.idx}}</strong> <code>${{esc(c.id)}}</code> ${{c.tags.map(t => `<span class="tag">${{esc(t)}}</span>`).join("")}} ${{c.same ? '<span class="tag">两边完全相同</span>' : ''}}</div>
+      <div class="cols">
+        <div class="pane ${{v.pick === 'left' ? 'chosen' : ''}}"><h3><span>${{esc(leftTag)}}</span></h3>${{esc(c.left)}}</div>
+        <div class="pane ${{v.pick === 'right' ? 'chosen' : ''}}"><h3><span>${{esc(rightTag)}}</span></h3>${{esc(c.right)}}</div>
+      </div>
+      <div class="controls">
+        <button data-p="left" class="${{v.pick === 'left' ? 'active' : ''}}">选 Left</button>
+        <button data-p="tie" class="${{v.pick === 'tie' ? 'active' : ''}}">平局</button>
+        <button data-p="right" class="${{v.pick === 'right' ? 'active' : ''}}">选 Right</button>
+        <label><input type="checkbox" data-d="drop_left" ${{v.drop_left ? 'checked' : ''}}> Left 丢内容</label>
+        <label><input type="checkbox" data-d="drop_right" ${{v.drop_right ? 'checked' : ''}}> Right 丢内容</label>
+      </div>
+      <details><summary>查看原始识别文本</summary><div style="margin-top:6px;white-space:pre-wrap;">${{esc(c.raw)}}</div></details>
+    `;
+    el.querySelectorAll("button[data-p]").forEach(btn => btn.onclick = () => {{
+      votes[c.id] = {{ ...(votes[c.id] || {{}}), pick: btn.dataset.p }};
+      save();
+    }});
+    el.querySelectorAll("input[data-d]").forEach(cb => cb.onchange = () => {{
+      votes[c.id] = {{ ...(votes[c.id] || {{}}), [cb.dataset.d]: cb.checked }};
+      save();
+    }});
+    root.appendChild(el);
+  }}
+}}
+
+function esc(s) {{ return String(s || "").replace(/[&<>"']/g, m => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[m])); }}
+
+document.getElementById("btn-reveal").onclick = () => {{ revealed = !revealed; render(); }};
+document.getElementById("btn-reset").onclick = () => {{ if (confirm("清空本地投票记录？")) {{ votes = {{}}; save(); }} }};
+document.getElementById("btn-export").onclick = () => {{
+  const out = {{ label_a: DATA.label_a, label_b: DATA.label_b, seed: DATA.seed, summary: stats(), votes: DATA.cards.map(c => ({{ id: c.id, left_is: c.left_is, ...(votes[c.id] || {{}}) }})) }};
+  const blob = new Blob([JSON.stringify(out, null, 2)], {{ type: "application/json" }});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "blind-ab-votes.json";
+  a.click();
+}};
+render();
+</script>
+</body>
+</html>
+"""
+
+
+def cmd_blind_ab(a) -> None:
+    ids = [x.strip() for x in a.cases.split(",") if x.strip()] if a.cases else None
+    backend = Servers()
+    lbl_a, map_a = _load_ab_rows(a.a, ids, backend)
+    lbl_b, map_b = _load_ab_rows(a.b, ids, backend)
+    label_a = a.label_a or lbl_a
+    label_b = a.label_b or lbl_b
+    common = [cid for cid in map_a if cid in map_b]
+    if a.limit and len(common) > a.limit:
+        # Prefer cases where outputs differ and longer takes first so the comparison is informative
+        common.sort(key=lambda cid: (
+            (map_a[cid].get("text") or "").strip() == (map_b[cid].get("text") or "").strip(),
+            -len(map_a[cid].get("raw") or ""),
+            cid,
+        ))
+        common = common[:a.limit]
+    items = [{"id": cid, "tags": map_a[cid].get("tags") or map_b[cid].get("tags") or [],
+              "raw": map_a[cid].get("raw") or map_b[cid].get("raw") or "",
+              "text_a": map_a[cid].get("text") or "", "text_b": map_b[cid].get("text") or ""}
+             for cid in common]
+    out_path = Path(a.out).expanduser()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(render_blind_ab_html(items, label_a, label_b, seed=a.seed), encoding="utf-8")
+    differ = sum(1 for it in items if it["text_a"].strip() != it["text_b"].strip())
+    emit({"ok": True, "path": str(out_path), "cases": len(items), "differ": differ,
+          "label_a": label_a, "label_b": label_b})
+
+
 def main() -> None:
     # the app's cloud polish key (the Keychain's) comes on stdin, never on the command line
     if "--key-stdin" in sys.argv:
@@ -1814,6 +2419,18 @@ def main() -> None:
     rv.add_argument("--since")
     rv.add_argument("--last", type=int)
     rv.add_argument("--config")
+    st = sub.add_parser("stats")
+    st.add_argument("--since", help="only entries with timestamp >= ISO")
+    st.add_argument("--history", help="history.jsonl path (default $BLURT_HOME/dictation/history.jsonl)")
+    ab = sub.add_parser("blind-ab")
+    ab.add_argument("--out", required=True, help="output HTML file path")
+    ab.add_argument("--a", required=True, help="config spec or run --json file for A")
+    ab.add_argument("--b", required=True, help="config spec or run --json file for B")
+    ab.add_argument("--label-a", help="display label for A when revealed")
+    ab.add_argument("--label-b", help="display label for B when revealed")
+    ab.add_argument("--cases", help="comma-separated case ids")
+    ab.add_argument("--limit", type=int, default=40, help="max cases on the page (default 40)")
+    ab.add_argument("--seed", type=int, default=42, help="random seed for Left/Right shuffle")
     de = sub.add_parser("delete")
     de.add_argument("ids", nargs="+")
     sc = sub.add_parser("score")
@@ -1851,7 +2468,8 @@ def main() -> None:
     a = p.parse_args()
     try:
         {"list": cmd_list, "show": cmd_show, "add": cmd_add, "from-history": cmd_from_history,
-         "import-feedback": cmd_import_feedback, "review": cmd_review, "delete": cmd_delete,
+         "import-feedback": cmd_import_feedback, "review": cmd_review, "stats": cmd_stats,
+         "blind-ab": cmd_blind_ab, "delete": cmd_delete,
          "score": cmd_score, "configs": cmd_configs, "rerun": cmd_rerun, "run": cmd_run, "export": cmd_export,
          "learn": cmd_learn, "packs": cmd_packs, "pack": cmd_pack, "import-pack": cmd_import_pack,
          "generate": cmd_generate}[a.cmd](a)

@@ -574,3 +574,193 @@ def test_generated_prompts_are_cleaned_and_appended(home):
     assert len(L.load_pack("builtin-basics")["prompts"]) == n0 + 2
     with pytest.raises(L.Fail):
         L.generate(p, 3, runner=lambda prompt: "no json here")
+
+
+# ------------------------------------------------------------------ stats & v2 cloud config
+def test_stats_summarises_paths_latency_fillers_lists_and_unspoken(home):
+    hd = home / "dictation"
+    rows = [
+        {"id": "d-1", "t": "2026-11-20T10:00:00+09:00", "duration": 10.0, "style": "structured",
+         "model": "deepseek:deepseek-flash", "total_ms": 900, "asr_ms": 200, "structure_ms": 600,
+         "raw": "第一先写测试，然后第二再发布，就是这个流程", "text": "1. 先写测试\n2. 再发布",
+         "polish_path": "cloud_structure", "windows": [{"second": "第一先写测试"}]},
+        {"id": "d-2", "t": "2026-11-25T10:00:00+09:00", "duration": 20.0, "style": "auto",
+         "model": "gemma4-e2b", "total_ms": 2800, "asr_ms": 400, "polish_ms": 800,
+         "cloud_error": "timeout", "unspoken": ["付费→Claude"],
+         "raw": "第一点说一下性能，第二点说一下体验。" + "这个然后就是" * 30,
+         "text": "第一点说一下性能，第二点说一下体验。这个。" + "然后就是这个" * 30,
+         "windows": [{"second": None}]},
+        {"id": "d-3", "t": "2026-11-26T10:00:00+09:00", "duration": 3.0, "raw": "", "text": "",
+         "reason": "asr_failed:cancelled"},
+    ]
+    (hd / "history.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    out = cli("stats", home=home)
+    assert out["ok"] and out["takes"] == 2 and out["failed_or_cancelled"] == 1
+    assert out["paths"]["cloud_structure"]["count"] == 1 and out["paths"]["local"]["count"] == 1
+    assert out["cloud_errors"] == {"timeout": 1}
+    assert out["latency_ms"]["total"]["over_2500"] == 1
+    assert out["enumerations"] == {"spoken": 2, "listed": 1, "rate": 0.5}
+    assert out["paragraphs_150"] == {"long_takes": 1, "paragraphed": 0, "rate": 0.0}
+    assert out["unspoken"] == {"takes": 1, "total": 1}
+    assert out["second_transcript"] == {"windows": 2, "with_second": 1, "rate": 0.5}
+    since = cli("stats", "--since", "2026-11-25", home=home)
+    assert since["takes"] == 1 and since["failed_or_cancelled"] == 1
+
+
+def test_stats_reports_cloud_ttfb_total_reused_and_hedged(home):
+    hd = home / "dictation"
+    rows = [
+        {"id": "d-1", "t": "2026-12-01T10:00:00+09:00", "duration": 5.0, "style": "structured",
+         "model": "deepseek:deepseek-flash", "total_ms": 800, "raw": "第一测试", "text": "第一测试。",
+         "cloud": {"service": "deepseek", "prep_ms": 2, "connect_ms": 0, "ttfb_ms": 100, "body_ms": 500,
+                   "total_ms": 600, "reused": True, "wait_ms": 3, "hedged": False}},
+        {"id": "d-2", "t": "2026-12-01T10:01:00+09:00", "duration": 8.0, "style": "auto",
+         "model": "deepseek:deepseek-flash", "total_ms": 2600, "raw": "第二测试", "text": "第二测试。",
+         "cloud": [
+             {"service": "deepseek", "prep_ms": 1, "connect_ms": 25, "ttfb_ms": 200, "body_ms": 600,
+              "total_ms": 825, "reused": False, "wait_ms": 2, "hedged": False},
+             {"service": "dashscope", "prep_ms": 2, "connect_ms": 0, "ttfb_ms": 300, "body_ms": 2100,
+              "total_ms": 2400, "reused": True, "wait_ms": 4, "hedged": True, "won": "fallback",
+              "fallback_from": "deepseek"},
+         ]},
+    ]
+    (hd / "history.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    out = cli("stats", home=home)
+    assert out["ok"]
+    c = out["cloud"]
+    assert c["calls"] == 3
+    assert c["ttfb_ms"] == {"n": 3, "p50": 200, "p95": 300, "p99": 300}
+    assert c["body_ms"] == {"n": 3, "p50": 600, "p95": 2100, "p99": 2100}
+    assert c["total_ms"] == {"n": 3, "p50": 825, "p95": 2400, "p99": 2400}
+    assert c["reused_rate"] == round(2 / 3, 4)
+    assert c["hedged_rate"] == round(1 / 3, 4)
+
+
+def test_cloud_settings_prefers_v2_record_cloud(home, monkeypatch):
+    (home / "config.json").write_text(json.dumps({
+        "record": {
+            "dictation": {"cloud_polish": {"on": True, "provider": "dashscope"}},
+            "cloud": {"v": 2, "services": [{"id": "dashscope", "preset": "dashscope"},
+                                           {"id": "deepseek", "preset": "deepseek"}],
+                      "jobs": {"polish": {"service": "deepseek"}}},
+        }
+    }), encoding="utf-8")
+    monkeypatch.setenv("BLURT_POLISH_API_KEY", "sk-test")
+    assert L.cloud_settings()["provider"] == "deepseek"
+    assert L.parse_spec("current")["cloud"] is True
+    # explicit local job disables cloud even if legacy cloud_polish.on is true
+    (home / "config.json").write_text(json.dumps({
+        "record": {
+            "dictation": {"cloud_polish": {"on": True, "provider": "dashscope"}},
+            "cloud": {"v": 2, "services": [{"id": "deepseek", "preset": "deepseek"}],
+                      "jobs": {"polish": "local"}},
+        }
+    }), encoding="utf-8")
+    assert L._cloud_v2_config() is None
+    assert L.parse_spec("current")["cloud"] is False
+
+
+def test_second_transcript_config_accepts_model_ids_and_whole(home):
+    c_mod = L.parse_spec("mode=windows,cloud=on,second=fun-asr-nano-mlx")
+    c_whole = L.parse_spec("mode=windows,cloud=on,second=whole")
+    c_off = L.parse_spec("mode=windows,cloud=on,second=off")
+    c_local = L.parse_spec("mode=windows,cloud=off,second=qwen3-asr-0.6b-mlx")
+    assert c_mod["second"] == "fun-asr-nano-mlx" and "second=fun-asr-nano-mlx" in c_mod["key"]
+    assert c_whole["second"] == "whole" and "second=whole" in c_whole["key"]
+    assert c_off["second"] is False and "second=" not in c_off["key"]
+    assert c_local["second"] == "qwen3-asr-0.6b-mlx" and "second=qwen3-asr-0.6b-mlx" in c_local["key"]
+
+
+def test_organize_style_and_blind_ab_html(home, tmp_path):
+    cfg = L.parse_spec("mode=windows,cloud=off,style=organize")
+    assert cfg["style"] == "organize" and "style=organize" in cfg["key"]
+    # Blind A/B HTML page renders randomized Left/Right cards with JSON export and reveal
+    items = [
+        {"id": "c1", "tags": ["enum"], "raw": "第一做A第二做B", "text_a": "1. 做 A\n2. 做 B", "text_b": "主要两步：\n1. 做 A\n2. 做 B"},
+        {"id": "c2", "tags": ["filler"], "raw": "嗯那个明天三点开会", "text_a": "明天三点开会。", "text_b": "明天 3:00 开会。"},
+    ]
+    html = L.render_blind_ab_html(items, "structured", "organize", seed=7)
+    assert "structured" in html and "organize" in html and "c1" in html and "c2" in html
+    # Test CLI blind-ab from two saved JSON files
+    fa, fb, out_html = tmp_path / "a.json", tmp_path / "b.json", tmp_path / "ab.html"
+    fa.write_text(json.dumps({"config": {"label": "structured"}, "rows": [
+        {"id": "c1", "tags": ["enum"], "raw": "raw1", "text": "out A1"},
+        {"id": "c2", "tags": ["filler"], "raw": "raw2", "text": "out A2"},
+    ]}), encoding="utf-8")
+    fb.write_text(json.dumps({"config": {"label": "organize"}, "rows": [
+        {"id": "c1", "tags": ["enum"], "raw": "raw1", "text": "out B1"},
+        {"id": "c2", "tags": ["filler"], "raw": "raw2", "text": "out B2"},
+    ]}), encoding="utf-8")
+    import argparse, contextlib, io
+    out_buf = io.StringIO()
+    with contextlib.redirect_stdout(out_buf):
+        L.cmd_blind_ab(argparse.Namespace(out=str(out_html), a=str(fa), b=str(fb),
+                                          label_a=None, label_b=None, cases=None, limit=40, seed=7))
+    res = json.loads(out_buf.getvalue())
+    assert res["ok"] and res["cases"] == 2 and res["differ"] == 2 and out_html.exists()
+
+
+def test_case_from_history_preserves_asr_req_and_language_auto_spec(home):
+    e = {"id": "d-1", "duration": 2.0, "app": "Ghostty", "bundle": "com.mitchellh.ghostty",
+         "raw": "Cloud.", "text": "Cloud.",
+         "pieces": [{"start": 0.0, "end": 2.0, "raw": "Cloud.", "asr_text": "Cloud.", "fell_back": False,
+                     "asr_req": {"language": "zh", "app": "Ghostty", "vocab_count": 71, "vocab_head": ["Claude"]}}]}
+    c, _ = L.case_from_history(e, "c-1")
+    assert c["app"] == {"bundle": "com.mitchellh.ghostty"}
+    assert c["take"]["segments"][0]["asr_req"]["vocab_head"] == ["Claude"]
+    assert c["take"]["segments"][0]["asr_req"]["app"] == "Ghostty"
+    # Stage 2f: explicit language=auto stays "auto" in spec (so it overrides asr.language="zh" in config)
+    assert L.parse_spec("language=auto")["language"] == "auto"
+    assert L.parse_spec("language=zh")["language"] == "zh"
+    assert L.parse_spec("mode=windows")["language"] is None
+
+
+def test_review_fixes_html_escape_mixed_tz_stats_and_explicit_protocol(home):
+    # P2-2: blind-ab HTML escapes labels, IDs, and tags
+    page = L.render_blind_ab_html(
+        [{"id": "c<1>", "tags": ["<script>"], "raw": "r", "text_a": "a", "text_b": "b"}],
+        "<img onerror=1>", "ok&b", seed=1,
+    )
+    assert "<title>Blurt Blind A/B (&lt;img onerror=1&gt; vs ok&amp;b)</title>" in page
+    assert "esc(DATA.label_a)" in page and "esc(c.id)" in page and "esc(leftTag)" in page
+    # P2-2: history_stats handles mixed naive + timezone-aware ISO timestamps without raising TypeError
+    st = L.history_stats([
+        {"id": "1", "t": "2026-11-20T10:00:00", "raw": "hello", "text": "hello"},
+        {"id": "2", "t": "2026-11-20T10:00:05+09:00", "raw": "world", "text": "world"},
+    ])
+    assert st["takes"] == 2
+    # P2-2: _cloud_v2_config preserves explicit service protocol (e.g. custom Anthropic-compatible proxy)
+    (home / "config.json").write_text(json.dumps({
+        "record": {"cloud": {"v": 2, "services": [
+            {"id": "myproxy", "preset": "custom", "base_url": "https://proxy.example/v1", "protocol": "anthropic"}
+        ], "jobs": {"polish": {"service": "myproxy", "model": "claude-haiku"}}}}
+    }), encoding="utf-8")
+    assert L._cloud_v2_config()["protocol"] == "anthropic"
+
+
+def test_case_from_history_carries_screen_without_changing_included_rule(home):
+    hd = home / "dictation"
+    (hd / "audio").mkdir(exist_ok=True)
+    wav = tone(hd / "audio" / "d-term.wav", 1.0)
+    e = {"id": "d-term", "duration": 1.0, "app": "Ghostty", "bundle": "com.mitchellh.ghostty",
+         "raw": "check squirrel", "text": "Check squirrel.", "audio": "audio/d-term.wav",
+         "context": "secret debug context", "screen": "Squirrel.app terminal tail"}
+    c, got_wav = L.case_from_history(e, "c-term")
+    assert got_wav == wav
+    assert c["context"] == {"included": False, "screen": "Squirrel.app terminal tail"}
+    assert "secret" not in json.dumps(c, ensure_ascii=False)
+    assert L.validate(c) == []
+    # Stage 4a: included rule unchanged — screen is neither sent to ASR/polish nor exported
+    assert L.context_payload(c) is None
+    assert "context" not in L.manifest_row(c, include_context=True)
+    # Without screen, context stays {"included": False}
+    c_plain, _ = L.case_from_history({"id": "d-plain", "raw": "hi", "text": "hi"}, "c-plain")
+    assert c_plain["context"] == {"included": False}
+    # Stage 4a replay: FakePipeline receives neither screen in ASR before/hint nor in polish context
+    fake = FakePipeline({1.0: "check squirrel"}, polish=lambda _t: "Check squirrel.")
+    cfg = {**L.parse_spec("mode=whole,context=on"), "polish": True, "vocab": False}
+    L.run_case(c, cfg, fake, wav=wav)
+    asr_calls = [x for x in fake.calls if "secs" in x]
+    pol_calls = [x for x in fake.calls if "polish" in x]
+    assert asr_calls and all(x["before"] == "" and x["hint"] == "" for x in asr_calls)
+    assert pol_calls and all(x["context"] is None for x in pol_calls)

@@ -25,9 +25,27 @@ from pathlib import Path
 _CJK = r"㐀-䶿一-鿿豈-﫿"
 _CJK_RE = re.compile(rf"[{_CJK}]")
 _WORD = re.compile(r"[A-Za-z0-9]+(?:['’][A-Za-z]+)?")
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+# TUI chrome stripped before sending field/window context to ASR or polish (Stage 2c):
+# Box Drawing (U+2500–257F), Block Elements (U+2580–259F), Braille Patterns (U+2800–28FF), and zero-width marks.
+_TUI_NOISE_RE = re.compile(r"[\u2500-\u257F\u2580-\u259F\u2800-\u28FF\u200B-\u200D\uFEFF]+")
 MAX_TERMS = 40           # in an ASR prompt or the polish prompt (Whisper's prompt is ~224 tokens)
 QWEN_MAX_TERMS = 64      # Qwen3-ASR's context: ~2 tokens a word, prefilled with the audio (+64 words ≈ +6 ms)
 SCHEMA = 2               # the file's format (BlurtCore DictationVocabulary.schema; the app migrates older files)
+
+
+def sanitize_context(text: str | None) -> str:
+    """Strip terminal/TUI chrome (ANSI escapes, box drawing, block elements, braille spinners, control chars)
+    and collapse whitespace. Returns "" when no letter or digit remains (pure visual chrome carries no words)."""
+    if not text:
+        return ""
+    s = _ANSI_RE.sub(" ", str(text))
+    s = _TUI_NOISE_RE.sub(" ", s)
+    s = "".join(" " if unicodedata.category(c) == "Cc" and c not in "\t\n\r" else c for c in s)
+    s = " ".join(s.split())
+    if not s or not any(unicodedata.category(c)[0] in ("L", "N") for c in s):
+        return ""
+    return s
 
 
 def vocab_file() -> Path:
@@ -161,10 +179,10 @@ def sounds_in(term: str, text: str) -> str | None:
 
 
 # ------------------------------------------------------------------ which terms matter now
-def ranked(terms: list[dict], raw: str = "", context: str = "", limit: int = MAX_TERMS) -> list[dict]:
+def ranked(terms: list[dict], raw: str = "", context: str = "", limit: int | None = MAX_TERMS) -> list[dict]:
     """Relevant first: a sounds-like heard in `raw`, a term (or something spelled like it) in `raw` or the context,
-    then manual before learned before project; the most used of those when there are more than `limit`. Within the
-    same relevance and source, by name: the order never depends on the hit counts."""
+    then manual before learned before project; the most used of those when there are more than `limit` (`None`: keep
+    all). Within the same relevance and source, by name: the order never depends on the hit counts."""
     low_raw = unicodedata.normalize("NFKC", raw or "").lower()
     low_ctx = unicodedata.normalize("NFKC", context or "").lower()
     words = [w.lower() for w in _WORD.findall(low_raw)]
@@ -178,16 +196,20 @@ def ranked(terms: list[dict], raw: str = "", context: str = "", limit: int = MAX
             s += 4
         elif not _CJK_RE.search(k) and any(similar(w, k) for w in words):
             s += 3
-        if k in low_ctx:
+        if k in low_ctx or any(sl.lower() in low_ctx for sl in t["sounds_like"]):
             s += 2
+        hits = int(t.get("hits") or 0)
+        # Coarse frequency bucket: proven frequently-used terms (e.g. default Claude with 50+ hits) stay at the front
+        # of Qwen3-ASR's 64-term prompt instead of being buried behind zero-hit manual additions, while coarse buckets
+        # prevent per-dictation prompt churn (v0.9 stability rule).
+        freq = 2 if hits >= 5 else (1 if hits >= 1 else 0)
         src = {"manual": 2, "learned": 1}.get(t.get("source"), 0)
-        return (-s, -src, -t.get("hits", 0))
+        return (-s, -freq, -src, -hits)
 
-    # which terms make the cut: relevance, then whose, then use; their order in the prompt: the same without the hit
-    # counts (a name order), so the request doesn't change every time a word is used — the app and the Dictation Lab
-    # send the same terms in the same order (v0.9 dogfood: the order alone moved the language tag)
-    chosen = sorted(terms, key=score)[:limit]
-    return sorted(chosen, key=lambda t: (score(t)[:2], t["term"].casefold(), t["term"]))
+    # which terms make the cut: relevance, then frequency tier, then source, then exact hits; their order in the prompt
+    # uses only the coarse tiers + name order so individual hit increments don't churn prompt order between takes.
+    chosen = sorted(terms, key=score)[:limit] if limit is not None else list(terms)
+    return sorted(chosen, key=lambda t: (score(t)[:3], t["term"].casefold(), t["term"]))
 
 
 def relevant(terms: list[dict], raw: str = "", context: str = "") -> list[dict]:
@@ -456,6 +478,104 @@ def fix_kind(heard: str, fixed: str) -> str | None:
     return None
 
 
+# Cross-language phonetic matcher for the unspoken-terms guard (Stage 3a):
+# English letter pronunciations for short uppercase acronyms (UE -> you-i, MCP -> em-si-pi).
+_LETTER_PHON = {
+    "a": "ei", "b": "bi", "c": "si", "d": "di", "e": "i", "f": "ef", "g": "ji",
+    "h": "eich", "i": "ai", "j": "jei", "k": "kei", "l": "el", "m": "em", "n": "en",
+    "o": "ou", "p": "pi", "q": "kiu", "r": "a", "s": "es", "t": "ti", "u": "you",
+    "v": "vi", "w": "dabliu", "x": "eks", "y": "wai", "z": "zi",
+}
+
+
+def _phonetic(s: str, *, acronym: bool = False, cross: bool = False) -> str:
+    has_cjk = bool(_CJK_RE.search(s or ""))
+    if acronym and not has_cjk and s.isalpha() and s.isupper() and 2 <= len(s) <= 5:
+        p = "".join(_LETTER_PHON.get(c.lower(), c.lower()) for c in s)
+        for a, b in (("ou", "o"), ("ei", "i"), ("ai", "i"), ("y", "i")):
+            p = p.replace(a, b)
+    elif has_cjk:
+        p = pinyin(s).lower()
+        for a, b in (("zh", "z"), ("ch", "q"), ("sh", "s"), ("x", "s"), ("q", "k"), ("c", "s"),
+                     ("j", "g"), ("ng", "n"), ("ao", "o"), ("ou", "o"), ("ei", "i"), ("ie", "i"), ("y", "i")):
+            p = p.replace(a, b)
+    else:
+        p = "".join(c for c in _key(s) if c.isalnum())
+        for a, b in (("ph", "f"), ("ck", "k"), ("qu", "kw"), ("qw", "kw"), ("sh", "s"), ("ch", "q"),
+                     ("th", "t"), ("gh", ""), ("x", "ks"), ("c", "k"), ("j", "g"), ("q", "k"),
+                     ("v", "w"), ("er", "ur"), ("ir", "ur"),
+                     ("ou", "o"), ("au", "o"), ("aw", "o"), ("oa", "o"),
+                     ("ee", "i"), ("ea", "i"), ("ie", "i"), ("ei", "i"), ("oo", "u"), ("y", "i"), ("ng", "n")):
+            p = p.replace(a, b)
+        if len(p) > 2 and p.endswith("e"):
+            p = p[:-1]
+    if cross:
+        p = p.replace("r", "l")
+    return re.sub(r"(.)\1+", r"\1", p)
+
+
+def sounds_like_term(heard: str, term: str) -> bool:
+    """Purely phonetic/orthographic check: could `heard` be a speech-model mishearing of `term`?
+    Used by polish's unspoken-terms guard to allow real fixes (Cloud->Claude, 布兰德->Blender, 迪普西克->DeepSeek,
+    优易->UE, 请问->Qwen, 赛审->session) while rejecting invented names (口喷鸡->Claude, 门槛->LinkedIn,
+    worker->worktree, Code Mode->Codex, AI hot->VPHOT, disguise->DeepSeek)."""
+    h, f = _key(heard), _key(term)
+    if not h or not f:
+        return False
+    if h == f:
+        return True
+    sk = lambda s: re.sub(r"[aeiou]", "", s)  # noqa: E731
+    sim = lambda a, b: 1 - _lev(a, b) / max(len(a), len(b), 1)  # noqa: E731
+    has_cjk_h, has_cjk_f = bool(_CJK_RE.search(heard)), bool(_CJK_RE.search(term))
+    if not has_cjk_h and not has_cjk_f:
+        p1, q1 = _phonetic(heard), _phonetic(term)
+        sk1, sk2 = sk(p1), sk(q1)
+        sr, ss = sim(p1, q1), sim(sk1, sk2)
+        if p1 == q1 or (len(sk1) >= 2 and sk1 == sk2 and sr >= 0.5):
+            return True
+        if len(h) >= 3 and f.startswith(h) and len(h) / len(f) >= 0.55 and not common_word(heard.strip()):
+            return True
+        if common_word(heard.strip()):
+            return (sr >= 0.66 and (p1.startswith(q1) or q1.startswith(p1))) or (sr >= 0.74 and ss >= 0.80)
+        return (sr >= 0.62 and ss >= 0.65) or sr >= 0.67
+    if has_cjk_h and has_cjk_f:
+        p1, q1 = _phonetic(heard), _phonetic(term)
+        return p1 == q1 or sim(p1, q1) >= 0.7
+    p1 = _phonetic(heard, cross=True)
+    cands = [_phonetic(term, cross=True)]
+    cjk_n = len(_CJK_RE.findall(heard))
+    if term.isalpha() and term.isupper() and 2 <= len(term) <= 5 and cjk_n >= 2:
+        cands.append(_phonetic(term, acronym=True, cross=True))
+    best_r = max(sim(p1, q) for q in cands)
+    best_s = max(sim(sk(p1), sk(q)) for q in cands)
+    return best_r >= 0.55 or (best_s >= 0.75 and best_r >= 0.33 and len(sk(p1)) >= 2)
+
+
+def span_sounds_like(raw_slice: str, term: str, sounds_like: list[str] | tuple[str, ...] = ()) -> bool:
+    """Whether `raw_slice` (or any contiguous token sub-span inside it, ignoring bundled fillers) matches `term`
+    either via explicit `sounds_like` aliases or `sounds_like_term()`."""
+    if not raw_slice or not term:
+        return False
+    low_k = _key(raw_slice)
+    if any(_key(sl) and _key(sl) in low_k for sl in sounds_like):
+        return True
+    if sounds_like_term(raw_slice, term):
+        return True
+    toks = _tokens(raw_slice)
+    n = len(toks)
+    if n <= 1:
+        return False
+    max_w = min(n, max(6, len(_tokens(term)) + 3))
+    for i in range(n):
+        for j in range(i + 1, min(n, i + max_w) + 1):
+            if i == 0 and j == n:
+                continue
+            sub = raw_slice[toks[i][1]:toks[j - 1][2]]
+            if sounds_like_term(sub, term):
+                return True
+    return False
+
+
 SENTENCE_PUNCT = "，。、；：！？,;:!?…"
 
 
@@ -652,9 +772,84 @@ def learn(raw: str, corrected: str, explicit: bool = True, path: Path | None = N
     return {"ok": True, "fixes": found, "path": str(path), "written": written}
 
 
+def add_terms(terms: list[str | dict], *, rename: dict[str, str] | None = None,
+              path: Path | None = None, dry_run: bool = False) -> dict:
+    """Add manual active terms (with optional `sounds_like` lists) and/or rename existing terms atomically."""
+    path = Path(path) if path else vocab_file()
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            doc = {}
+    except (OSError, ValueError):
+        doc = {}
+    doc.setdefault("schema", SCHEMA)
+    rows = doc.setdefault("terms", [])
+    renamed, added, updated = [], [], []
+    if rename:
+        for old, new in rename.items():
+            old_s, new_s = old.strip(), new.strip()
+            if not old_s or not new_s or old_s == new_s:
+                continue
+            src_row = next((r for r in rows if r.get("term") == old_s), None)
+            if src_row is None:
+                continue
+            dst_row = next((r for r in rows if r is not src_row and str(r.get("term") or "").lower() == new_s.lower()), None)
+            if dst_row is not None:
+                dst_row["term"] = new_s
+                dst_row["hits"] = int(dst_row.get("hits") or 0) + int(src_row.get("hits") or 0)
+                if src_row.get("state") == "active":
+                    dst_row["state"] = "active"
+                sl = dst_row.setdefault("sounds_like", [])
+                for s in src_row.get("sounds_like") or []:
+                    if s and s.lower() not in {x.lower() for x in sl} and s.lower() != new_s.lower():
+                        sl.append(s)
+                rows.remove(src_row)
+            else:
+                src_row["term"] = new_s
+            renamed.append(f"{old_s}→{new_s}")
+    by_low = {str(r.get("term") or "").lower(): r for r in rows}
+    for item in terms:
+        if isinstance(item, str):
+            name, sls = item.strip(), []
+        else:
+            name = str(item.get("term") or "").strip()
+            sls = [str(s).strip() for s in item.get("sounds_like") or [] if str(s).strip()]
+        if not name or has_sentence_punctuation(name):
+            continue
+        cur = by_low.get(name.lower())
+        if cur is not None:
+            changed = False
+            if cur.get("state") in ("suggested",):
+                cur["state"] = "active"
+                changed = True
+            if cur.get("term") != name and cur.get("state") == "active":
+                cur["term"] = name
+                changed = True
+            sl = cur.setdefault("sounds_like", [])
+            for s in sls:
+                if s not in sl and _key(s) != _key(name):
+                    sl.append(s)
+                    changed = True
+            if changed:
+                updated.append(name)
+            continue
+        entry = {"term": name, "sounds_like": [s for s in sls if _key(s) != _key(name)],
+                 "source": "manual", "state": "active", "added": _now(), "hits": 0, "seen": 1}
+        rows.append(entry)
+        by_low[name.lower()] = entry
+        added.append(name)
+    written = bool((added or updated or renamed) and not dry_run)
+    if written:
+        _write_doc(path, doc)
+    return {"ok": True, "added": added, "updated": updated, "renamed": renamed,
+            "active_total": sum(1 for r in rows if r.get("state", "active") == "active"),
+            "path": str(path), "written": written}
+
+
 def main(argv=None) -> int:
     """dictation_vocab.py learn --raw TEXT --corrected TEXT [--suggest] [--dry-run] [--file PATH]
-    dictation_vocab.py fixes --raw TEXT --corrected TEXT          what would be learned; writes nothing"""
+    dictation_vocab.py fixes --raw TEXT --corrected TEXT          what would be learned; writes nothing
+    dictation_vocab.py add TERM [TERM ...] [--rename OLD=NEW] [--dry-run] [--file PATH]"""
     import argparse
     ap = argparse.ArgumentParser(prog="dictation_vocab.py", description=main.__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -667,10 +862,26 @@ def main(argv=None) -> int:
         if name == "learn":
             p.add_argument("--suggest", action="store_true", help="a new word only as a suggestion (as the watch does)")
             p.add_argument("--dry-run", action="store_true")
+    pa = sub.add_parser("add")
+    pa.add_argument("terms", nargs="*", help="terms to add (or TERM:alias1,alias2)")
+    pa.add_argument("--rename", action="append", default=[], help="rename OLD=NEW")
+    pa.add_argument("--file", help="vocabulary.json")
+    pa.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     path = Path(a.file) if a.file else None
-    out = learn(a.raw, a.corrected, explicit=not getattr(a, "suggest", False), path=path,
-                dry_run=a.cmd == "fixes" or getattr(a, "dry_run", False))
+    if a.cmd == "add":
+        parsed = []
+        for tok in a.terms:
+            if ":" in tok:
+                nm, _, al = tok.partition(":")
+                parsed.append({"term": nm, "sounds_like": [x for x in al.split(",") if x]})
+            else:
+                parsed.append(tok)
+        ren = dict(x.split("=", 1) for x in a.rename if "=" in x)
+        out = add_terms(parsed, rename=ren, path=path, dry_run=a.dry_run)
+    else:
+        out = learn(a.raw, a.corrected, explicit=not getattr(a, "suggest", False), path=path,
+                    dry_run=a.cmd == "fixes" or getattr(a, "dry_run", False))
     print(json.dumps(out, ensure_ascii=False))
     return 0
 

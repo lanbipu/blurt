@@ -43,8 +43,25 @@ func runSelfTest(_ args: [String]) -> Never {
     let old = Date().addingTimeInterval(-40 * 86400)
     hist.append(DictationEntry(id: "d-old", time: old, app: "Notes", bundle: "com.apple.Notes", duration: 2, raw: "嗯 旧的", polished: nil,
                                text: "嗯 旧的", model: nil, fellBack: false, reason: nil, insert: "pasted"))
-    hist.append(DictationEntry(id: "d-a", time: Date(), app: "Notes", bundle: nil, duration: 3, raw: "um hello", polished: "Hello.",
-                               text: "Hello.", model: "qwen3.5-2b", fellBack: false, reason: nil, insert: "pasted"))
+    var entryA = DictationEntry(id: "d-a", time: Date(), app: "Notes", bundle: nil, duration: 3, raw: "um hello", polished: "Hello.",
+                                text: "Hello.", model: "qwen3.5-2b", fellBack: false, reason: nil, insert: "pasted")
+    entryA.cloudError = "timeout"
+    entryA.polishPath = "cloud_structure_light"
+    entryA.unspoken = ["Claude"]
+    entryA.screen = "Squirrel.app | zsh prompt"
+    let ct1 = DictationCloudTiming(service: "deepseek", prepMS: 2, connectMS: 0, ttfbMS: 80, bodyMS: 420,
+                                   totalMS: 500, reused: true, waitMS: 3, hedged: false)
+    let ct2 = DictationCloudTiming(service: "dashscope", prepMS: 1, connectMS: 20, ttfbMS: 120, bodyMS: 500,
+                                   totalMS: 640, reused: false, waitMS: 2, hedged: true, won: "fallback", fallbackFrom: "deepseek")
+    entryA.cloud = [ct1]
+    var entryC = DictationEntry(id: "d-c", time: Date(), app: "Notes", bundle: nil, duration: 2, raw: "auto two",
+                                polished: "Auto two.", text: "Auto two.", model: "deepseek:deepseek-flash",
+                                fellBack: false, reason: nil, insert: "pasted")
+    entryC.cloud = [ct1, ct2]
+    entryA.windows = [["start": 0.0, "end": 3.0, "pieces": [0], "pieces_text": "um hello", "raw": "um hello", "asr_ms": 0,
+                       "cloud_error": "timeout", "second": "hello"]].compactMap(DictationWindowRecord.init(json:))
+    hist.append(entryA)
+    hist.append(entryC)
     hist.append(DictationEntry(id: "d-b", time: Date(), app: nil, bundle: nil, duration: 1, raw: "bye", polished: nil, text: "bye",
                                model: nil, fellBack: true, reason: "timeout", insert: "copied"))
     hist.delete(["d-b"])
@@ -52,8 +69,16 @@ func runSelfTest(_ args: [String]) -> Never {
     let before = hist.load()
     let pruned = hist.prune(days: 30)
     let after = hist.load()
-    check("dictation_history", before.map(\.id) == ["d-a", "d-old"] && before.first?.item == "BA-1" && pruned == 1
-          && after.map(\.id) == ["d-a"] && after.first?.item == "BA-1" && after.first?.polished == "Hello.", after.map(\.id))
+    let backA = after.first { $0.id == "d-a" }
+    let backC = after.first { $0.id == "d-c" }
+    check("dictation_history", Set(before.map(\.id)) == Set(["d-a", "d-c", "d-old"]) && before.first { $0.id == "d-a" }?.item == "BA-1" && pruned == 1
+          && Set(after.map(\.id)) == Set(["d-a", "d-c"]) && backA?.item == "BA-1" && backA?.polished == "Hello."
+          && backA?.cloudError == "timeout" && backA?.polishPath == "cloud_structure_light"
+          && backA?.unspoken == ["Claude"] && backA?.windows?.first?.cloudError == "timeout"
+          && backA?.windows?.first?.second == "hello"
+          && (entryA.json["cloud"] is [String: Any]) && (entryC.json["cloud"] is [[String: Any]])
+          && backA?.cloud == [ct1] && backC?.cloud == [ct1, ct2]
+          && backA?.screen == "Squirrel.app | zsh prompt" && backC?.screen == nil, after.map(\.id))
     try? FileManager.default.removeItem(at: hist.url.deletingLastPathComponent())
 
     // Dictation's listener: a tap made before Input Monitoring is made again once it is granted; Accessibility alone → monitor
@@ -76,6 +101,78 @@ func runSelfTest(_ args: [String]) -> Never {
     check("dictation_vocab", fx.first?.fixed == "Claude Code" && vocab.learn(heard: "cloud code", fixed: "Claude Code") == .suggested("Claude Code")
           && vocab.learn(heard: "cloud code", fixed: "Claude Code") == .learned("Claude Code") && vocab.active().first?.soundsLike == ["cloud code"],
           fx.map { "\($0.heard)→\($0.fixed)" })
+    check("dictation_context_clean",
+          DictationContextSanitizer.clean("────────────────────── \u{276F} ") == ""
+          && DictationContextSanitizer.clean("⠋ Claude Code — \u{001B}[32mok\u{001B}[0m ██") == "Claude Code — ok")
+    // Stage 4a: terminal tail extraction (record-only, never in payload/asrBefore/hint/debugText)
+    let termTop = "Last login: Mon Dec 1\n" + String(repeating: "old scrollback\n", count: 450)
+    let termBottom = "╭────╮\n│ \u{001B}[32m⠋\u{001B}[0m Squirrel.app ██ │\n╰────╯\nprompt_tail" + String(repeating: "\n   \n", count: 60)
+    let termTail = DictationTerminalTail.tail(termTop + termBottom)
+    let rocket = "\u{1F680}"
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}"
+    let emojiSample = "top " + String(repeating: "a", count: 20) + rocket + " mid " + family + " end_tok"
+    let emojiNS = emojiSample as NSString
+    let emojiTail1 = DictationTerminalTail.tail(emojiSample, raw: emojiNS.length - (emojiNS.range(of: rocket).location + 1), chars: 500)
+    let emojiTail2 = DictationTerminalTail.tail(emojiSample, raw: emojiNS.length - (emojiNS.range(of: family).location + 4), chars: 500)
+    let wordsOut = DictationTerminalTail.words(
+        "cd a alpha beta alpha Squirrel.app C++ sk-1234567890abcdef1234567890 01234567890123456789abcdef DictationContextSanitizer",
+        limit: 300
+    )
+    let wordsCap = DictationTerminalTail.words("first second third fourth fifth", limit: 12)
+    var ghosttyCtx = DictationContext()
+    ghosttyCtx.app = "Ghostty"
+    ghosttyCtx.title = "zsh"
+    ghosttyCtx.populate(text: termTop + termBottom, selection: NSRange(location: 0, length: 0), bundle: "com.mitchellh.ghostty")
+    var ghosttySelCtx = DictationContext()
+    ghosttySelCtx.populate(text: termTop + termBottom, selection: NSRange(location: 10, length: 6), bundle: "com.mitchellh.ghostty")
+    var termAppCtx = DictationContext()
+    termAppCtx.populate(text: "hello world cursor", selection: NSRange(location: 6, length: 0), bundle: "com.apple.Terminal")
+    var notesCtx = DictationContext()
+    notesCtx.populate(text: "notes text", selection: NSRange(location: 0, length: 0), bundle: "com.apple.Notes")
+    var screenOnlyCtx = DictationContext()
+    screenOnlyCtx.screen = "tail"
+    check("dictation_terminal_tail",
+          DictationTerminalTail.usesTail(isTerminal: true, selection: NSRange(location: 0, length: 0))
+          && DictationTerminalTail.usesTail(isTerminal: true, selection: NSRange(location: 42, length: 8))
+          && !DictationTerminalTail.usesTail(isTerminal: true, selection: NSRange(location: 120, length: 0))
+          && !DictationTerminalTail.usesTail(isTerminal: false, selection: NSRange(location: 0, length: 0))
+          && !DictationTerminalTail.usesTail(isTerminal: false, selection: NSRange(location: 10, length: 5))
+          && !termTail.contains("Last login") && termTail.contains("Squirrel.app") && termTail.contains("prompt_tail")
+          && !termTail.contains("╭") && termTail.count <= 500
+          && DictationTerminalTail.tail("──────────\n   \n⠋⠙") == ""
+          && emojiTail1.contains(rocket) && emojiTail1.contains("end_tok") && !emojiTail1.contains("\u{FFFD}")
+          && emojiTail2.contains("\u{1F468}") && emojiTail2.contains("\u{1F466}") && emojiTail2.contains("end_tok") && !emojiTail2.contains("\u{FFFD}")
+          && wordsOut == "beta alpha Squirrel.app C++ DictationContextSanitizer"
+          && wordsCap == "fourth fifth"
+          && ghosttyCtx.before.isEmpty && ghosttyCtx.after.isEmpty && ghosttyCtx.selection.isEmpty
+          && ghosttyCtx.screen.contains("Squirrel.app")
+          && ghosttyCtx.payload["screen"] == nil && (ghosttyCtx.payload["after"] as? String) == ""
+          && ghosttyCtx.asrBefore.isEmpty && !ghosttyCtx.hint.contains("Squirrel") && !ghosttyCtx.debugText.contains("Squirrel")
+          && ghosttySelCtx.before.isEmpty && ghosttySelCtx.after.isEmpty && ghosttySelCtx.selection.isEmpty
+          && ghosttySelCtx.screen.contains("Squirrel.app")
+          && termAppCtx.before == "hello " && termAppCtx.after == "world cursor" && termAppCtx.screen.isEmpty
+          && notesCtx.before.isEmpty && notesCtx.after == "notes text" && notesCtx.screen.isEmpty
+          && !screenOnlyCtx.isEmpty)
+    let sm2a = DictationSpeechModels(["selected": "qwen3-asr-1.7b-mlx", "recommended": "qwen3-asr-1.7b-mlx",
+                                      "ready": true, "models": [
+                                          ["id": "qwen3-asr-1.7b-mlx", "installed": true],
+                                          ["id": "sensevoice-small", "installed": true],
+                                          ["id": "fun-asr-nano-mlx", "installed": true],
+                                      ]])
+    let sm2aMlxOnly = DictationSpeechModels(["selected": "qwen3-asr-1.7b-mlx", "recommended": "qwen3-asr-1.7b-mlx",
+                                             "ready": true, "models": [
+                                                 ["id": "qwen3-asr-1.7b-mlx", "installed": true],
+                                                 ["id": "fun-asr-nano-mlx", "installed": true],
+                                             ]])
+    check("dictation_second_model",
+          sm2a?.localSecondModel(ramGB: 16) == nil
+          && sm2a?.localSecondModel(ramGB: 24) == nil
+          && sm2a?.localSecondModel(configured: "auto", ramGB: 16) == "sensevoice-small"
+          && sm2aMlxOnly?.localSecondModel(configured: "auto", ramGB: 16) == nil
+          && sm2aMlxOnly?.localSecondModel(configured: "auto", ramGB: 24) == "fun-asr-nano-mlx"
+          && sm2a?.localSecondModel(configured: "fun-asr-nano-mlx", ramGB: 16) == "fun-asr-nano-mlx"
+          && sm2a?.localSecondModel(configured: "qwen3-asr-1.7b-mlx") == nil
+          && sm2a?.localSecondModel(configured: "off") == nil)
     try? FileManager.default.removeItem(at: vocab.url.deletingLastPathComponent())
 
     // KeyCombo / Config

@@ -672,3 +672,70 @@ class SoundsAlike(unittest.TestCase):
         raw = "我们用空中云会收款"
         self.assertEqual([t["term"] for t in V.relevant(terms, raw)], ["空中云汇"])
         self.assertEqual(V.ranked(terms, raw)[0]["term"], "空中云汇")
+
+
+class Stage2ContextAndVocabScale(unittest.TestCase):
+    def test_sanitize_context_strips_tui_chrome_and_keeps_words(self):
+        self.assertEqual(V.sanitize_context("────────────────────── ❯ "), "")
+        self.assertEqual(V.sanitize_context("⠋⠙⠹⠸ ████ ──"), "")
+        self.assertEqual(V.sanitize_context("\x1b[32mClaude Code\x1b[0m — ⠙ working\x07"), "Claude Code — working")
+        self.assertEqual(V.sanitize_context("src/utils/index.ts"), "src/utils/index.ts")
+
+    def test_ranked_over_64_keeps_context_and_raw_matches_not_insertion_order(self):
+        # 90 terms (> QWEN_MAX_TERMS=64), with the relevant terms at the very end
+        terms = [{"term": f"Filler{i:03d}", "sounds_like": [], "source": "manual", "hits": 5} for i in range(85)]
+        terms += [
+            {"term": "ZetaBlender", "sounds_like": ["布兰德"], "source": "manual", "hits": 0},
+            {"term": "ZetaGhostty", "sounds_like": [], "source": "manual", "hits": 0},
+            {"term": "ZetaBybit", "sounds_like": [], "source": "project", "hits": 0},
+        ]
+        top64 = [t["term"] for t in V.ranked(terms, raw="打开布兰德", context="Ghostty\nZetaBybit", limit=V.QWEN_MAX_TERMS)]
+        self.assertEqual(len(top64), V.QWEN_MAX_TERMS)
+        self.assertIn("ZetaBlender", top64[:3])
+        self.assertIn("ZetaBybit", top64[:5])
+        # limit=None keeps every active term uncapped (for polish)
+        all_ranked = V.ranked(terms, raw="打开布兰德", context="ZetaBybit", limit=None)
+        self.assertEqual(len(all_ranked), len(terms))
+        self.assertEqual(all_ranked[0]["term"], "ZetaBlender")
+
+    def test_add_terms_and_rename(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "vocabulary.json"
+            p.write_text(json.dumps({"schema": V.SCHEMA, "terms": [
+                {"term": "Linkedin", "sounds_like": [], "source": "manual", "state": "active", "hits": 0, "seen": 1},
+            ]}))
+            r = V.add_terms([{"term": "Blender", "sounds_like": ["布兰德"]}, "Ghostty"],
+                            rename={"Linkedin": "LinkedIn"}, path=p)
+            self.assertTrue(r["written"])
+            self.assertEqual(r["renamed"], ["Linkedin→LinkedIn"])
+            loaded = {t["term"]: t for t in V.load(p)}
+            self.assertIn("LinkedIn", loaded)
+            self.assertNotIn("Linkedin", loaded)
+            self.assertEqual(loaded["Blender"]["sounds_like"], ["布兰德"])
+
+    def test_ranked_keeps_high_hit_default_terms_ahead_of_zero_hit_manual_terms(self):
+        # Adding 50+ zero-hit manual terms must NOT bury high-hit defaults (e.g. Claude with 53 hits) at the tail of
+        # Qwen3-ASR's 64-term prompt where biasing decays.
+        terms = [{"term": f"Manual{i:02d}", "sounds_like": [], "source": "manual", "hits": 0} for i in range(55)]
+        terms += [
+            {"term": "Claude", "sounds_like": ["Cloud"], "source": "default", "hits": 53},
+            {"term": "Claude Code", "sounds_like": [], "source": "default", "hits": 18},
+            {"term": "UnusedDefault", "sounds_like": [], "source": "default", "hits": 0},
+        ]
+        top64 = [t["term"] for t in V.ranked(terms, raw="", context="", limit=V.QWEN_MAX_TERMS)]
+        self.assertEqual(top64[:2], ["Claude", "Claude Code"])
+        self.assertLess(top64.index("Manual00"), top64.index("UnusedDefault"))
+
+    def test_add_terms_rename_collision_merges_without_duplicates(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "vocabulary.json"
+            p.write_text(json.dumps({"schema": V.SCHEMA, "terms": [
+                {"term": "Linkedin", "sounds_like": ["领英"], "source": "manual", "state": "active", "hits": 3, "seen": 2},
+                {"term": "LinkedIn", "sounds_like": ["link in"], "source": "default", "state": "active", "hits": 5, "seen": 1},
+            ]}))
+            r = V.add_terms([], rename={"Linkedin": "LinkedIn"}, path=p)
+            self.assertTrue(r["written"])
+            rows = V.load(p)
+            self.assertEqual([t["term"] for t in rows], ["LinkedIn"])
+            self.assertEqual(rows[0]["hits"], 8)
+            self.assertEqual(set(rows[0]["sounds_like"]), {"领英", "link in"})

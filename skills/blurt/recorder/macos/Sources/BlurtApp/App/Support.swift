@@ -91,7 +91,8 @@ func emit(_ obj: [String: Any]) {
 enum CaptureLog {
     static let logger = Logger(subsystem: "dev.blurt.recorder", category: "capture")
     static let events: Set<String> = ["snap_failed", "screen_help", "still_late", "still_timeout", "snap_still_fallback", "screen_text",
-                                      "screen_text_failed", "dictation_slow", "dictation_polish_skip", "dictation_polish_skipped"]
+                                      "screen_text_failed", "dictation_slow", "dictation_polish_skip", "dictation_polish_skipped",
+                                      "dictation_cloud_slow"]
 
     static func line(_ obj: [String: Any]) -> String? {
         guard let e = obj["event"] as? String, events.contains(e) else { return nil }

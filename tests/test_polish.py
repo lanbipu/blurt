@@ -251,6 +251,9 @@ class Repair(unittest.TestCase):
 
     def test_dropped_phrases_come_back(self):
         for c in self.overdelete():
+            if "filler-keep" in (c.get("tags") or []):
+                # 1–2 unit filler-keep counterexamples (然后/其实/的话/对吧) are <= DROP_MAX and test model restraint, not repair()
+                continue
             fixed, _spans = polish.repair(c["input"], c["bad"])
             if c["id"] == "od-09":
                 # 「凌晨」, two units on their own: the size of a filler — the one loss the mechanical repair lets by
@@ -275,8 +278,33 @@ class Repair(unittest.TestCase):
         self.assertEqual(fixed, "我们这周新增了三千五百个用户，留存大概是百分之四十二点五。")
         for said, wrote, same in [("三十", "30", True), ("十七点二", "17.2", True), ("五零零", "500", True),
                                   ("二点三点一", "2.3.1", True), ("三万两千", "32000", True), ("一点二万", "12000", True),
-                                  ("一点二万", "一万二", False), ("两百五", "250", False), ("三千五百", "三千五", False)]:
+                                  ("一点二万", "一万二", False), ("两百五", "250", False), ("三千五百", "三千五", False),
+                                  ("百分之六", "6%", True), ("百分之九", "9%", True), ("百分之九十", "90%", True),
+                                  ("百分之四十五", "45%", True), ("百分之二点五", "2.5%", True),
+                                  ("百分之九", "6%", False), ("百分之九", "9", False), ("九", "9%", False)]:
             self.assertEqual(polish.same_number(said, wrote), same, (said, wrote))
+
+    def test_percent_in_digits_is_not_corrupted_by_repair(self):
+        # Stage 1a: 百分之N → N% must stay N% (never repaired into 百分之N%); wrong percent replaces the % too
+        for raw, out in [
+            ("现在放大到百分之六就可以了。", "现在放大到 6% 就可以了。"),
+            ("把头顶留白缩到百分之九。", "把头顶留白缩到 9%。"),
+            ("覆盖率要达到百分之九十以上。", "覆盖率要达到 90% 以上。"),
+            ("这个月的留存大概是百分之四十五。", "这个月的留存大概是 45%。"),
+            ("手续费降到了百分之二点五。", "手续费降到了 2.5%。"),
+        ]:
+            fixed, spans = polish.repair(raw, out)
+            self.assertEqual(fixed, out, (raw, fixed))
+            self.assertEqual(spans, [], (raw, spans))
+            self.assertTrue(polish.guard(raw, fixed)["pass"], raw)
+        # wrong percentage value replaces the whole N% (never leaves a stray %)
+        fixed, spans = polish.repair("把头顶留白缩到百分之九。", "把头顶留白缩到 6%。")
+        self.assertEqual(fixed, "把头顶留白缩到百分之九。")
+        self.assertNotIn("%", fixed)
+        self.assertEqual(spans, ["6%→百分之九"])
+        # dropped percent sign goes back
+        fixed, spans = polish.repair("留存大概是百分之四十五。", "留存大概是 45。")
+        self.assertEqual(fixed, "留存大概是百分之四十五。")
 
     def test_hesitations_and_stutters_may_go(self):
         for raw, out in [("嗯嗯那个我我我想说的是这个先放一放", "我想说的是，这个先放一放。"),
@@ -316,6 +344,29 @@ class Repair(unittest.TestCase):
         raw = "嗯如果明天下雨的话我们就改成线上开会不下雨就还是去公司然后周五之前把方案发给我"
         fixed, spans = polish.repair(raw, "周五前发方案。")
         self.assertGreater(polish.repaired_share(raw, spans), polish.REPAIR_MAX)
+
+    def test_spelled_out_words_do_not_trigger_repair_unspoken_or_kept_content_rollbacks(self):
+        # Stage 3: _join_spelled aligns spelled-out letters when the joined word appears on the other side
+        fixed, spans = polish.repair("那个 S Q U I R R E L 的架构设计一个方案", "Squirrel 的架构设计一个方案。")
+        self.assertEqual(fixed, "Squirrel 的架构设计一个方案。")
+        self.assertEqual(spans, [])
+
+        fixed2, spans2 = polish.repair("跨 A P P 的调用", "跨 App 的调用。")
+        self.assertEqual(fixed2, "跨 App 的调用。")
+        self.assertEqual(spans2, [])
+
+        # Separate single letters that do NOT form a word on the other side stay separate
+        fixed3, spans3 = polish.repair("选 A B 两个方案", "选 A、B 两个方案。")
+        self.assertEqual(fixed3, "选 A、B 两个方案。")
+        self.assertEqual(spans3, [])
+
+        # unspoken_terms accepts short spelled-out vocab terms (e.g. A P P -> App)
+        u_out, u_rev = polish.unspoken_terms("用 A P P 写一个", "用 App 写一个。", [{"term": "App"}])
+        self.assertEqual((u_out, u_rev), ("用 App 写一个。", []))
+
+        # kept_content aligns spelled-out words cleanly too
+        kc = polish.kept_content("参考 S Q U I R R E L 的架构设计一个方案", "参考 Squirrel 的架构设计一个方案。")
+        self.assertTrue(kc["pass"], kc)
 
     def test_adaptive_idle(self):
         from _common import adaptive_idle
@@ -365,6 +416,16 @@ class CleanOutput(unittest.TestCase):
         self.assertEqual(polish.units("They're here."), ["they're", "here"])
         self.assertEqual(polish.units(polish.collapse_repeats("嗯嗯那个我我我觉得")), ["嗯", "那", "个", "我", "觉", "得"])
         self.assertEqual(polish.units(polish.collapse_repeats("the the button")), ["the", "button"])
+        # Stage 3: spelled-out runs of >= 3 letters keep doubled letters intact while 2-letter stutters still collapse
+        self.assertEqual(polish.collapse_repeats("参考 S Q U I R R E L 的架构"), "参考 squirrel 的架构")
+        self.assertEqual(polish.collapse_repeats("跨 A P P 调用"), "跨 app 调用")
+        self.assertEqual(polish.collapse_repeats("用 G O O G L E 搜索"), "用 google 搜索")
+        self.assertEqual(polish.collapse_repeats("装 S S L 证书"), "装 ssl 证书")
+        self.assertEqual(polish.collapse_repeats("I I think"), "i think")
+        self.assertEqual(polish.collapse_repeats("the the button"), "the button")
+        # unit_spans global behavior stays unchanged
+        self.assertEqual([u for u, _, _ in polish.unit_spans("选 A B 两个方案")], ["选", "a", "b", "两", "个", "方", "案"])
+        self.assertEqual([u for u, _, _ in polish.unit_spans("跨 A P P")], ["跨", "a", "p", "p"])
 
 
 class Score(unittest.TestCase):
@@ -379,6 +440,48 @@ class Score(unittest.TestCase):
         u = {"input": "Run npm install.", "reference": "Run npm install.", "untouched": True}
         self.assertTrue(polish.score(u, "Run npm install")["untouched_ok"])       # punctuation doesn't count
         self.assertFalse(polish.score(u, "Run `npm i`.")["untouched_ok"])
+
+    def test_case_keep_and_case_drop_distinguish_casing_and_spaced_spelling(self):
+        c = {
+            "input": "参考 S Q U I R R E L 的架构设计一个方案",
+            "reference": "参考 Squirrel 的架构设计一个方案。",
+            "case_keep": ["Squirrel"],
+            "case_drop": ["SQUIRREL"],
+            "drop": ["S Q U I R R E L"],
+        }
+        s_ok = polish.score(c, "参考 Squirrel 的架构设计一个方案。")
+        self.assertTrue(s_ok["kept"] and s_ok["dropped_ok"])
+        self.assertEqual(s_ok["missing"], [])
+        self.assertEqual(s_ok["leaked"], [])
+
+        s_caps = polish.score(c, "参考 SQUIRREL 的架构设计一个方案。")
+        self.assertFalse(s_caps["kept"])
+        self.assertFalse(s_caps["dropped_ok"])
+        self.assertEqual(s_caps["missing"], ["Squirrel"])
+        self.assertEqual(s_caps["leaked"], ["SQUIRREL"])
+
+        s_spaced = polish.score(c, "参考 S Q U I R R E L 的架构设计一个方案。")
+        self.assertFalse(s_spaced["kept"])
+        self.assertFalse(s_spaced["dropped_ok"])
+        self.assertEqual(s_spaced["missing"], ["Squirrel"])
+        self.assertEqual(s_spaced["leaked"], ["S Q U I R R E L"])
+
+        s_lower = polish.score(c, "参考 squirrel 的架构设计一个方案。")
+        self.assertFalse(s_lower["kept"])
+        self.assertTrue(s_lower["dropped_ok"])
+        self.assertEqual(s_lower["missing"], ["Squirrel"])
+
+        # Whole-word boundary works when adjacent to CJK, without matching substrings inside longer ASCII words
+        self.assertTrue(polish.score(c, "参考Squirrel的架构")["kept"])
+        anti_c = {"input": "我只打了 A N T I 就会自动补全", "reference": "我只打了 anti 就会自动补全。",
+                  "case_keep": ["anti"], "case_drop": ["ANTI"]}
+        self.assertTrue(polish.score(anti_c, "我只打了anti就会自动补全")["kept"])
+        self.assertFalse(polish.score(anti_c, "我只打了 antigravity 就会自动补全")["kept"])
+        ab_c = {"input": "A B 两个方案选一个", "reference": "A、B 两个方案选一个。",
+                "keep": ["A", "B"], "case_drop": ["AB"]}
+        self.assertTrue(polish.score(ab_c, "A、B 两个方案选一个。")["dropped_ok"])
+        self.assertTrue(polish.score(ab_c, "ABC 两个方案选一个。")["dropped_ok"])
+        self.assertFalse(polish.score(ab_c, "AB 两个方案选一个。")["dropped_ok"])
 
 
 class Registry(unittest.TestCase):
@@ -947,3 +1050,358 @@ class Translate(unittest.TestCase):
         r = e.translate("在本地安装一下这个版本，我来测试一下。", "en", check=True)
         self.assertEqual((r["fell_back"], r["reason"], r["text"]), (True, "untranslated", "在本地安装一下这个版本，我来测试一下。"))
         self.assertEqual(r["translated"], "在本地安装这个版本")
+
+
+class WrittenFormsFixture(unittest.TestCase):
+    """Stage 0a fixture integrity + symbol-aware polish.score()."""
+
+    FIXTURE = ROOT / "tests" / "fixtures" / "dictation_written_forms.jsonl"
+
+    def test_fixture_schema_and_references_pass_score(self):
+        rows = [json.loads(ln) for ln in self.FIXTURE.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(rows), 45)
+        ids = set()
+        neg = 0
+        for c in rows:
+            self.assertNotIn(c["id"], ids)
+            ids.add(c["id"])
+            s = polish.score(c, c["reference"])
+            self.assertTrue(s["kept"], f"{c['id']}: reference missed keep {s['missing']}")
+            self.assertTrue(s["dropped_ok"], f"{c['id']}: reference leaked drop {s['leaked']}")
+            if "counterexample" in c["tags"]:
+                neg += 1
+            if c.get("untouched"):
+                self.assertTrue(s["untouched_ok"], c["id"])
+        self.assertGreaterEqual(neg, 6)
+
+    def test_fixture_eval_words_do_not_appear_in_any_prompt(self):
+        import polish_cloud
+        prompts = "\n".join([
+            polish.SYSTEM, polish.SYSTEM_STRUCTURE, polish.SYSTEM_ORGANIZE,
+            str(polish.EXAMPLES), str(polish.STRUCTURE_EXAMPLES), str(polish.ORGANIZE_EXAMPLES),
+            polish_cloud.WRITTEN_FORMS, polish_cloud.LIGHT, str(polish_cloud.EXAMPLES),
+        ]).lower()
+        for word in ("squirrel", "paste", "redis", "anti", "https", "vps", "ssl", "spotlight", "superlight"):
+            self.assertNotIn(word, prompts, f"fixture word {word!r} leaked into prompt")
+
+    def test_symbol_aware_score_catches_unformatted_and_false_conversions(self):
+        cmd_case = {"input": "先执行一下 slash ask", "reference": "先执行一下 /ask。",
+                    "keep": ["/ask"], "drop": ["slash"]}
+        self.assertFalse(polish.score(cmd_case, "先执行一下 slash ask。")["kept"])
+        self.assertTrue(polish.score(cmd_case, "先执行一下 /ask。")["kept"])
+        neg_case = {"input": "文档里这个斜杠是什么意思？", "reference": "文档里这个斜杠是什么意思？",
+                    "keep": ["斜杠"], "drop": ["/"], "untouched": True}
+        self.assertFalse(polish.score(neg_case, "文档里这个 / 是什么意思？")["dropped_ok"])
+        self.assertTrue(polish.score(neg_case, "文档里这个斜杠是什么意思？")["dropped_ok"])
+
+
+class UnspokenTermsGuard(unittest.TestCase):
+    """Stage 3: mechanical unspoken-terms guard blocks hallucinated vocab/app/title names while keeping real fixes."""
+
+    def test_unspoken_terms_fixture(self):
+        path = Path(__file__).parent / "fixtures" / "polish_unspoken_terms.jsonl"
+        cases = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(cases), 30)
+        for c in cases:
+            with self.subTest(id=c["id"]):
+                terms = polish.vocab.normalize(c.get("terms") or [])
+                fixed, rev = polish.unspoken_terms(c["raw"], c["out"], terms, c.get("context"), c.get("second"))
+                self.assertEqual(sorted(rev), sorted(c["expect_reverted"]), f"{c['id']}: {fixed!r}")
+                if c.get("expect_contains"):
+                    self.assertIn(c["expect_contains"], fixed, f"{c['id']}: {fixed!r}")
+                for bad in c.get("expect_absent") or []:
+                    self.assertNotIn(bad, fixed, f"{c['id']}: {fixed!r}")
+
+    def test_repair_does_not_blindly_allow_unspoken_vocab_replacement(self):
+        # Replacing a 5-unit spoken phrase with an unrelated allowed vocab term ("Claude") is no longer blindly kept
+        raw = "我在这台机器里面查了一下记录"
+        out = "我在 Claude 里面查了一下记录"
+        fixed, spans = polish.repair(raw, out, allowed={"claude"})
+        self.assertTrue(spans)
+        self.assertNotIn("Claude", fixed)
+        # Replacing a phonetically matching CJK transliteration ("迪普西克" -> "DeepSeek") IS kept
+        fixed2, spans2 = polish.repair("我用迪普西克跑了测试", "我用 DeepSeek 跑了测试", allowed={"deepseek"})
+        self.assertEqual(spans2, [])
+        self.assertEqual(fixed2, "我用 DeepSeek 跑了测试")
+
+    def test_false_corrections_fixture_produces_zero_unspoken_reverts_when_kept_as_said(self):
+        path = Path(__file__).parent / "fixtures" / "dictation_false_corrections.jsonl"
+        rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        terms = polish.vocab.normalize(["Claude", "Claude Code", "Cursor", "Gemini", "DeepSeek", "Codex", "worktree", "blurt", "OpenAI"])
+        for r in rows:
+            fixed, rev = polish.unspoken_terms(r["text"], r["text"], terms)
+            self.assertEqual(rev, [])
+            self.assertEqual(fixed, r["text"])
+
+
+class Stage4WrittenFormsAndCloudNumbers(unittest.TestCase):
+    def test_same_number_written_forms(self):
+        for a, b in [
+            ("幺九九点九九", "199.99"),
+            ("幺九九点九九", "$199.99"),
+            ("一百三十三", "¥133"),
+            ("五十", "€50"),
+            ("两百", "£200"),
+            ("十七点二点一", "17.2.1"),
+            ("幺九二点幺六八点幺点幺", "192.168.1.1"),
+            ("三点二十", "3:20"),
+            ("九点半", "9:30"),
+            ("八点整", "8:00"),
+            ("七点零五", "7:05"),
+            ("百分之六十", "60%"),
+        ]:
+            self.assertTrue(polish.same_number(a, b), f"{a} vs {b}")
+        for a, b in [
+            ("幺九九点九九", "99.99"),
+            ("幺九九点九九", "$99.99"),
+            ("三十", "3"),
+            ("三点二十", "15:20"),     # no 12h -> 24h conversion
+            ("九点半", "9:20"),
+            ("四十二点零五", "42.5"),
+        ]:
+            self.assertFalse(polish.same_number(a, b), f"{a} vs {b}")
+
+    def test_numbers_only_repair_catches_drift_and_allows_self_correction_and_lists(self):
+        # Catches 幺九九点九九 -> 99.99 and V 三十 -> V3
+        fixed, spans = polish.repair("订阅费是幺九九点九九美元", "订阅费是 $99.99。", numbers_only=True)
+        self.assertTrue(spans and "幺九九点九九" in fixed)
+        fixed2, spans2 = polish.repair("把模型切到 V 三十试试", "把模型切到 V3 试试。", numbers_only=True)
+        self.assertTrue(spans2 and "三十" in fixed2)
+        # Allows valid conversion + self-correction + list numbering + filler removal
+        for raw, out in [
+            ("嗯那个预算大概是五万，我是说八万块左右", "预算大概是 8 万块左右。"),
+            ("订阅费是幺九九点九九美元", "订阅费是 $199.99。"),
+            ("我们下午三点二十开会，九点半集合", "我们下午 3:20 开会，9:30 集合。"),
+            ("首先做测试，其次写文档", "1. 做测试\n2. 写文档"),
+        ]:
+            f_, sp_ = polish.repair(raw, out, numbers_only=True)
+            self.assertEqual(sp_, [], f"{raw} -> {out} wrongly repaired to {f_}")
+
+    def test_enumeration_fixture_passes_structured_cloud_guard(self):
+        path = Path(__file__).parent / "fixtures" / "polish_enumeration.jsonl"
+        rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(rows), 6)
+        for r in rows:
+            g = polish.guard(r["input"], r["reference"], mode="structured", cloud=True)
+            self.assertTrue(g["pass"], f"{r['id']}: {g}")
+            self.assertGreaterEqual(polish.list_lines(r["reference"]), r["min_list_lines"], r["id"])
+
+
+class Stage5eOrganizeAndKeptContent(unittest.TestCase):
+    def test_organize_examples_and_good_edits_pass_kept_content(self):
+        # All 3 few-shot examples in ORGANIZE_EXAMPLES (strip prompt header) pass kept_content
+        for q, a in polish.ORGANIZE_EXAMPLES:
+            raw = q.split("Dictation: ", 1)[-1]
+            kc = polish.kept_content(raw, a, [{"term": "Blender"}, {"term": "OpenRV"}, {"term": "UE"}])
+            self.assertTrue(kc["pass"], f"example failed kept_content: {kc}\nraw={raw}\nout={a}")
+        # Written forms notation bijection (slash -> /, dot -> ., Command Shift -> ⌘⇧)
+        kc_wf = polish.kept_content(
+            "终端里跑一下 slash ask，看一下 agents 点 md，按 Command Shift 加 E 导出",
+            "终端里跑一下 /ask，看一下 agents.md，按 ⌘⇧E 导出。",
+        )
+        self.assertTrue(kc_wf["pass"], kc_wf)
+        # Phonetic homophone fix (cloud -> Claude) and self-correction on number (两点哦不三点 -> 3:00)
+        kc_fix = polish.kept_content(
+            "我用 cloud code 测试了一下，下午两点哦不三点开会，预算五万，不对，八万块。",
+            "我用 Claude Code 测试了一下，下午 3:00 开会，预算 8 万块。",
+            [{"term": "Claude Code"}],
+        )
+        self.assertTrue(kc_fix["pass"], kc_fix)
+
+    def test_kept_content_rejects_dropped_numbers_terms_and_summaries(self):
+        # Dropped number
+        r1 = polish.kept_content(
+            "明天下午三点开会，另外需要准备五万块预算和两台测试机。",
+            "明天下午 3:00 开会，另外需要准备两台测试机。",
+        )
+        self.assertFalse(r1["pass"])
+        self.assertEqual(r1["reason"], "number_lost")
+        # Dropped English word in mixed take
+        r2 = polish.kept_content(
+            "先把 Blender 的模型导出，再放到 OpenRV 里面看序列帧。",
+            "先把 Blender 的模型导出，再看序列帧。",
+            [{"term": "Blender"}, {"term": "OpenRV"}],
+        )
+        self.assertFalse(r2["pass"])
+        self.assertEqual(r2["reason"], "term_lost")
+        # Summarized / dropped prose clauses (no numbers dropped -> caught by bigram_low or shrunk)
+        raw_long = (
+            "我们这周要把登录流程重新梳理，前端需要支持扫码和手机号登录方式，"
+            "后端要把风控限流规则加上去，测试同学负责补全异常断网和弱网环境下的回归用例，"
+            "最后周五下午四点前把灰度发布方案发到群里大家评审。"
+        )
+        summary = "这周梳理登录流程，周五下午 4:00 前发灰度方案评审。"
+        r3 = polish.kept_content(raw_long, summary)
+        self.assertFalse(r3["pass"])
+        self.assertIn(r3["reason"], ("bigram_low", "shrunk"))
+
+    def test_engine_organize_falls_back_to_structured_when_kept_content_fails(self):
+        import polish_cloud
+        raw = "明天下午三点开会，需要准备五万块预算和两台测试机，记得同步给研发。"
+        calls = []
+
+        def fake_complete(cfg, msgs, timeout, max_tokens, allow_empty=False):
+            calls.append(msgs[0]["content"][:40])
+            if len(calls) == 1:
+                # Organize response drops "五万块" -> kept_content rejects -> falls back to cloud structure
+                return {"text": "明天下午 3:00 开会，准备两台测试机，记得同步给研发。", "usage": {}, "ms": 50}
+            return {"text": "明天下午 3:00 开会，需要准备 5 万块预算和 2 台测试机，记得同步给研发。", "usage": {}, "ms": 40}
+
+        with mock.patch.object(polish_cloud, "complete", side_effect=fake_complete):
+            res = polish.Engine().organize(
+                raw, cloud={"provider": "deepseek", "key": "test-key"}, local_fallback=False,
+            )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res.get("organize_fallback"), "cloud_organize_number_lost")
+        self.assertFalse(res.get("fell_back"))
+        self.assertIn("5 万", res["text"])
+
+
+class Stage6ServeConcurrency(unittest.TestCase):
+    def test_serve_runs_cloud_requests_in_parallel_and_handles_cloud_warm(self):
+        import polish_cloud
+        saved = (polish.ensure_mlx, polish.throttle, polish.supported)
+        polish.ensure_mlx = lambda: None
+        polish.throttle = lambda _p=None, serve=False: {}
+        polish.supported = lambda: False
+
+        def slow_complete(cfg, msgs, timeout, max_tokens, allow_empty=False):
+            time.sleep(0.3)
+            return {"text": "好的，收到。", "usage": {}, "ms": 300,
+                    "timing": {"connect_ms": 0, "ttfb_ms": 295, "total_ms": 300, "reused": True}}
+
+        args = argparse.Namespace(preload=False, model_id=None, priority=None, idle=600, exit_after=1800, parent=None)
+        th = threading.Thread(target=lambda: polish.cmd_serve(args), daemon=True)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                 mock.patch.object(polish_cloud, "complete", side_effect=slow_complete), \
+                 mock.patch.object(polish_cloud, "warm", return_value={"ok": True, "reused": False, "ms": 12}):
+                th.start()
+                deadline = time.time() + 5
+                while not polish.SERVE_FILE.exists() and time.time() < deadline:
+                    time.sleep(0.02)
+                warm_r = polish._server_call({"cmd": "cloud_warm", "cloud": {"provider": "deepseek", "key": "k"}}, 5)
+                self.assertTrue(warm_r and warm_r.get("ok"))
+                cloud_cfg = {"provider": "deepseek", "key": "k"}
+                results = []
+                t0 = time.perf_counter()
+                t1 = threading.Thread(target=lambda: results.append(
+                    polish._server_call({"cmd": "polish", "text": "嗯好的收到", "vocab": [], "cloud": cloud_cfg,
+                                         "local_fallback": False}, 5)))
+                t2 = threading.Thread(target=lambda: results.append(
+                    polish._server_call({"cmd": "structure", "text": "嗯好的收到", "vocab": [], "cloud": cloud_cfg,
+                                         "local_fallback": False, "light": True}, 5)))
+                t1.start(); t2.start(); t1.join(); t2.join()
+                elapsed = time.perf_counter() - t0
+                self.assertEqual(len(results), 2)
+                self.assertTrue(all(r and r.get("ok") and not r.get("fell_back") for r in results), results)
+                self.assertLess(elapsed, 0.52, f"cloud polish + structure serialized ({elapsed:.3f}s)")
+                polish._server_call({"cmd": "exit"}, 5)
+                th.join(5)
+        finally:
+            polish.ensure_mlx, polish.throttle, polish.supported = saved
+        self.assertFalse(polish.SERVE_FILE.exists())
+
+
+class ReviewFixesRegression(unittest.TestCase):
+    """Regression coverage for all P0/P1/P2 findings from the holistic code review."""
+
+    def test_p0_2_numbers_only_repair_preserves_dates_ranges_ratios_and_colloquial_numbers(self):
+        # All valid written forms must pass repair(numbers_only=True) untouched (0 false reverts)
+        valid_pairs = [
+            ("日期是二零二六年十二月三号", "日期是 2026-12-03。"),
+            ("大概十到二十个人", "大概 10-20 个人。"),
+            ("下午三点到五点开会", "下午 3:00-5:00 开会。"),
+            ("早上九点半到十点半", "早上 9:30-10:30。"),
+            ("端口是八零八零和八零八一", "端口是 8080/8081。"),
+            ("完成了三分之一", "完成了 1/3。"),
+            ("预算大概五千到八千元", "预算大概 ¥5000-8000。"),
+            ("比例是一比二", "比例是 1:2。"),
+            ("耗时两分十八秒", "耗时 2:18。"),
+            ("预算大概一万二", "预算大概 12000。"),
+            ("大概两千五百块", "大概 2500 块。"),
+            ("下午三点一刻开会", "下午 3:15 开会。"),
+            ("下午三点三刻集合", "下午 3:45 集合。"),
+            ("支持 H 点二六四和 H 点二六五编码", "支持 H.264 和 H.265 编码。"),
+        ]
+        for raw, out in valid_pairs:
+            fixed, spans = polish.repair(raw, out, numbers_only=True)
+            self.assertEqual(spans, [], f"{raw} -> {out} wrongly repaired to {fixed!r}")
+            self.assertEqual(fixed, out)
+        # Real drift on currency must NOT leave a stray "$" behind
+        fixed, spans = polish.repair("订阅费是幺九九点九九美元", "订阅费是 $99.99。", numbers_only=True)
+        self.assertTrue(spans)
+        self.assertNotIn("$", fixed)
+        self.assertIn("幺九九点九九", fixed)
+
+    def test_p0_3_unspoken_terms_handles_alphanumeric_terms_and_blocks_single_char_acronym_false_neg(self):
+        # Alphanumeric terms whose Chinese digits match spoken form must NOT be falsely reverted
+        alnum_cases = [
+            ("用 GPT 四跑一下", "用 GPT-4 跑一下。", ["GPT-4"]),
+            ("任务编号 B A 十二", "任务编号 BA-12。", ["BA-12"]),
+            ("部署到 K 八 S 上", "部署到 K8s 上。", ["K8s"]),
+            ("换成 Qwen 三模型", "换成 Qwen3 模型。", ["Qwen3"]),
+            ("试试 Qwen 三点五", "试试 Qwen3.5。", ["Qwen3.5"]),
+            ("切到 V 三十版本", "切到 V30 版本。", ["V30"]),
+            ("这台 M 四 Max 很快", "这台 M4 Max 很快。", ["M4 Max"]),
+            ("升级到 iOS 十八", "升级到 iOS 18。", ["iOS 18"]),
+        ]
+        for raw, out, ts in alnum_cases:
+            fixed, rev = polish.unspoken_terms(raw, out, polish.vocab.normalize(ts))
+            self.assertEqual(rev, [], f"{raw} -> {out} falsely reverted {rev} -> {fixed!r}")
+        # Single CJK char "又" must NOT phonetically match English acronym "UE"
+        fixed, rev = polish.unspoken_terms("我又去买了个电脑", "我 UE 去买了个电脑", polish.vocab.normalize(["UE"]))
+        self.assertEqual(rev, ["UE"])
+        self.assertNotIn("UE", fixed)
+        # Spaced multi-word form spoken earlier ("anti gravity") allows joined "antigravity" anywhere in take
+        fixed_ag, rev_ag = polish.unspoken_terms(
+            "我打 anti gravity 的时候，可以把第一个列为 anti 吗？",
+            "我打 antigravity 的时候，可以把第一个列为 antigravity 吗？",
+            polish.vocab.normalize(["Antigravity"]),
+        )
+        self.assertEqual(rev_ag, [], fixed_ag)
+
+    def test_p0_5_cloud_fallback_retries_auth_and_honors_light_timeout(self):
+        import polish_cloud
+        seen_timeouts = []
+
+        def fake_complete(cfg, msgs, timeout, max_tokens, allow_empty=False):
+            seen_timeouts.append((cfg["provider"], round(timeout, 2)))
+            if cfg["provider"] == "deepseek":
+                raise polish_cloud.CloudError("bad key", "auth")
+            return {"text": "好的，收到。", "usage": {}, "ms": 40}
+
+        cloud = {
+            "provider": "deepseek", "key": "bad",
+            "fallbacks": [{"provider": "dashscope", "key": "good", "model": "qwen-flash"}],
+        }
+        with mock.patch.object(polish_cloud, "complete", side_effect=fake_complete):
+            r = polish.cloud_polish("嗯好的收到", [], None, None, cloud, timeout=2.0)
+        self.assertIsNotNone(r)
+        self.assertEqual(r["text"], "好的，收到。")
+        self.assertEqual(seen_timeouts[0][0], "deepseek")
+        self.assertEqual(seen_timeouts[1][0], "dashscope")
+        # Light fallback timeout must be <= remaining shared 3.5 s deadline (never 8 s!)
+        self.assertLessEqual(seen_timeouts[1][1], 3.5)
+
+    def test_p1_2_kept_content_handles_aspect_one_hesitations_and_english_self_correction(self):
+        # Aspectual "一下"/"一点"/"一遍" dropped during cleanup must NOT trigger number_lost
+        self.assertTrue(polish.kept_content("我去看一下这个文档，再改一点细节，检查一遍。", "我去看这个文档，改些细节，再检查。")["pass"])
+        # Spoken English hesitation "um" / "uh" / "ok" dropped, while uppercase "UE" dropped IS caught
+        self.assertTrue(polish.kept_content("um 这个功能明天 ok 就可以上线", "这个功能明天就可以上线。")["pass"])
+        self.assertFalse(polish.kept_content("明天把 UE 的渲染结果导出来", "明天把渲染结果导出来。")["pass"])
+        # English self-correction "POST 不对 PUT" -> "PUT" passes
+        self.assertTrue(polish.kept_content("接口用 POST 不对 PUT 来提交数据", "接口用 PUT 提交数据。")["pass"])
+        # Colloquial numbers and extra written notation ("plus", "minus", "underscore")
+        self.assertTrue(polish.kept_content("预算一万二，按 Command plus K，文件名用 foo underscore bar", "预算 12000，按 ⌘+K，文件名用 foo_bar。")["pass"])
+
+    def test_p1_7_cloud_verdict_allows_vocab_transliteration_si_units_and_filler_runs(self):
+        # Transliterated vocab term ("布兰德" -> "Blender") must NOT trigger script_swap
+        g1 = polish.guard("打开布兰德看模型", "打开 Blender 看模型。", allowed={"blender"}, cloud=True)
+        self.assertTrue(g1["pass"], g1)
+        # Spoken unit ("五兆" -> "5MB") must NOT trigger script_swap
+        g2 = polish.guard("文件大小五兆左右", "文件大小 5MB 左右。", cloud=True)
+        self.assertTrue(g2["pass"], g2)
+        # Heavy filler deletion must NOT falsely trigger chatty
+        g3 = polish.guard("然后我就是去那个看然后一下这个文档", "我去看一下这个文档。", cloud=True)
+        self.assertTrue(g3["pass"], g3)

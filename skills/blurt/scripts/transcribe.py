@@ -1843,8 +1843,24 @@ class Qwen3Mlx(MlxBackend):
         # the same text.
         echo = False
         if said and echoes_prior(text, said, len(x) / SR):
-            redo, lang2 = self._decode(x, self.context, prior)
-            if redo.strip() and len(redo) < 0.8 * len(text):
+            bare = _bare(text)
+            pure = bool(bare) and longest_shared_run(text, said) >= 0.8 * len(bare)
+            redo, lang2 = self._decode(x, self.context, "")
+            # On silence / breath after a long pause, retrying with the word list alone can dump the word list (so
+            # len(redo) > len(text), keeping the echo) or parrot a single word from the list: check with no context.
+            if self.names and self.context:
+                if dictation_vocab.context_dump(redo, self.names):
+                    redo, lang2 = self._decode(x, "", "")
+                    dump = True
+                elif pure and _bare(redo) in {_bare(n) for n in self.names} and _bare(redo) not in bare:
+                    plain, lang3 = self._decode(x, "", "")
+                    if len(_bare(plain)) <= 1:
+                        redo, lang2, dump = plain, lang3, True
+            # nothing heard without the prior, and the first answer was the prior itself (≥ 80 % one run of `said`):
+            # there was no speech to write (same rule as DashScope.transcribe)
+            nothing = not redo.strip() and pure
+            if (redo.strip() or nothing) and ((bare and len(_bare(redo)) < 0.8 * len(bare))
+                                              or (not bare and len(redo) < 0.8 * len(text))):
                 text, lang, echo = redo, lang2, True
         if dump:
             self.last["context_dump"] = True
@@ -2300,11 +2316,16 @@ class DashScope:
             text = self._ask(x, words=False)
             self.last["context_dump"] = True
         if field and echoes_prior(text, field, len(x) / SR):
+            bare = _bare(text)
+            pure = bool(bare) and longest_shared_run(text, field) >= 0.8 * len(bare)
             redo = self._ask(x, field=False)
+            if self.terms and not self.args.prompt and dictation_vocab.context_dump(redo, self.terms):
+                redo = self._ask(x, words=False, field=False)
+                self.last["context_dump"] = True
             # nothing heard without the field, and the answer was the field itself (≥ 80 % of it one run of the field):
             # there was no speech to write — a short piece of breath came back as the whole field (6 of the founder's
             # takes in the old piece path, re-measured 2026-10-31)
-            nothing = not redo.strip() and longest_shared_run(text, field) >= 0.8 * len(_bare(text))
+            nothing = not redo.strip() and pure
             if (redo.strip() or nothing) and len(redo) < 0.8 * len(text):
                 text = redo
                 self.last["echo"] = True
@@ -3132,7 +3153,7 @@ def level_up(samples: np.ndarray) -> np.ndarray:
 
 
 def transcribe_track(samples: np.ndarray, backend, name: str, workers: int, label: str | None = None,
-                     quiet: bool = False):
+                     quiet: bool = False, stop=None):
     """VAD → chunks → backend. Returns ([(start, end, text, label[, language])], speech s, s that decoded to nothing).
     A backend that finds its own pauses (`no_vad`: macOS's recogniser) gets the whole audio."""
     # …and so does a cloud service for audio it takes in one request (a dictation's or voice note's piece, which the
@@ -3165,14 +3186,25 @@ def transcribe_track(samples: np.ndarray, backend, name: str, workers: int, labe
         print(f"audio {fmt_ts(len(samples) / SR)}{f' ({label})' if label else ''}, speech {fmt_ts(sp)} "
               f"in {len(chunks)} chunks → {name}", file=sys.stderr, flush=True)
     results, blank = [], 0.0
-    with ThreadPoolExecutor(workers) as pool:
-        decoded = pool.map(lambda ch: decode_chunk(backend, samples, *ch), chunks)
-        for i, ((s, e), r) in enumerate(zip(chunks, decoded)):
+    if workers <= 1:
+        for i, (s, e) in enumerate(chunks):
+            if stop is not None and stop():
+                raise Interrupted("stopped between chunks")
+            r = decode_chunk(backend, samples, s, e)
             results.extend((s_, e_, t, label, *lg) for s_, e_, t, *lg in r)
             if is_blank(r):
                 blank += e - s
             if (i + 1) % 20 == 0 and not quiet:
                 print(f"  {i + 1}/{len(chunks)} chunks", file=sys.stderr, flush=True)
+    else:
+        with ThreadPoolExecutor(workers) as pool:
+            decoded = pool.map(lambda ch: decode_chunk(backend, samples, *ch), chunks)
+            for i, ((s, e), r) in enumerate(zip(chunks, decoded)):
+                results.extend((s_, e_, t, label, *lg) for s_, e_, t, *lg in r)
+                if is_blank(r):
+                    blank += e - s
+                if (i + 1) % 20 == 0 and not quiet:
+                    print(f"  {i + 1}/{len(chunks)} chunks", file=sys.stderr, flush=True)
     return results, sp, blank
 
 
@@ -3765,7 +3797,8 @@ class NoteEngine:
     def load(self, language: str | None = None, model_id: str | None = None):
         a = argparse.Namespace(backend=None, model=None, model_id=model_id, language=language, prompt=None)
         name = resolve_backend(a, "note")
-        if self.backend is None or a.model_id != self.model_id or (language or None) != getattr(self, "language", None):
+        eff_lang = a.language or None
+        if self.backend is None or a.model_id != self.model_id or eff_lang != getattr(self, "language", None):
             if self.backend is not None and a.model_id != self.model_id and hasattr(self.backend, "close"):
                 self.backend.close()     # its model goes before the next one loads (a language change keeps it)
             elif self.backend is not None and hasattr(self.backend, "_ex"):
@@ -3782,12 +3815,13 @@ class NoteEngine:
             finally:
                 if loading:
                     serve_loading(False)
-            self.name, self.model_id, self.language = name, a.model_id, language or None
+            self.name, self.model_id, self.language = name, a.model_id, eff_lang
         return self
 
     def note(self, wav: Path, language: str | None = None, model_id: str | None = None, vocab=None,
              purpose: str | None = None, prior: str | None = None, hint: str | None = None, stop=None,
-             app: str | None = None, before: str | None = None, voiceprint: bool | None = None) -> dict:
+             app: str | None = None, before: str | None = None, voiceprint: bool | None = None,
+             interim: bool = False) -> dict:
         """vocab: None = no words; True = the file's; a list = these (strings or term dicts). The model is biased toward
         them where it can be (Whisper's prompt, Qwen3-ASR's context / hotwords); they are hints, so `text` (and
         `asr_text`, the same) is what the model wrote. A misheard name is polish's to fix: it gets the words and sees
@@ -3806,7 +3840,9 @@ class NoteEngine:
         piece waits that long at most. Any other backend (a slow one that can't stop: Whisper on CT2, Qwen3-ASR on the
         CPU) answers Fail "interim_unsupported"."""
         t0 = time.perf_counter()
-        language = None if language in (None, "", "auto") else language
+        # Keep explicit "auto" intact through resolve_backend() so it overrides config's asr.language (Stage 2f).
+        req_lang = None if language in (None, "") else language
+        language = None if req_lang == "auto" else req_lang
         if purpose == "dictation" and not model_id:
             model_id = dictation_models()["selected"]
         x = read_wav(wav)
@@ -3818,7 +3854,7 @@ class NoteEngine:
             # set) judges only cuts long enough to tell. No profile, no model, the gate failing: as if it were off.
             with no_download(True):      # a dictation never waits for the voiceprint model either
                 try:
-                    speaker, x = Voiceprint.gate(x, vp_threshold, interim=stop is not None)
+                    speaker, x = Voiceprint.gate(x, vp_threshold, interim=interim)
                 except (Fail, ImportError, RuntimeError, ValueError):
                     speaker = None
             if speaker is not None and not speaker["match"]:
@@ -3828,21 +3864,26 @@ class NoteEngine:
         was = self.backend
         t_load = time.perf_counter()
         try:
-            self.load(language, model_id)
+            self.load(req_lang, model_id)
         except Fail as e:
             if e.code != "cpu_unsupported":
                 raise
             # its probe just came back empty (FunAsrOnnx._probe): the next model hears this very request
             model_id = dictation_models()["selected"] if purpose == "dictation" else None
-            self.load(language, model_id)
+            self.load(req_lang, model_id)
         load_ms = int((time.perf_counter() - t_load) * 1000) if self.backend is not was else 0
+        chunk_stop = stop
         if stop is not None and not getattr(self.backend, "interruptible", False):
-            if not getattr(self.backend, "quick_decode", False):
-                raise Fail(f"{self.name} can't stop a decode halfway: no interim requests", "interim_unsupported")
-            if stop():
-                raise Interrupted("another request is waiting")
-            stop = None     # one short pass: nothing to look at halfway
+            if interim:
+                if not getattr(self.backend, "quick_decode", False):
+                    raise Fail(f"{self.name} can't stop a decode halfway: no interim requests", "interim_unsupported")
+                if stop():
+                    raise Interrupted("another request is waiting")
+                chunk_stop = None
+            stop = None     # non-interruptible backend: no per-token stop_check (chunk_stop still bounds multi-chunk rehear)
 
+        hint = dictation_vocab.sanitize_context(hint)
+        before = dictation_vocab.sanitize_context(before)
         biased = bias(self.backend, vocab, prior, hint, app)
         if prior and hasattr(self.backend, "set_prior"):
             self.backend.set_prior(prior_tail(prior))
@@ -3861,7 +3902,7 @@ class NoteEngine:
         if hasattr(self.backend, "looped"):
             self.backend.looped = False
         try:
-            results, _speech, _blank = transcribe_track(x, self.backend, self.name, workers, quiet=True)
+            results, _speech, _blank = transcribe_track(x, self.backend, self.name, workers, quiet=True, stop=chunk_stop)
             # Qwen3-ASR now and then answers nothing for a short piece that follows a whole sentence of context (a
             # dictation's last words after a long pause: measured 2–5 of 6 takes of one synthetic clip, never when the
             # same request was replayed). The VAD heard speech, so once more without the context: ~0.13 s, only then.
@@ -3870,7 +3911,7 @@ class NoteEngine:
                 self.backend.set_prior("")
                 if field:
                     self.backend.set_field("")
-                results, _speech, _blank = transcribe_track(x, self.backend, self.name, workers, quiet=True)
+                results, _speech, _blank = transcribe_track(x, self.backend, self.name, workers, quiet=True, stop=chunk_stop)
                 retried = True
         finally:
             if stop is not None:
@@ -3911,7 +3952,8 @@ def bias(backend, vocab, prior: str | None = None, hint: str | None = None, app:
     terms = dictation_vocab.load() if vocab is True else dictation_vocab.normalize(vocab) if vocab else []
     cap = getattr(backend, "max_terms", dictation_vocab.QWEN_MAX_TERMS)
     limit = min(PRIOR_TERMS, cap) if prior else cap
-    use = dictation_vocab.ranked(terms, prior or "", hint or "", limit)
+    rank_ctx = "\n".join(x for x in (app or "", hint or "") if x)
+    use = dictation_vocab.ranked(terms, prior or "", rank_ctx, limit)
     # the app's name goes first — not to a model whose words are built into it (FunAsrOnnx: a new word list is a new
     # recognizer, ~3 s on a CPU; an app switch must not cost that)
     name = " ".join(str(app or "").split())[:40] if getattr(backend, "app_hint", True) else ""
@@ -4187,12 +4229,21 @@ def cmd_serve(a):
     (serve_exit_reason) when its model went unused for --idle s — an unload left most of
     the memory resident, so the process goes and the app starts it again on the next key-down — when the app that
     started it (--parent) is gone, on "exit", or after --exit-after s without a request while no model is loaded."""
-    global SERVING
+    global SERVING, SERVE_FILE
+    if getattr(a, "name", None):
+        SERVE_FILE = RUN_DIR / f"{a.name}.json"
     if (r := _server_call({"cmd": "ping"}, timeout=2)) and r.get("ok"):
         return emit({"ok": True, "already": True, "pid": r.get("pid")})
-    # every installed model's package now, before there is a run file (serve_packages); one that can't be added
-    # (offline with nothing cached) leaves it to a restart when that model is asked for
-    missing = [p for p in serve_packages() if not _has_package(p)
+    # every installed model's package now, before there is a run file (serve_packages); a dedicated named server pinned
+    # to one model_id (e.g. asr-second-serve --model-id sensevoice-small) only needs that model's package, avoiding
+    # pulling MLX/Whisper into a lightweight CPU server.
+    if getattr(a, "name", None) and getattr(a, "model_id", None):
+        m_ = entry(a.model_id)
+        pkg_ = EXTRA_PACKAGES.get(m_.get("backend")) if m_ else None
+        want_pkgs = [pkg_] if pkg_ else []
+    else:
+        want_pkgs = serve_packages()
+    missing = [p for p in want_pkgs if not _has_package(p)
                and p not in os.environ.get("BLURT_ASR_REEXEC", "").split(",")]
     if missing:
         try:
@@ -4230,7 +4281,7 @@ def cmd_serve(a):
                 serve_said(f"serve: preload skipped ({e})")
             except NeedsRestart as e:
                 restart, why = e.pkg, "restart"
-        if voiceprint_settings(None)[0] and Voiceprint.target() is not None and (MODELS_DIR / VP_FILE).is_file():
+        if getattr(a, "name", None) != "asr-second-serve" and voiceprint_settings(None)[0] and Voiceprint.target() is not None and (MODELS_DIR / VP_FILE).is_file():
             # only my voice: its models too (~0.3 s), so the first piece doesn't wait for them
             def warm_voiceprint():
                 with contextlib.suppress(Exception):
@@ -4281,17 +4332,27 @@ def cmd_serve(a):
                     elif req.get("cmd") == "note":
                         last = time.time()
                         interim = bool(req.get("interim"))
+                        max_s = req.get("max_s")
+                        deadline = (time.perf_counter() + float(max_s)) if isinstance(max_s, (int, float)) and max_s > 0 else None
                         if req.get("purpose") == "dictation" and not interim:
                             uses.append(last)
                             del uses[:-50]
-                        # an interim decode looks for a waiting connection (a final piece, anything) between steps
-                        stop = (lambda: bool(_select.select([srv], [], [], 0)[0])) if interim else None
+                        # an interim decode looks for a waiting connection (a final piece, anything) between steps;
+                        # a bounded post-key-up rehear (`max_s`, Stage 2g) stops mid-token once its deadline expires
+                        # so the GPU is immediately freed for the covered tail piece.
+                        if interim or deadline is not None:
+                            def stop(_i=interim, _dl=deadline):
+                                if _i and _select.select([srv], [], [], 0)[0]:
+                                    return True
+                                return _dl is not None and time.perf_counter() >= _dl
+                        else:
+                            stop = None
                         # a dictation (final or interim) never waits for a download, whatever the client sent
                         with no_download(bool(req.get("no_download")) or req.get("purpose") == "dictation"):
                             resp = eng.note(Path(req["wav"]), req.get("language"), req.get("model_id"), req.get("vocab"),
                                             req.get("purpose"), req.get("prior"), req.get("hint"), stop=stop,
                                             app=req.get("app"), before=req.get("before"),
-                                            voiceprint=req.get("voiceprint"))
+                                            voiceprint=req.get("voiceprint"), interim=interim)
                         if interim:
                             resp["interim"] = True
                     elif req.get("cmd") == "vp_gate":
@@ -4323,7 +4384,8 @@ def cmd_serve(a):
                     resp = {"ok": False, "error": str(e), "code": "restarting"}
                     restart, why = e.pkg, "restart"
                 except Interrupted:
-                    resp = {"ok": False, "error": "interrupted", "code": "interrupted", "interim": True}
+                    code = "rehear_timeout" if (locals().get("deadline") and not locals().get("interim")) else "interrupted"
+                    resp = {"ok": False, "error": code, "code": code, "interim": bool(locals().get("interim"))}
                 except Exception as e:  # noqa: BLE001 — keep serving
                     resp = {"ok": False, "error": f"{type(e).__name__}: {e}"[:300], "code": "error"}
                 try:
@@ -4962,6 +5024,7 @@ def main():
     n.add_argument("--vocab", action="store_true", help="the dictation words: bias the model toward them (hints only)")
     n.add_argument("--no-download", action="store_true", help="a model that isn't here is an error (model_missing), never a download")
     sv = sub.add_parser("serve")
+    sv.add_argument("--name", help="run file name under run/ (default: asr-serve; e.g. asr-second-serve)")
     sv.add_argument("--preload", action="store_true", help="load the voice-note model now (e.g. when recording starts)")
     sv.add_argument("--model-id", dest="model_id", metavar="ID", help="preload this model instead")
     sv.add_argument("--purpose", choices=["note", "dictation"], help="dictation: preload dictation's model")

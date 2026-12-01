@@ -20,3 +20,18 @@
 {"id": "od-20", "lang": "zh", "tags": ["restart"], "input": "这个按钮的，这个按钮的颜色要再深一点。", "reference": "这个按钮的颜色要再深一点。", "keep": ["这个按钮的颜色要再深一点"], "bad": "这个按钮的颜色要再深一点。"}
 {"id": "od-21", "lang": "zh", "tags": ["condition", "number"], "input": "超过五百块的报销要经理签字，五百以下的话直接找财务就行。", "reference": "超过五百块的报销要经理签字，五百以下的话直接找财务就行。", "keep": ["超过五百块", "五百以下的话"], "bad": "报销要经理签字，直接找财务就行。"}
 {"id": "od-22", "lang": "zh", "tags": ["alternative", "contrast"], "input": "我们可以用 Gemini，也可以用 Claude，不过 Claude 贵一点，呃，效果更稳定。", "reference": "我们可以用 Gemini，也可以用 Claude，不过 Claude 贵一点，效果更稳定。", "keep": ["也可以用 Claude", "贵一点", "效果更稳定"], "bad": "我们可以用 Gemini，效果更稳定。"}
+{"id": "od-23", "lang": "zh", "tags": ["filler-keep", "sequence"], "input": "先装依赖，然后跑测试，最后再打镜像。", "reference": "先装依赖，然后跑测试，最后再打镜像。", "keep": ["先装依赖", "然后跑测试", "最后再打镜像"], "bad": "装依赖跑测试打镜像。"}
+{"id": "od-24", "lang": "zh", "tags": ["filler-keep", "sequence"], "input": "先把老数据备份好，然后执行迁移脚本。", "reference": "先把老数据备份好，然后执行迁移脚本。", "keep": ["先", "然后执行迁移脚本"], "bad": "把老数据备份好，执行迁移脚本。"}
+{"id": "od-25", "lang": "zh", "tags": ["filler-keep", "emphasis"], "input": "导致崩溃的其实就是这个空指针，不是别的原因。", "reference": "导致崩溃的其实就是这个空指针，不是别的原因。", "keep": ["其实", "就是这个空指针", "不是别的原因"], "bad": "导致崩溃的空指针。"}
+{"id": "od-26", "lang": "zh", "tags": ["filler-keep", "demonstrative"], "input": "这个版本修好了登录问题，那个版本还没合并。", "reference": "这个版本修好了登录问题，那个版本还没合并。", "keep": ["这个版本", "那个版本"], "bad": "版本修好了登录问题，版本还没合并。"}
+{"id": "od-27", "lang": "zh", "tags": ["filler-keep", "demonstrative"], "input": "把那个红色的按钮往左移一点，这个蓝色的不动。", "reference": "把那个红色的按钮往左移一点，这个蓝色的不动。", "keep": ["那个红色的按钮", "这个蓝色的"], "bad": "把红色的按钮往左移一点，蓝色的不动。"}
+{"id": "od-28", "lang": "zh", "tags": ["filler-keep", "conditional"], "input": "如果今晚赶不完的话，明天早上九点再发也来得及。", "reference": "如果今晚赶不完的话，明天早上九点再发也来得及。", "keep": ["如果今晚赶不完的话", "明天早上九点"], "bad": "今晚赶不完，明天早上九点再发也来得及。"}
+{"id": "od-29", "lang": "zh", "tags": ["filler-keep", "conditional"], "input": "内存超过四G的话就自动重启服务。", "reference": "内存超过 4G 的话就自动重启服务。", "keep": ["的话", "自动重启服务"], "bad": "内存超过 4G 自动重启服务。"}
+{"id": "od-30", "lang": "zh", "tags": ["filler-keep", "contrast"], "input": "看起来很复杂，其实只改了三行代码。", "reference": "看起来很复杂，其实只改了三行代码。", "keep": ["看起来很复杂", "其实只改了"], "bad": "看起来很复杂，只改了三行代码。"}
+{"id": "od-31", "lang": "zh", "tags": ["filler-keep", "contrast"], "input": "他表面上答应了，其实心里并不认同这个方案。", "reference": "他表面上答应了，其实心里并不认同这个方案。", "keep": ["其实心里并不认同"], "bad": "他表面上答应了，心里并不认同这个方案。"}
+{"id": "od-32", "lang": "zh", "tags": ["filler-keep", "question"], "input": "这样改完之后就不需要重启电脑了，对吧？", "reference": "这样改完之后就不需要重启电脑了，对吧？", "keep": ["不需要重启电脑", "对吧"], "bad": "这样改完之后就不需要重启电脑了。"}
+{"id": "od-33", "lang": "zh", "tags": ["filler-keep", "question"], "input": "明天下午三点的会你也会参加，对吧？", "reference": "明天下午三点的会你也会参加，对吧？", "keep": ["会参加", "对吧"], "bad": "明天下午三点的会你也会参加。"}
+{"id": "od-34", "lang": "zh", "tags": ["filler-keep", "consequence"], "input": "既然接口已经冻结，那么前端今天就可以开始联调。", "reference": "既然接口已经冻结，那么前端今天就可以开始联调。", "keep": ["既然", "那么前端今天就可以开始联调"], "bad": "接口已经冻结，前端今天可以开始联调。"}
+{"id": "od-35", "lang": "zh", "tags": ["filler-keep", "identity"], "input": "我们的目标就是把延迟压到一秒以内。", "reference": "我们的目标就是把延迟压到一秒以内。", "keep": ["目标就是", "压到"], "bad": "我们的目标把延迟压到一秒以内。"}
+{"id": "od-36", "lang": "zh", "tags": ["filler-keep", "identity"], "input": "他说的人就是上次帮我们调性能的那位工程师。", "reference": "他说的人就是上次帮我们调性能的那位工程师。", "keep": ["就是上次", "那位工程师"], "bad": "他说的人上次帮我们调性能的工程师。"}
+{"id": "od-37", "lang": "zh", "tags": ["filler-keep", "sequence"], "input": "先复现问题，然后抓一段日志，再提交一个 issue。", "reference": "先复现问题，然后抓一段日志，再提交一个 issue。", "keep": ["先复现问题", "然后抓一段日志", "issue"], "bad": "复现问题，抓日志，提交 issue。"}

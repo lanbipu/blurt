@@ -217,7 +217,7 @@ extension App {
         case "context":             // what the start of a dictation would read now (counts only, never the text)
             let c = DictationContext.capture()
             emit(["event": "dictation_context_probe", "found": c != nil, "before": c?.before.count ?? 0, "after": c?.after.count ?? 0,
-                  "selection": c?.selection.count ?? 0, "title": c?.title ?? NSNull(), "app": c?.app ?? NSNull()])
+                  "selection": c?.selection.count ?? 0, "screen": c?.screen.count ?? 0, "title": c?.title ?? NSNull(), "app": c?.app ?? NSNull()])
         case "settings-scroll": NotificationCenter.default.post(name: DictationPane.scrollRequest, object: rest)
         case "clear":
             // clear ask: Settings → Dictation's Clear History… (scrolled to its row first) | clear key return|esc: a real

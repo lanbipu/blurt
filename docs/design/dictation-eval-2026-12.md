@@ -1,0 +1,207 @@
+# Dictation eval, 2026-12: quality, hallucinations, written forms, and latency
+
+Follow-up measurement study to [dictation-eval-2026-10-31.md](dictation-eval-2026-10-31.md) covering the M1–M5 dictation quality & latency campaign on macOS 15 (Apple Silicon, local Qwen3-ASR 1.7B + Gemma 4 E2B + cloud polish) and the subsequent holistic review. All metrics below are aggregate counts/rates computed from local history statistics (`dictation_lab.py stats`), an 80-case personal Lab regression set (`dictation_lab.py run`, kept strictly outside git in `$BLURT_HOME/dictation/lab`), and synthetic fixtures in `tests/fixtures/`.
+
+## 1. Baseline snapshot (`dictation_lab.py stats`)
+
+History snapshot prior to the campaign (816 entries total: 772 spoken takes, 192.3 minutes of speech, 44 cancelled takes):
+
+| Metric | Baseline | Notes |
+|---|---:|---|
+| Post-key-up latency (total) | p50 **1,141 ms**, p90 **2,119 ms** | 48 takes > 2,500 ms (6.2%) |
+| Cloud polish takes | p50 **1,395 ms**, p90 **2,326 ms** | — |
+| Auto style takes | p50 **1,603 ms**, p90 **2,447 ms** | Sequential Light → Structure |
+| Structured style takes | p50 **1,164 ms** | — |
+| Core fillers (`然后`/`就是`/`这个`) | 2.93 → **2.41** / 100 chars | Modest Light cleanup |
+| Enumeration → list rate | **5 / 26** (19.2%) | Long enumerations collapsed by LIGHT rule 6 |
+| Paragraphing on takes ≥ 150 chars | **11 / 44** (25.0%) | — |
+| Mid-clause pause-period artifacts | **77 / 772** (10.0%) | ASR full stop after short breath |
+| Second transcript coverage (`windows[].second`) | **0 / 884** (0.0%) | macOS 15 lacks macOS 26 `SpeechAnalyzer` |
+| Unspoken-term hallucinations (history audit) | **27 / 810** takes (3.3%) | App/vocab names invented out of context |
+
+## 2. Local end-to-end Lab regression (80 cases, `mode=windows,cloud=off`)
+
+Same 80-case personal dataset scored by `dictation_lab.py run` (local Qwen3-ASR 1.7B MLX + local Gemma 4 E2B, `rehear=on`, `vocab=on`):
+
+| Run | Vocab terms | WER | CER | Term accuracy | Score | Fallbacks | Light made a list |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline (pre-campaign) | 31 | 19.26% | 18.79% | 87.50% (40 exp) | 80.7 | 3 | 0 |
+| M1 (echo fix + TUI sanitizer + unspoken guard) | 31 | 16.42% | 15.96% | 85.00% (40 exp) | 83.6 | 2 | 0 |
+| M2–M5 naive expansion (40 zero-hit manual terms added) | 71 | 17.83% | 17.11% | 76.67% (60 exp) | 82.2 | 0 | 0 |
+| **Final (+ coarse frequency tiers in `dictation_vocab.ranked`)** | **71** | **16.15%** | **16.43%** | **88.33% (60 exp)** | **83.9** | **0** | **0** |
+
+### Root cause found (Stage 2e): why expanding vocabulary regressed `Claude` → `Cloud`
+
+Expanding active vocabulary from 31 to 71 terms initially dropped term accuracy from 85.00% to 76.67% and raised WER from 16.42% to 17.83%. Inspecting `dictation_vocab.ranked()` revealed that `source="manual"` (`src=2`) ranked strictly ahead of `source="default"` (`src=0`) regardless of hit count. Adding 40 zero-hit manual terms pushed `Claude` (53 historical hits, `source="default"`) down to position #52 of Qwen3-ASR's 64-term prompt, where biasing attention decays.
+
+Sorting by coarse frequency tiers (`hits >= 5` → tier 2, `hits >= 1` → tier 1, `0` → tier 0) ahead of `source` restored proven high-hit terms to the front of Qwen3-ASR's prompt, raising 80-case term accuracy to **88.33%** (on 60 expected terms) and reaching a new best **WER 16.15% / Score 83.9 / 0 fallbacks**.
+
+## 3. Local ASR comparison & macOS < 26 second transcript (Stages 2a, 2d, 2f)
+
+All 5 local ASR paths evaluated on the same 80-case set with `polish=off,vocab=on`:
+
+| Model / Mode | WER | CER | Term acc | Last-piece p50 | Last-piece p90 | Complementary oracle WER vs 1.7B win | Missed terms rescued (/16) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `qwen3-asr-1.7b-mlx` (windows) | **25.05%** | **22.39%** | **73.33%** | 470 ms | 852 ms | — | — |
+| `qwen3-asr-1.7b-mlx` (whole) | 25.22% | 22.56% | 71.67% | 737 ms | 1,862 ms | 24.83% | 2 / 16 |
+| `qwen3-asr-0.6b-mlx` (windows) | 28.51% | 24.10% | 60.00% | 288 ms | 526 ms | 22.66% | **5 / 16** |
+| `fun-asr-nano-mlx` (windows) | 27.36% | 26.95% | 53.33% | 355 ms | 827 ms | 21.77% | 3 / 16 |
+| **`sensevoice-small` (windows, CPU ONNX)** | 27.37% | 25.68% | 18.33% | **97 ms** | **215 ms** | **20.60%** | 2 / 16 |
+
+Key takeaways:
+- **Primary local recognizer**: `qwen3-asr-1.7b-mlx` (windows) remains the clear local winner on both WER (25.05%) and term accuracy (73.33%).
+- **macOS < 26 local second transcript (opt-in only — see §5.3)**: While `sensevoice-small` has the fastest standalone decode (CPU ONNX, **97 ms p50**, 0 GPU contention) and strongest theoretical oracle WER (**20.60%**), live cloud evaluation (§5.3) showed every local second-transcript candidate hurt real cloud polish WER (`10.75%–11.20%` vs `10.46%` with `second=off`). Local second transcript therefore defaults to **off** on macOS < 26 and remains opt-in via `record.dictation.second_model` (`"auto"` or an explicit model ID).
+- **`language=zh` vs `language=auto` (Stage 2f)**: On 80 cases (`polish=off`), `language=auto` scored WER 25.02% / CER 22.40% / term acc 73.33% with **2 fragile language tags**, vs `language=zh` at WER 25.05% / CER 22.39% / term acc 73.33% with **0 fragile language tags** (only 4/80 cases differed). Recommendation: keep `asr.language = "zh"` for Mandarin-primary bilingual dictation.
+
+## 4. Guard, echo, and stall measurements (Stages 1, 2g, 3, 4, 5)
+
+### Long-pause echo & post-key-up stalls
+- **Long-pause echo fix (`transcribe.py`)**: On the canonical long-pause echo case (`2569`), retrying without context when a pure-echo retry dumps or parrots the word list reduced WER from **1.97 → 0.13**.
+- **History failure & stall audit (Stage 2g)**:
+  - All 44 `asr_failed:cancelled` entries in history were deliberate Esc cancels with `keep_audio` enabled (`DictationHistory.cancelledReason`), not ASR failures.
+  - All 25 slow rehear windows (2.0–13.3 s) occurred on 13–46 s windows without pauses. Post-key-up rehear is now bounded (`max(2.5, min(5.0, audio_s * 0.25 + 1.5))` s via server-side `max_s`, never falling through to a 120 s cold CLI), and final windows > 25 s bypass full rehear and decode only any covered tail piece with hard-cut overlap removal.
+
+### Mechanical guards replayed across 772 real takes
+- **Unspoken-terms guard (`polish.unspoken_terms`)**:
+  - 31-case fixture (`tests/fixtures/polish_unspoken_terms.jsonl`): **31 / 31 pass**.
+  - 810-entry offline history replay (31-term baseline vocab): **27 / 27 real hallucinations reverted, 0 false reverts**.
+  - 772-take replay after 71-term vocab expansion & review fixes (alphanumeric `GPT-4` / `BA-12` / `Qwen3.5` / `K8s`, spaced compound `anti gravity` → `antigravity`, single-char CJK acronym guard): **30 real hallucinated substitutions reverted**.
+- **Cloud numeric guard (`repair(..., numbers_only=True)`)**:
+  - Replayed across all 772 real takes: caught **2 / 2** real numeric drifts (`V 三十 → V3`, `幺九九点九九 → 99.99`) with **0 / 772** false reverts (preserving dates `2026-12-03`, ranges `10-20` / `3:00-5:00`, ratios `1:2` / `1/3`, codec names `H.264` / `H.265`, and colloquial `一万二` / `三点一刻`).
+
+### Local Gemma 4 E2B `polish.py eval` fixtures
+
+| Fixture | Cases | Metric | Baseline | After M1–M5 |
+|---|---:|---|---:|---:|
+| `polish_eval.jsonl` | 46 | fallback / kept / drop / sim | 0.022 / 0.957 / 0.891 / 0.983 | **0.022 / 0.957 / 0.891 / 0.983** (0 regression) |
+| `polish_overdelete.jsonl` | 22 → 37 (+15 `filler-keep`) | fallback / kept / drop / sim | 0.000 / 1.000 / 1.000 / 0.982 | **0.000 / 0.973 / 1.000 / 0.988** |
+| `dictation_written_forms.jsonl` | 49 (incl. counterexamples) | fallback / kept / drop | 0.082 / 0.408 / 0.531 | **0.041 / 0.490 / 0.592** |
+
+## 5. Live cloud-API evaluation (DeepSeek, 2026-12-01)
+
+Run against live DeepSeek API via `polish_cloud.py` keep-alive pool and isolated `dictation_lab.py` on the same 80 personal cases and synthetic fixtures:
+
+### 5.1 Stage 6a — Keep-alive connection pool latency (20 calls)
+
+| Metric | Cold call (1st) | Warm pooled calls (19/19 reused, 100%) | Historical baseline (`stats`) |
+|---|---:|---:|---:|
+| `connect_ms` | 24 ms | **0 ms** (p50) | — |
+| `ttfb_ms` | 62 ms | **74 ms** (p50) | — |
+| `total_ms` | 766 ms | **630 ms** p50 / **743 ms** p90 | 1,395 ms p50 / 2,326 ms p90 |
+
+Zero TLS 1.3 false evictions across all 19 warm calls (`19/19` reused).
+
+### 5.2 Stages 4 & 5a/5b — Synthetic cloud fixtures
+
+| Fixture | Pass rate | Fallbacks | Notes |
+|---|---:|---:|---|
+| `dictation_written_forms.jsonl` (49 cases) | **49 / 49 (100.0%)** | 0 | All currencies, percentages, clock times, dates, versions, IPs, slash commands, shortcuts, spelled letters, and negative counterexamples passed |
+| `polish_overdelete.jsonl` (37 cases) | **32 / 37 (86.5%)** | 0 | 3 of 5 strict misses were valid Stage 4 written-form upgrades (`100MB`, `¥500`, `9:00`) and 1 was self-correction; only **1 / 37** genuine filler/demonstrative overdelete (`od-27`) |
+| `polish_enumeration.jsonl` (6 cases) | **4 / 6 (66.7%)** | 0 | Both misses (`en-03`, `en-06`) began directly with `首先…其次…最后…` without an intro clause; `SYSTEM_STRUCTURE` rule 2 and `STRUCTURE_EXAMPLES` were subsequently updated to cover bare `首先…` lists |
+
+### 5.3 Stage 2a — 80-case cloud polish A/B across local second-transcript candidates
+
+| Configuration (`mode=windows,cloud=on`) | WER | CER | Term acc (60 exp) | Score | Fallbacks | Key-up p50 |
+|---|---:|---:|---:|---:|---:|---:|
+| **`second=off` (Qwen3-ASR 1.7B + 71-term vocab alone)** | **10.46%** | **10.92%** | **98.33% (59/60)** | **89.5** | **0** | 683 ms |
+| `second=whole` (1.7B whole-take second pass) | 10.75% | 10.89% | 96.67% | 89.2 | 0 | 727 ms |
+| `second=sensevoice-small` | 10.92% | 10.95% | 96.67% | 89.1 | 0 | 655 ms |
+| `second=fun-asr-nano-mlx` | 11.18% | 11.11% | 98.33% | 88.8 | 0 | 718 ms |
+| `second=qwen3-asr-0.6b-mlx` | 11.20% | 11.10% | 96.67% | 88.8 | 0 | 680 ms |
+
+**Decision**: Despite `sensevoice-small` having a strong theoretical oracle WER (20.60%), **every local second-transcript candidate hurt live cloud polish WER** compared to `second=off` (`sensevoice-small` regressed 29 cases vs improved 21, injecting noisy CJK/English tokens into `Also heard` because its standalone WER is 27.37% and term accuracy is 18.33%). Meanwhile, expanded 71-term vocab + coarse frequency-tier ranking + uncapped cloud vocab already brought `second=off` to **10.46% WER and 98.33% term accuracy**. Accordingly, `DictationSpeechModels.localSecondModel()` defaults to **off** on macOS < 26 (kept opt-in via `record.dictation.second_model`).
+
+### 5.4 Stage 5e — `Structured` vs `Organize` (80 cases + 40-case blind A/B)
+
+| Style (`mode=windows,cloud=on,second=sensevoice-small`) | WER | CER | Term acc | Score | Fallbacks | `kept_content` fallbacks |
+|---|---:|---:|---:|---:|---:|---:|
+| `style=structured` | 11.15% | 11.30% | 95.00% | 88.8 | 0 | — |
+| **`style=organize`** | **10.62%** | **10.98%** | 95.00% | **89.4** | **0** | **0 / 80** |
+
+A 40-case randomized blind A/B HTML page (`40/40` differing outputs) was generated for founder voting (promotion gate: ≥ 70% win rate and 0 dropped-content votes). Stage 2d (`qwen3-asr-flash` cloud ASR vs local 1.7B) remains optional when run with `--dashscope-key`.
+
+## 6. Cloud slow-request tail latency & pre-warm idle close (2026-12-01)
+
+Forensic inspection of an outlier 7.7 s take (`d-20261201-114236-f0c2`: Ghostty, 7.78 s audio, 37 chars; total 7,703 ms = ASR 407 ms + Structured 7,274 ms + ~22 ms) against kernel TCP connection logs (`api.deepseek.com` direct via Surge, RTT 3.8 ms, 0 retransmits, 0 out-of-order packets, 6,458 / 19,261 bytes identical to normal 708–1,101 ms calls) isolated the delay to occasional upstream server queuing/inference tail latency rather than network or reconnect overhead.
+
+Across 204 historical cloud Structured takes:
+- Latency distribution: p50 **673 ms**, p90 **1,129 ms**, p95 **1,452 ms**, p99 **3,629 ms**, max **7,274 ms** (5 takes > 2 s, 1 take > 5 s).
+- Kernel logs also showed DeepSeek closing pre-warmed connections that have not sent a request after **~15 s** (12:13:50 → 12:14:05, 12:16:30 → 12:16:45), invalidating key-down pre-warm on takes > 15 s (~50 ms reconnect cost).
+
+Mitigations implemented:
+- **Stage 5a (observability)**: per-call `cloud` timings (`service`, `prep_ms`, `connect_ms`, `ttfb_ms`, `body_ms`, `total_ms`, `reused`, `wait_ms`, `hedged`, `won`, `fallback_from`) persisted to `history.jsonl` (single object for one call, array for multi-call takes like Auto), `dictation_cloud_slow` (including dictation `id`) logged to `CaptureLog` when `total_ms > 2000`, and `dictation_lab.py stats` aggregates cloud `ttfb_ms` / `body_ms` / `total_ms` p50/p95/p99 and `reused` / `hedged` rates. Measured on DeepSeek: response headers arrive early (`ttfb_ms` ~78 ms vs `body_ms` ~302 ms on normal takes), so slow-request diagnosis must inspect `body_ms` and `total_ms` rather than `ttfb_ms` alone.
+- **Stage 5c (pre-warm TTL & key-up refresh)**: unused pooled sockets use a **12 s** TTL while used sockets keep **55 s** (`_warm_one` uses `max_age_frac=0.6` — 7.2 s unused / 33 s used — on key-down, and `max_age_frac=1.0` on key-up so still-usable 7.2–12 s sockets are reused rather than closed and reconnected), and `DictationStream.finish()` fires a non-blocking `cloud_warm` at key-up in parallel with last-piece ASR.
+- **Stage 5b (parallel backup hedging + wall-clock deadline)**: implemented in `polish.cloud_polish()` behind a default-OFF switch (`record.dictation.cloud_hedge`, `CLOUD_HEDGE_DEFAULT = False`). Local fake-server tests verify 7 s primary delay completes `≤ 3.5 s` via backup, guard-refusal fallback, byte-by-byte trickle wall-clock enforcement, clean keep-alive pool isolation, and 6 concurrent `structure` calls without deadlock. Live 80-case DeepSeek Lab ran in §7.2 with `cloud_hedge` OFF (WER 10.19%, 0 fallbacks); backup-provider (`dashscope`) `structure_light` quality comparison and `cloud_hedge=ON` Lab run remain *not yet run* (only DeepSeek's key was provided, not the backup provider's), so the switch stays OFF until backup passes within 2 pp of primary.
+
+## 7. Mixed-English, spelled-out words, and evaluation harness (2026-12-01)
+
+### 7.1 Stage 1 — Case-sensitive scoring, cloud eval CLI, and DeepSeek baselines
+- `polish.score()` now supports optional case-sensitive whole-word `case_keep` / `case_drop` (ASCII word boundaries, CJK-adjacent safe) merged into `kept` / `dropped_ok` / `missing` / `leaked`, separating `Squirrel`, `SQUIRREL`, and `S Q U I R R E L` without altering legacy `keep` / `drop`.
+- `polish.py eval` adds `--cloud` (reusing `dictation_lab.cloud_settings()`, reading only `BLURT_POLISH_API_KEY`, skipping MLX load and making `--model` optional), `--mode light|structure_light`, and `--repeat N` with per-case pass counts.
+- `tests/fixtures/dictation_written_forms.jsonl` adds 9 held-out cases (`wf-spell-03..09`, `wf-neg-09`, `wf-near-01`; `wf-spell-09` and `wf-near-01` observation-only), none of whose words appear in any prompt.
+- **Pre-change cloud baselines** (`deepseek:deepseek-flash`, `--repeat 3` on `dictation_written_forms.jsonl`):
+
+  | Mode | Total runs | Original 49 | `wf-spell-03` | `wf-spell-04` | `wf-spell-05` | `wf-spell-06` | `wf-spell-07` | `wf-spell-08` | `wf-neg-09` | Obs `09`/`near-01` | Fallback |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `light` | 160 / 174 (92.0%) | 49 / 49 | 0/3 (`SQUIRREL`) | 1/3 (`PASTE`×2) | 3/3 | 0/3 (`ANTI`) | 3/3 | 3/3 | 0/3 (`/`) | 3/3 · 0/3 | 0.0% |
+  | `structure_light` | 162 / 174 (93.1%) | 48 / 49 (`wf-neg-03` 0/3) | 3/3 | 3/3 | 3/3 | 0/3 (`ANTI`) | 3/3 | 3/3 | 0/3 (`/`) | 3/3 · 0/3 | 0.0% |
+
+  Pre-change guardrails: `polish_overdelete.jsonl` (`light`): **34/37** (`--repeat 1`; `--repeat 3`: **33/37** cases / **101/111** runs, 1 `cloud_timeout` on `od-13`, 0/37 genuine overdeletions); `polish_enumeration.jsonl` (`structure_light`, `--repeat 1`): **6/6 (100.0%)**, `listed = 6`.
+
+### 7.2 Stage 2 — Cloud prompt & local `SYSTEM` spelled-word updates
+- Updated `polish_cloud.WRITTEN_FORMS` (standalone `slash`/「斜杠」 stays a word unless followed by a command name; spelled-out letters join with no spaces keeping only acronyms uppercase while ordinary words, word prefixes, and names — including letters someone typed or searched — use normal casing: `A P P → App, N O T I O N → Notion, D R A F T → draft, A U T O → auto`) and `LIGHT` rule 1 (`doctor compose → Docker Compose` + English near-homophone note).
+- **Round 1 (rules 1–3 only, no new examples)**:
+  - `light`: original 49 **49/49**, `wf-spell-03/04/05/07/08` & `wf-neg-09` all **3/3**, `wf-spell-06` (`A N T I → anti`) **0/3** (`ANTI`).
+  - `structure_light`: original 49 **48/49**, `wf-spell-03/04/05/07/08` **3/3**, `wf-spell-06` **0/3**, `wf-neg-09` **2/3**.
+- **Review catch & fix (sentence-pattern leakage removed)**: an initial example (`刚敲了 A U T O 就会匹配到`) mirrored `wf-spell-06`'s sentence frame (`只打了 A N T I 就会自动补全`) and was replaced with an unrelated sentence (`这篇方案先存进 N O T I O N 的 D R A F T 里，导出成 H T M L 发出去，说明里单独提到的 slash 保持原词。`) in `EXAMPLES` and cloud-only `STRUCTURE_LIGHT_EXAMPLES` (keeping local `STRUCTURE_EXAMPLES` untouched), while stating the general rule for typed/searched words & prefixes directly in `WRITTEN_FORMS`.
+- **Final (non-leaking example + general rule)**:
+
+  | Suite / Mode | Total runs | Original 49 | `wf-spell-03..08` | `wf-neg-09` | Obs `09`/`near-01` | Fallback |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `dictation_written_forms` (`light`, ×3) | **171 / 174 (98.3%)** | **49 / 49** | **all 3/3** | **3/3** | 3/3 · 0/3 | 0.0% |
+  | `dictation_written_forms` (`structure_light`, ×3) | **168 / 174 (96.6%)** | **48 / 49** (= baseline) | **all 3/3** | **3/3** | 3/3 · 0/3 | 0.0% |
+  | Unseen 15-case spelled holdout (`light`, ×3) | **45 / 45 (100.0%)** | — | — | — | — | 0.0% |
+  | Unseen 15-case spelled holdout (`structure_light`, ×3) | **45 / 45 (100.0%)** | — | — | — | — | 0.0% |
+
+  (The 15-case unseen holdout tested completely unseen lowercase words/prefixes `debug`/`cache`/`proxy`/`branch`/`sync`/`temp`, products `Raycast`/`Figma`/`Cursor`/`Docker`, acronyms `SSH`/`YAML`/`JSON`/`DNS`, and 2 standalone `slash` sentences.)
+- **Additional Stage 2 checks**:
+  - `polish_enumeration.jsonl` (`structure_light`, `--repeat 1`): **6/6 (100.0%)**, `listed = 6`, `fallback = 0` (= baseline).
+  - `polish_overdelete.jsonl` (`light`, `--repeat 3`): **0/37 genuine overdeletions** (`od-34` 3/3, all filler-keep & condition cases 3/3); strict run counts fluctuated solely on `od-17` (`a hundred megabytes` ↔ `100MB`, a valid `WRITTEN_FORMS` upgrade): baseline **101/111 (91.0%)** (33/37 cases, 1 `cloud_timeout` on `od-13`, `od-17` 3/3) vs post-fix **100/111 (90.1%)** on clean sequential run (`od-17` 1/3, `fallback = 0`) and **102/111 (91.9%)** on prior v3/v4 runs (`od-17` 3/3). Strict threshold on `od-17` left unmodified pending founder decision on whether `od-17` should accept `100MB`.
+  - **80-case isolated cloud Lab** (`mode=windows,cloud=on,second=off`): **WER 10.19%** (gate ≤ 10.96%, baseline 10.46%), **CER 10.37%** (baseline 10.92%), **Score 89.8** (baseline 89.5), **Terms 58/60 (96.67%)** (gate ≥ 58/60), **fallbacks 0/80** (gate = 0), `listed = 0`.
+  - **Historical spelled-out takes** re-polished from `raw` (`0` fallbacks, manual diff audit): an earlier pass (63 takes) still left `d-20261124-000431-4581` as `PASTE`; after updating the general rule (64 takes incl. one new take), `d-20261124-000431-4581` became `Paste`, `d-20261130-221635-91be` became `ant`/`anti`, `T I N A` became `Tina`, `11:31` `S Q U I R R E L → Squirrel`, `11:27` `S Q U I R R E L → squirrel` + standalone `slash` preserved, and all acronyms (`VPS`, `SSL`, `CLI`, `MCP`, `API`, `TLS`, `UE`, `SOP`, `OPC`, `UI`, `PC`, `GB`, `CG`, `AI`, `VP`, `SUP`, `SRT`, `BBC`, `QYSC`, `AIDC`, `GPD`) remained uppercase.
+  - **Local `SYSTEM` (`polish.py`)** updated with the spelled-word sentence (`gemma4-e2b` on `polish_eval.jsonl`): **fallback 0.022 / kept 0.957 / drop 0.891** (exact match to baseline, 0 regression); local `dictation_written_forms.jsonl` passed `wf-spell-01/02/04/05/07/08` and `wf-neg-09`.
+
+### 7.3 Stage 3 — Mechanical guard spelled-word fixes & 800-take offline replay
+- `collapse_repeats()` joins ≥ 3-letter single-space spelled-out runs before repeat collapse (`S Q U I R R E L → squirrel`, `A P P → app`, `G O O G L E → google`, `S S L → ssl`), while preserving 2-letter stutter collapse (`I I think → i think`).
+- `unit_spans()` global behavior is unchanged; `_join_spelled(spans, text, other)` merges ≥ 2 single-letter runs separated by a single space only when the joined lower-case word appears in the opposite side's units, applied before alignment in `repair()`, `unspoken_terms()`, and `kept_content()`.
+- **Offline replay across 800 real spoken takes** in `history.jsonl` (339 with `polished`, 461 `text`-only) comparing before vs after on `guard` (local & cloud), `repair` (full & `numbers_only`), and `unspoken_terms`:
+  - `guard` (local & cloud): **0 / 800** changes.
+  - `repair(numbers_only=True)`: **0 / 800** changes.
+  - `unspoken_terms`: **0 / 800** changes (`polish_unspoken_terms.jsonl` 31/31 pass).
+  - `repair()` (full local): **14 / 800** changes — all 14 contained spelled-out letter sequences (`M D`, `A N T I`, `U E`, `A P P`/`P A S T E`, `P T`, `O K`, `S U R G E`, `G B`, `C G`, `A G Y`, `V P`, `U I`, `N I K I`, `A I`), eliminating false spelled-word rollbacks (`UE`, `APP`, `Paste`, `PT`, `OK`, `Surge`, `479GB`, `AGY`, `VP`, `UI`, `NIKI`); **0 / 786** non-spelled takes changed.
+
+### 7.4 Rehear 30 s hard cap (not adopted) & Ghostty terminal-tail context (Stage 4a)
+
+#### 30 s rehear hard cap — evaluated and rejected
+`transcribe.py`'s `group_chunks(max_len=30, max_gap=1.0)` already splits rehear windows along VAD pauses before calling `mlx-qwen3-asr`, so `MAX_CHUNK_SECONDS` does not trigger. Across all 32 labeled Lab cases > 30 s (Qwen3-ASR 1.7B pure ASR, 1 run each; 31/32 windowings changed):
+
+| Configuration | WER | WER (excl. 1 echo outlier) | CER | Terms | Better / worse vs baseline |
+|---|---:|---:|---:|---:|---:|
+| Shipped baseline | **30.76%** | **23.39%** | 28.96% | 22 / 38 | — |
+| 30 s hard cap | 30.98% | 24.12% | 28.81% | 24 / 38 | 9 / 14 |
+| Baseline + `max_gap=3` | 30.95% | 23.59% | 29.21% | 20 / 38 | 2 / 4 |
+| 30 s hard cap + `max_gap=3` | 31.06% | 24.19% | 28.89% | 23 / 38 | 9 / 15 |
+
+Window count rose 201 → 254 (mean length 27.9 → 22.1 s, un-reheard single-piece windows 27 → 35), and capping inside `finish()` would create an extra non-`last` window at key-up outside `skipGiantKeyUp` / `keyUpCap` protection. Decision: **not adopted**.
+
+#### Real Ghostty tail context probe & Stage 4a (record-only)
+Re-testing real Ghostty bottom-tail text (not hand-written answer sentences) on the two reference mixed-English takes showed partial help on ordinary English words (`Spotlight`, `Squirrel` with extracted Latin words) while spelled-out letter sequences still require polish:
+
+| `before` context | W0 `Squirrel` | W0 `行首` | W1 `Spotlight` | 11:31 `Squirrel` |
+|---|---|---|---|---|
+| None | ✗ | ✗ Hangul | ✗ | ✗ |
+| Neutral sentence (no target words) | ✗ | ✗ Hangul | ✓ | not run |
+| Real Ghostty 300-char tail (contains `Squirrel.app`) | ✗ | ✗ `行楼` | ✓ | ✗ |
+| Latin word list extracted from real tail | ✗ | ✗ `行楼` | ✓ | ✓ |
+
+Stage 4a ships `BlurtCore/DictationTerminalTail.swift` (`usesTail`, `tail`, `words`) and persists `screen` to `history.jsonl` (only with `keep_audio`, always stripped by `feedback.py` regardless of the context checkbox, carried into `dictation_lab.py` `case_from_history` without changing `context.included`) while clearing top-of-scrollback `before`/`after`/`selection` on Ghostty. `screen` is **not** passed to ASR or polish yet; Stage 4b offline A/B waits for ≥ 30 real takes with `screen`.

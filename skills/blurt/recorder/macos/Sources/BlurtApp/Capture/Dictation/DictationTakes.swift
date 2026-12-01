@@ -572,6 +572,7 @@ extension Dictation {
             // "Don't keep" (retention 0): no entry, so no recording either
             let keep = (Dictation.keepAudio && Dictation.retentionDays > 0) || labKeep
             if !keep { try? FileManager.default.removeItem(at: take.wav) }
+            let screenText = take.context?.screen ?? ""
             var entry = DictationEntry(id: id, time: take.started, app: AppNames.name(for: bundle, running: app),
                                        bundle: bundle, duration: take.duration, raw: r.asrText, polished: r.polished, text: text,
                                        model: r.model, fellBack: r.fellBack, reason: r.reason,
@@ -581,9 +582,24 @@ extension Dictation {
                                        context: Dictation.keepAudio && r.contextUsed ? take.context?.debugText : nil,
                                        timing: timing.filter { DictationEntry.timingKeys.contains($0.key) },
                                        repaired: r.repaired.isEmpty ? nil : r.repaired, fitted: fitted.isEmpty ? nil : fitted)
+            if Dictation.keepAudio && (r.contextUsed || !screenText.isEmpty) && !screenText.isEmpty {
+                entry.screen = screenText
+            }
             entry.style = styleRecord
             entry.fellBackParts = r.fellBackParts
             entry.translate = r.translation
+            entry.cloudError = r.polishCloudError
+            entry.polishPath = r.polishPath
+            if !r.cloud.isEmpty { entry.cloud = r.cloud }
+            // Privacy (P2-1): when keepAudio is off (context is not persisted), log only active vocab terms in
+            // `unspoken` so window-title tokens never leak into history.jsonl.
+            if Dictation.keepAudio {
+                entry.unspoken = r.unspoken.isEmpty ? nil : r.unspoken
+            } else {
+                let known = Set(DictationVocabulary.shared.active().map { $0.term.lowercased() })
+                let filtered = r.unspoken.filter { known.contains($0.lowercased()) }
+                entry.unspoken = filtered.isEmpty ? nil : filtered
+            }
             entry.asrTags = r.tags.compactMap(DictationLanguageTag.init(json:))
             if keep {
                 entry.pieces = r.pieces.compactMap(DictationPieceRecord.init(json:))
@@ -763,7 +779,7 @@ extension Dictation {
         }
         // cloud polish's key was refused (expired, revoked, out of credit): the local model polished instead, or
         // nothing did — every take quietly worse until the key is fixed
-        if let e = r.polishCloudError, e == "auth", Dictation.onceADay("polish_cloud_key") {
+        if let e = r.polishCloudError, (e == "auth" || e == "cloud_auth"), Dictation.onceADay("polish_cloud_key") {
             emit(["event": "dictation_notice", "notice": "polish_cloud_key"])
             return notice("dictation.toast.polish_cloud_key", button: "dictation.translate.toast.setup",
                           action: { AppEnvironment.settings?.show(pane: "speech/speech.services") })

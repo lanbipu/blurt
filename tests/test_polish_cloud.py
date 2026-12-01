@@ -7,6 +7,7 @@ model. A fake API on 127.0.0.1: nothing leaves the machine.
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -390,3 +391,892 @@ def test_a_key_no_header_can_carry_is_an_auth_failure_that_never_shows_the_key(a
     # the founder's key ended in two "ç" as ⌥C types them: c + U+0327, which no header can carry
     r = C.check({**cloud(api), "key": "sk-test" + "c\u0327" * 2})
     assert r["ok"] is False and r["code"] == "auth" and "sk-test" not in json.dumps(r)
+
+
+def test_tui_chrome_is_stripped_from_cloud_context():
+    ctx = {"app": "⠋ Ghostty", "before": "────────────────────── ❯ ", "after": "────────",
+           "recent": ["\x1b[32m上一句测试\x1b[0m", "────────"]}
+    msg = C.user_message("帮我跑一下测试", ["Claude"], ctx, "terminal")
+    assert "Near the cursor:" not in msg
+    assert "App: Ghostty (a terminal:" in msg
+    assert "─" not in msg and "⠋" not in msg and "\x1b" not in msg
+    assert "- 上一句测试" in msg
+
+
+def test_cloud_structure_light_includes_second_note_and_full_vocab(api):
+    api.reply = "我用 Blender 做了一个模型。"
+    terms = [f"Term{i:02d}" for i in range(55)] + ["Blender"]
+    r = polish.cloud_polish("我用布兰德做了一个模型", terms, {"second": "我用 Blender 做了一个模型"}, None, cloud(api),
+                            mode="structure_light")
+    assert not r["fell_back"] and r["text"] == "我用 Blender 做了一个模型。"
+    body = api.seen[-1]["body"]
+    assert C.SECOND_NOTE in body["messages"][0]["content"]
+    assert "Also heard: 我用 Blender 做了一个模型" in body["messages"][-1]["content"]
+    # All 56 terms passed to cloud polish without 40-word cap (including Blender despite CJK homophone raw)
+    assert "Blender" in body["messages"][-1]["content"] and "Term54" in body["messages"][-1]["content"]
+
+
+def test_cloud_polish_reverts_hallucinated_vocab_or_app_name(api):
+    api.reply = "能登录了，已经改好了 Claude 的请求上限。"
+    r = polish.cloud_polish("能登录了，已经改好了付费的请求上限。", ["Claude"], {"app": "Claude"}, None, cloud(api))
+    assert not r["fell_back"]
+    assert r["unspoken"] == ["Claude"]
+    assert "付费" in r["text"] and "Claude" not in r["text"]
+    assert "Claude" not in r["terms"]
+
+
+def test_cloud_polish_allows_unspoken_term_when_second_transcript_heard_it(api):
+    api.reply = "检查一下 Shadowrocket 的配置。"
+    r = polish.cloud_polish("检查一下奇怪词的配置。", ["Shadowrocket"],
+                            {"app": "Ghostty", "second": "检查一下 Shadowrocket 的配置"}, None, cloud(api))
+    assert not r["fell_back"]
+    assert not r.get("unspoken")
+    assert r["text"] == "检查一下 Shadowrocket 的配置。"
+
+
+def test_cloud_polish_repairs_drifted_number_via_numbers_only(api):
+    api.reply = "订阅费是 $99.99。"
+    r = polish.cloud_polish("订阅费是幺九九点九九美元", [], None, None, cloud(api))
+    assert not r["fell_back"]
+    assert r.get("repaired") and "幺九九点九九" in r["text"]
+    # Self-corrected number is NOT reverted
+    api.reply = "预算大概是 8 万块左右。"
+    r2 = polish.cloud_polish("预算大概是五万，不对，八万块左右", [], None, None, cloud(api))
+    assert not r2["fell_back"] and not r2.get("repaired") and r2["text"] == "预算大概是 8 万块左右。"
+
+
+def test_cloud_polish_falls_back_to_secondary_provider_on_transient_failure(api):
+    # Primary fails with 503 (server error), secondary provider succeeds before dropping to local Gemma (Stage 5d)
+    calls = []
+    orig = C._send
+
+    def send(url, body, headers, timeout):
+        calls.append(url)
+        if "primary.invalid" in url:
+            raise C.urllib.error.HTTPError(url, 503, "busy", {}, None)
+        return orig(url, body, headers, timeout)
+
+    C._send = send
+    api.reply = "我们先装依赖，然后跑测试。"
+    try:
+        primary = {"provider": "deepseek", "base_url": "http://primary.invalid/v1", "model": "m1", "protocol": "openai",
+                   "key": "k1", "fallbacks": [cloud(api)]}
+        r = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, primary)
+        assert not r["fell_back"]
+        assert r["text"] == "我们先装依赖，然后跑测试。"
+        assert r.get("cloud_fallback_from") == "cloud_server"
+        assert len(calls) == 2
+    finally:
+        C._send = orig
+
+
+def test_structure_light_prompt_drops_conflicting_paragraph_rule():
+    sys_p = polish.structure_light_system()
+    assert "6. In a long dictation" not in sys_p
+    assert "2. Lists:" in sys_p and "3. Paragraphs:" in sys_p
+
+
+def test_keep_alive_pool_reuses_connection_warms_and_recovers_on_drop():
+    from http.server import ThreadingHTTPServer
+    import time
+
+    accepted = []
+    sockets = []
+    posts = []
+    delay = [0.0]
+
+    class KeepAliveServer(ThreadingHTTPServer):
+        def get_request(self):
+            conn, addr = super().get_request()
+            accepted.append(addr)
+            sockets.append(conn)
+            return conn, addr
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            _ = self.rfile.read(length)
+            posts.append(self.path)
+            if delay[0] > 0:
+                time.sleep(delay[0])
+            d = json.dumps({"choices": [{"message": {"content": "好的。"}}], "usage": {"prompt_tokens": 5}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(d)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(d)
+
+        def log_message(self, *a):
+            pass
+
+    C.clear_pool()
+    srv = KeepAliveServer(("127.0.0.1", 0), H)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        cfg_raw = {"provider": "openai", "base_url": f"http://127.0.0.1:{srv.server_port}/v1", "model": "m", "key": "sk-test"}
+        cfg = C.settings(cfg_raw)
+        msgs = [{"role": "user", "content": "hi"}]
+
+        # Stage 6c: warm() opens TCP connection with 0 HTTP requests spent; next complete() reuses it
+        w = C.warm(cfg_raw)
+        assert w["ok"] and not w["reused"]
+        deadline = time.time() + 1.0
+        while not accepted and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(posts) == 0 and len(accepted) == 1
+
+        r1 = C.complete(cfg, msgs, 5, 50)
+        r2 = C.complete(cfg, msgs, 5, 50)
+        r3 = C.complete(cfg, msgs, 5, 50)
+        assert r1["text"] == "好的。" and r2["text"] == "好的。" and r3["text"] == "好的。"
+        assert r1["timing"]["reused"] is True and r1["timing"]["connect_ms"] == 0
+        assert r2["timing"]["reused"] is True and r3["timing"]["reused"] is True
+        assert len(accepted) == 1, f"expected 1 reused TCP connection, got {len(accepted)}"
+        assert len(posts) == 3
+
+        # Simulate upstream closing idle keep-alive socket: _conn_alive detects EOF and reconnects transparently
+        for sock in list(sockets):
+            try:
+                sock.shutdown(2)
+            except OSError:
+                pass
+            sock.close()
+        time.sleep(0.05)
+        r4 = C.complete(cfg, msgs, 5, 50)
+        assert r4["text"] == "好的。"
+        assert r4["timing"]["reused"] is False
+        assert len(accepted) == 2
+
+        # warm() must not extend the age of an already-aging socket; an old socket (>60% TTL) gets refreshed
+        with C._pool_lock:
+            for k, bucket in C._pool.items():
+                C._pool[k] = [(c, time.monotonic() - C._POOL_TTL * 0.8, time.time() - C._POOL_TTL * 0.8, u) for c, _, _, u in bucket]
+        w_refresh = C.warm(cfg_raw)
+        assert w_refresh["ok"] and w_refresh["reused"] is False
+        deadline = time.time() + 1.0
+        while len(accepted) < 3 and time.time() < deadline:
+            time.sleep(0.01)
+        assert len(accepted) == 3
+
+        # Mac lid sleep simulation: monotonic barely moved, but wall-clock jumped > TTL -> socket must be evicted
+        with C._pool_lock:
+            for k, bucket in C._pool.items():
+                C._pool[k] = [(c, time.monotonic(), time.time() - C._POOL_TTL - 10, u) for c, _, _, u in bucket]
+        r5 = C.complete(cfg, msgs, 5, 50)
+        assert r5["text"] == "好的。" and r5["timing"]["reused"] is False
+        assert len(accepted) == 4
+
+        # Concurrent requests run in parallel over separate pooled sockets (no global serialization)
+        delay[0] = 0.25
+        out = []
+        t0 = time.perf_counter()
+        t1 = threading.Thread(target=lambda: out.append(C.complete(cfg, msgs, 5, 50)))
+        t2 = threading.Thread(target=lambda: out.append(C.complete(cfg, msgs, 5, 50)))
+        t1.start(); t2.start(); t1.join(); t2.join()
+        elapsed = time.perf_counter() - t0
+        assert len(out) == 2 and elapsed < 0.45, f"expected parallel completion (<0.45s), took {elapsed:.3f}s"
+    finally:
+        C.clear_pool()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_conn_alive_handles_tls_new_session_ticket_and_ssl_eof_in_retry_exc():
+    import os
+    import ssl
+    assert ssl.SSLEOFError in C._RETRY_EXC
+    assert ssl.SSLZeroReturnError in C._RETRY_EXC
+    assert ConnectionAbortedError in C._RETRY_EXC
+    # An SSLSocket with readable buffered handshake bytes (TLS 1.3 NewSessionTicket) must NOT be treated as EOF
+    class FakeSSLSock(ssl.SSLSocket):
+        def __init__(self, fd):
+            self._fd = fd
+        def fileno(self):
+            return self._fd
+
+    r_fd, w_fd = os.pipe()
+    try:
+        os.write(w_fd, b"ticket")
+        fake_conn = type("Conn", (), {"sock": FakeSSLSock(r_fd)})()
+        assert C._conn_alive(fake_conn) is True
+        # Closing the writer triggers POLLHUP -> evicted as dead
+        os.close(w_fd)
+        w_fd = -1
+        assert C._conn_alive(fake_conn) is False
+    finally:
+        os.close(r_fd)
+        if w_fd >= 0:
+            os.close(w_fd)
+
+
+def test_cloud_timing_records_body_ms_prep_ms_and_service_on_success_and_failure(monkeypatch):
+    from http.server import ThreadingHTTPServer
+    import time
+
+    mode = {"status": 200, "body_delay": 0.04, "reply": "测试一下这个方案。"}
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if mode["status"] != 200:
+                self.send_response(mode["status"])
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            d = json.dumps({"choices": [{"message": {"content": mode["reply"]}}], "usage": {"prompt_tokens": 5}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(d)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.flush()
+            if mode["body_delay"] > 0:
+                time.sleep(mode["body_delay"])
+            self.wfile.write(d)
+            self.wfile.flush()
+
+        def log_message(self, *a):
+            pass
+
+    C.clear_pool()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg_raw = {"provider": "deepseek", "base_url": f"http://127.0.0.1:{srv.server_port}/v1", "model": "m", "key": "sk-secret"}
+        # Success: body_ms, prep_ms, service are populated
+        r = polish.cloud_polish("嗯测试一下这个方案", [], None, None, cfg_raw)
+        assert not r["fell_back"]
+        ct = r["cloud_timing"]
+        assert ct["service"] == "deepseek"
+        assert isinstance(ct["prep_ms"], int) and ct["prep_ms"] >= 0
+        assert isinstance(ct["body_ms"], int) and ct["body_ms"] >= 20
+        assert isinstance(ct["ttfb_ms"], int) and isinstance(ct["total_ms"], int)
+        assert "sk-secret" not in json.dumps(ct)
+
+        # _send_urllib also records body_ms
+        C._tls.timing = None
+        data = C._send_urllib(f"http://127.0.0.1:{srv.server_port}/v1/chat/completions", {"x": 1}, {"Content-Type": "application/json"}, 5.0)
+        assert "choices" in data
+        assert isinstance(C._tls.timing["body_ms"], int) and C._tls.timing["body_ms"] >= 20
+
+        # HTTP failure: _cloud_polish_one still returns cloud_timing with service & prep_ms
+        mode["status"] = 500
+        mode["body_delay"] = 0.0
+        rf = polish.cloud_polish("嗯测试一下这个方案", [], None, None, cfg_raw)
+        assert rf["fell_back"] and rf["reason"] == "cloud_server"
+        ctf = rf["cloud_timing"]
+        assert ctf["service"] == "deepseek" and isinstance(ctf["prep_ms"], int) and isinstance(ctf["total_ms"], int)
+
+        # Engine.polish preserves cloud_timing when falling back to local
+        eng = polish.Engine()
+        monkeypatch.setattr(eng, "_light", lambda *a, **k: {"ok": True, "text": "本机的", "fell_back": False, "ms": 5})
+        monkeypatch.setattr(eng, "cased", lambda res, *a: res)
+        rl = eng.polish("嗯测试一下这个方案", terms=[], cloud=cfg_raw)
+        assert rl["cloud_error"] == "cloud_server" and rl["cloud_timing"]["service"] == "deepseek"
+
+        # Sequential fallback to secondary provider records fallback_from = primary service name
+        mode["status"] = 200
+        fb = {"provider": "dashscope", "base_url": f"http://127.0.0.1:{srv.server_port}/v1", "model": "m2", "key": "sk-fb"}
+        primary_bad = {"provider": "deepseek", "base_url": "http://127.0.0.1:9/v1", "model": "m1", "key": "sk-p", "fallbacks": [fb]}
+        rfb = polish.cloud_polish("嗯测试一下这个方案", [], None, None, primary_bad)
+        assert not rfb["fell_back"]
+        assert rfb["cloud_timing"]["service"] == "dashscope"
+        assert rfb["cloud_timing"]["fallback_from"] == "deepseek"
+        assert "sk-p" not in json.dumps(rfb["cloud_timing"]) and "sk-fb" not in json.dumps(rfb["cloud_timing"])
+    finally:
+        C.clear_pool()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_unused_pool_connection_expires_at_12s_while_used_lasts_55s(monkeypatch):
+    from http.server import ThreadingHTTPServer
+
+    accepted = []
+
+    class TrackServer(ThreadingHTTPServer):
+        def get_request(self):
+            conn, addr = super().get_request()
+            accepted.append(addr)
+            return conn, addr
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            d = json.dumps({"choices": [{"message": {"content": "好的。"}}], "usage": {}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(d)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(d)
+
+        def log_message(self, *a):
+            pass
+
+    clock = {"mono": 1000.0, "wall": 1_700_000_000.0}
+    monkeypatch.setattr(C.time, "monotonic", lambda: clock["mono"])
+    monkeypatch.setattr(C.time, "time", lambda: clock["wall"])
+
+    C.clear_pool()
+    srv = TrackServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg_raw = {"provider": "deepseek", "base_url": f"http://127.0.0.1:{srv.server_port}/v1", "model": "m", "key": "sk-test"}
+        cfg = C.settings(cfg_raw)
+        msgs = [{"role": "user", "content": "hi"}]
+
+        # Warm creates an unused socket (TTL 12 s, 60% = 7.2 s)
+        w1 = C.warm(cfg_raw)
+        assert w1["ok"] and w1["reused"] is False
+
+        # At +6 s (< 7.2 s): key-down warm reuses the unused socket without opening a new one
+        clock["mono"] += 6.0
+        clock["wall"] += 6.0
+        w2 = C.warm(cfg_raw)
+        assert w2["ok"] and w2["reused"] is True
+
+        # At +8.5 s (between 7.2 s and 12 s unused TTL): key-up warm (max_age_frac=1.0) KEEPS the still-usable
+        # connection without closing & reconnecting it
+        clock["mono"] += 2.5
+        clock["wall"] += 2.5
+        w_up = C.warm(cfg_raw, max_age_frac=1.0)
+        assert w_up["ok"] and w_up["reused"] is True
+
+        # At +13 s total (> 12 s): unused socket is evicted; key-up warm rebuilds a fresh socket, and complete() reuses it
+        clock["mono"] += 4.5
+        clock["wall"] += 4.5
+        r1 = C.complete(cfg, msgs, 5, 50)
+        assert r1["timing"]["reused"] is False
+
+        # Verify key-up warm rebuilds an expired (> 12 s) unused socket and complete() reuses that rebuilt socket
+        C.clear_pool()
+        assert C.warm(cfg_raw)["reused"] is False
+        clock["mono"] += 13.0
+        clock["wall"] += 13.0
+        assert C.warm(cfg_raw, max_age_frac=1.0)["reused"] is False
+        r1b = C.complete(cfg, msgs, 5, 50)
+        assert r1b["timing"]["reused"] is True
+
+        # Now the returned socket is marked used (TTL 55 s, 60% = 33 s)
+        # At +30 s (< 33 s): warm reuses it
+        clock["mono"] += 30.0
+        clock["wall"] += 30.0
+        w3 = C.warm(cfg_raw)
+        assert w3["ok"] and w3["reused"] is True
+
+        # At +50 s total (< 55 s): complete() STILL reuses the used socket
+        clock["mono"] += 20.0
+        clock["wall"] += 20.0
+        r2 = C.complete(cfg, msgs, 5, 50)
+        assert r2["timing"]["reused"] is True
+
+        # At +56 s (> 55 s): used socket expires too
+        clock["mono"] += 56.0
+        clock["wall"] += 56.0
+        r3 = C.complete(cfg, msgs, 5, 50)
+        assert r3["timing"]["reused"] is False
+    finally:
+        C.clear_pool()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_eval_cloud_mode_and_repeat_without_mlx(api, tmp_path, monkeypatch, capsys):
+    # Stage 1: polish.py eval --cloud uses dictation_lab.cloud_settings() (BLURT_POLISH_API_KEY only),
+    # never loads MLX, makes --model optional, supports --mode light|structure_light and --repeat N.
+    monkeypatch.setenv("BLURT_POLISH_API_KEY", "sk-eval-test")
+    monkeypatch.setenv("BLURT_POLISH_PROVIDER", "openai")
+    monkeypatch.setenv("BLURT_POLISH_BASE_URL", api.url + "/v1")
+    monkeypatch.setenv("BLURT_POLISH_MODEL", "fake-cloud-m")
+    monkeypatch.setattr(polish, "ensure_mlx", lambda *a, **k: (_ for _ in ()).throw(AssertionError("MLX must not load")))
+
+    fixture = tmp_path / "cases.jsonl"
+    cases = [
+        {"id": "c-1", "lang": "mix", "tags": ["spelled"], "input": "参考 S Q U I R R E L 的架构",
+         "reference": "参考 Squirrel 的架构。", "case_keep": ["Squirrel"], "case_drop": ["SQUIRREL"]},
+        {"id": "c-2", "lang": "zh", "tags": ["enum"], "input": "两件事，第一写测试，第二发版",
+         "reference": "两件事：\n1. 写测试\n2. 发版", "min_list_lines": 2},
+    ]
+    fixture.write_text("\n".join(json.dumps(c, ensure_ascii=False) for c in cases) + "\n", encoding="utf-8")
+
+    # Mode: structure_light, repeat 2; first run of c-1 fails casing, second passes; both runs of c-2 pass
+    replies = iter(["参考 SQUIRREL 的架构。", "参考 Squirrel 的架构。", "两件事：\n1. 写测试\n2. 发版", "两件事：\n1. 写测试\n2. 发版"])
+    orig_send = C._send
+
+    def scripted_send(url, body, headers, timeout):
+        api.reply = next(replies)
+        return orig_send(url, body, headers, timeout)
+
+    monkeypatch.setattr(C, "_send", scripted_send)
+    out_file = tmp_path / "out.json"
+    monkeypatch.setattr(sys, "argv", ["polish.py", "eval", "--cloud", "--mode", "structure_light",
+                                      "--repeat", "2", "--set", str(fixture), "--out", str(out_file)])
+    polish.main()
+    stdout_doc = json.loads(capsys.readouterr().out)
+    assert stdout_doc["ok"] is True
+    s = stdout_doc["summary"]
+    assert s["cloud"] is True and s["mode"] == "structure_light" and s["repeat"] == 2
+    assert s["cases"] == 2 and s["runs"] == 4
+    assert s["model"] == "openai:fake-cloud-m"
+    assert s["per_case"] == [
+        {"id": "c-1", "passed": 1, "repeat": 2},
+        {"id": "c-2", "passed": 2, "repeat": 2},
+    ]
+    saved = json.loads(out_file.read_text(encoding="utf-8"))
+    assert len(saved["rows"]) == 4
+    # Verify structure_light prompt was actually sent to the fake server
+    assert "Then format it:" in api.seen[0]["body"]["messages"][0]["content"]
+
+    # Mode: light works too and sends LIGHT prompt
+    api.seen.clear()
+    replies2 = iter(["参考 Squirrel 的架构。", "两件事，第一写测试，第二发版。"])
+    monkeypatch.setattr(C, "_send", lambda url, body, headers, timeout: (setattr(api, "reply", next(replies2)) or orig_send(url, body, headers, timeout)))
+    monkeypatch.setattr(sys, "argv", ["polish.py", "eval", "--cloud", "--mode", "light", "--set", str(fixture)])
+    polish.main()
+    s2 = json.loads(capsys.readouterr().out)["summary"]
+    assert s2["mode"] == "light" and s2["repeat"] == 1
+    assert s2["per_case"] == [
+        {"id": "c-1", "passed": 1, "repeat": 1},
+        {"id": "c-2", "passed": 0, "repeat": 1},
+    ]
+    assert api.seen[0]["body"]["messages"][0]["content"] == C.LIGHT
+
+
+# ------------------------------------------------------------------ Stage 5b: parallel hedge + wall-clock timeout
+class _SlowFake:
+    """Threading HTTP/1.1 keep-alive fake API with configurable delay, status, reply fn, or byte-by-byte trickle."""
+
+    def __init__(self, handler_fn):
+        from http.server import ThreadingHTTPServer
+
+        self.seen = []
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.handler_fn = handler_fn
+        parent = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = json.loads(raw)
+                with parent.lock:
+                    parent.seen.append(body)
+                action = parent.handler_fn(body, self)
+                if action is None:
+                    return
+                status = action.get("status", 200)
+                if status != 200:
+                    self.send_response(status)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                d = json.dumps({
+                    "choices": [{"message": {"content": action["reply"]}}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(d)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                if action.get("trickle"):
+                    step = float(action["trickle"])
+                    self.wfile.flush()
+                    for i in range(len(d)):
+                        if parent.stop.is_set():
+                            return
+                        try:
+                            self.wfile.write(d[i:i + 1])
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                        parent.stop.wait(step)
+                else:
+                    self.wfile.write(d)
+                    self.wfile.flush()
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.srv.server_port}/v1"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.stop.set()
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def test_hedge_switch_default_off_preserves_legacy_behavior(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    assert polish.CLOUD_HEDGE_DEFAULT is False
+    assert polish.cloud_hedge_enabled() is False
+    assert polish.STRUCTURE_TIMEOUT == 10.0
+    assert polish.CLOUD_STRUCTURE_TIMEOUT == 6.0
+
+    # Even with tiny HEDGE_AFTER, switch OFF must NOT start backup while primary is merely slow
+    monkeypatch.setattr(polish, "HEDGE_AFTER", 0.05)
+    C.clear_pool()
+    p = _SlowFake(lambda b, h: (time.sleep(0.18), {"reply": "主服务慢慢返回了。"})[1])
+    b = _SlowFake(lambda b, h: {"reply": "备用服务快速返回。"})
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p",
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+        r = polish.cloud_polish("主服务慢慢返回了", [], None, None, cfg)
+        assert not r["fell_back"] and r["text"] == "主服务慢慢返回了。"
+        assert len(b.seen) == 0
+        assert r["cloud_timing"]["hedged"] is False
+    finally:
+        C.clear_pool()
+        p.close(); b.close()
+
+
+def test_hedge_primary_slow_backup_fast_primary_fast_no_backup_and_error_immediate(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+
+    p_mode = {"delay": 0.45, "status": 200, "reply": "我们先装依赖然后跑测试。"}
+    b_mode = {"delay": 0.02, "status": 200, "reply": "我们先装依赖，然后跑测试。"}
+
+    def p_fn(body, h):
+        if p_mode["delay"] > 0:
+            time.sleep(p_mode["delay"])
+        return {"status": p_mode["status"], "reply": p_mode["reply"]}
+
+    def b_fn(body, h):
+        if b_mode["delay"] > 0:
+            time.sleep(b_mode["delay"])
+        return {"status": b_mode["status"], "reply": b_mode["reply"]}
+
+    p = _SlowFake(p_fn)
+    b = _SlowFake(b_fn)
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True,
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+
+        # 1) Primary slow, backup fast -> backup wins
+        monkeypatch.setattr(polish, "HEDGE_AFTER", 0.08)
+        t0 = time.perf_counter()
+        r1 = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, cfg)
+        dt1 = time.perf_counter() - t0
+        assert not r1["fell_back"] and r1["text"] == "我们先装依赖，然后跑测试。"
+        assert dt1 < 0.35
+        assert r1["cloud_timing"]["hedged"] is True
+        assert r1["cloud_timing"]["won"] == "fallback"
+        assert r1["cloud_timing"]["service"] == "dashscope"
+        assert r1["cloud_timing"]["fallback_from"] == "deepseek"
+        time.sleep(0.45)  # let loser finish cleanly
+
+        # 2) Primary fast (< HEDGE_AFTER) -> backup is NOT called
+        p.seen.clear(); b.seen.clear()
+        p_mode["delay"] = 0.01
+        monkeypatch.setattr(polish, "HEDGE_AFTER", 0.5)
+        r2 = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, cfg)
+        assert not r2["fell_back"] and r2["text"] == "我们先装依赖然后跑测试。"
+        assert len(p.seen) == 1 and len(b.seen) == 0
+        assert r2["cloud_timing"]["hedged"] is False
+
+        # 3) Primary immediately errors (503) -> backup launches immediately without waiting HEDGE_AFTER (2.0 s)
+        p.seen.clear(); b.seen.clear()
+        p_mode.update(delay=0.0, status=503)
+        monkeypatch.setattr(polish, "HEDGE_AFTER", 2.0)
+        t0 = time.perf_counter()
+        r3 = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, cfg)
+        dt3 = time.perf_counter() - t0
+        assert not r3["fell_back"] and r3["text"] == "我们先装依赖，然后跑测试。"
+        assert dt3 < 0.5
+        assert len(p.seen) == 1 and len(b.seen) == 1
+        assert r3["cloud_timing"]["fallback_from"] == "deepseek"
+    finally:
+        C.clear_pool()
+        p.close(); b.close()
+
+
+def test_hedge_7s_primary_delay_finishes_under_3_5s(tmp_path, monkeypatch):
+    """Plan §7 gate: injecting 7 s delay on primary returns end-to-end <= 3.5 s via backup with real 2.0 s HEDGE_AFTER."""
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    stop_slow = threading.Event()
+
+    def p_fn(body, h):
+        stop_slow.wait(7.0)
+        return {"reply": "主服务很慢才返回。"}
+
+    p = _SlowFake(p_fn)
+    b = _SlowFake(lambda body, h: (time.sleep(0.05), {"reply": "备用服务准时返回了结果。"})[1])
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True,
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+        t0 = time.perf_counter()
+        r = polish.cloud_polish("备用服务准时返回了结果", [], None, None, cfg, mode="structure_light")
+        elapsed = time.perf_counter() - t0
+        assert not r["fell_back"] and r["text"] == "备用服务准时返回了结果。"
+        assert elapsed <= 3.5, f"expected <= 3.5 s, took {elapsed:.2f} s"
+        assert r["cloud_timing"]["hedged"] is True and r["cloud_timing"]["won"] == "fallback"
+    finally:
+        stop_slow.set()
+        C.clear_pool()
+        p.close(); b.close()
+
+
+def test_hedge_guard_refusal_waits_for_valid_result_and_both_slow_falls_back_to_local(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    monkeypatch.setattr(polish, "HEDGE_AFTER", 0.05)
+
+    raw = "第一是把测试环境搭好，第二是文档要更新一下然后发给小李，第三是周五之前把演示准备好这个比较急"
+    good_reply = "第一是把测试环境搭好，第二是文档要更新一下然后发给小李，第三是周五之前把演示准备好，这个比较急。"
+    bad_reply = "搭测试环境。"  # fails guard (cloud_shrunk)
+
+    # Backup arrives first with guard-failing summary; primary arrives later with valid output -> primary wins
+    p = _SlowFake(lambda body, h: (time.sleep(0.25), {"reply": good_reply})[1])
+    b = _SlowFake(lambda body, h: (time.sleep(0.01), {"reply": bad_reply})[1])
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True,
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+        r = polish.cloud_polish(raw, [], None, None, cfg)
+        assert not r["fell_back"] and r["text"] == good_reply
+        assert r["cloud_timing"]["hedged"] is True and r["cloud_timing"]["won"] == "primary"
+    finally:
+        C.clear_pool()
+        p.close(); b.close()
+
+    # Both arrive and BOTH fail guard -> returns primary's failure result
+    p_bad = _SlowFake(lambda body, h: (time.sleep(0.25), {"reply": bad_reply})[1])
+    b_bad = _SlowFake(lambda body, h: (time.sleep(0.01), {"reply": "Sure! Here is a totally different English answer for you."})[1])
+    try:
+        cfg_bad = {"provider": "deepseek", "base_url": p_bad.url, "model": "m1", "key": "sk-p", "hedge": True,
+                   "fallbacks": [{"provider": "dashscope", "base_url": b_bad.url, "model": "m2", "key": "sk-b"}]}
+        rb = polish.cloud_polish(raw, [], None, None, cfg_bad)
+        assert rb["fell_back"] and rb["reason"] == "cloud_shrunk"
+        assert rb["cloud_timing"]["service"] == "deepseek" and rb["cloud_timing"]["hedged"] is True
+    finally:
+        C.clear_pool()
+        p_bad.close(); b_bad.close()
+
+    # Both slow -> wall-clock cloud_timeout, then Engine falls back to local model
+    stop_both = threading.Event()
+    p2 = _SlowFake(lambda body, h: (stop_both.wait(5.0), {"reply": good_reply})[1])
+    b2 = _SlowFake(lambda body, h: (stop_both.wait(5.0), {"reply": good_reply})[1])
+    try:
+        cfg2 = {"provider": "deepseek", "base_url": p2.url, "model": "m1", "key": "sk-p", "hedge": True,
+                "fallbacks": [{"provider": "dashscope", "base_url": b2.url, "model": "m2", "key": "sk-b"}]}
+        eng = polish.Engine()
+        monkeypatch.setattr(eng, "_light", lambda *a, **k: {"ok": True, "text": "本地兜底结果。", "fell_back": False, "ms": 5})
+        monkeypatch.setattr(eng, "cased", lambda res, *a: res)
+        t0 = time.perf_counter()
+        rl = eng.polish(raw, terms=[], timeout=0.35, cloud=cfg2)
+        elapsed = time.perf_counter() - t0
+        assert not rl["fell_back"] and rl["text"] == "本地兜底结果。"
+        assert rl["cloud_error"] == "cloud_timeout"
+        assert elapsed < 0.9
+    finally:
+        stop_both.set()
+        C.clear_pool()
+        p2.close(); b2.close()
+
+
+def test_hedge_late_loser_does_not_pollute_next_pooled_request(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    monkeypatch.setattr(polish, "HEDGE_AFTER", 0.05)
+
+    def extract_text(body):
+        return body["messages"][-1]["content"].split("Dictation: ", 1)[-1]
+
+    def p_fn(body, h):
+        txt = extract_text(body)
+        if "第一句" in txt:
+            time.sleep(0.30)
+            return {"reply": "这是第一句测试内容！"}
+        return {"reply": txt + "。"}
+
+    def b_fn(body, h):
+        txt = extract_text(body)
+        if "第一句" in txt:
+            time.sleep(0.01)
+            return {"reply": "这是第一句测试内容。"}
+        time.sleep(0.05)
+        return {"reply": txt + "！"}
+
+    p = _SlowFake(p_fn)
+    b = _SlowFake(b_fn)
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True,
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+        # Request 1: backup wins while primary is still reading in background
+        r1 = polish.cloud_polish("这是第一句测试内容", [], None, None, cfg)
+        assert not r1["fell_back"] and r1["text"] == "这是第一句测试内容。"
+        assert r1["cloud_timing"]["won"] == "fallback"
+
+        # Request 2 immediately (while Request 1's primary is still in flight)
+        r2 = polish.cloud_polish("这是第二句测试内容", [], None, None, cfg)
+        assert not r2["fell_back"] and r2["text"] == "这是第二句测试内容。"
+
+        # Wait for Request 1's losing primary to finish & return its keep-alive socket to pool, then send Request 3
+        time.sleep(0.35)
+        r3 = polish.cloud_polish("这是第三句测试内容", [], None, None, cfg)
+        assert not r3["fell_back"] and r3["text"] == "这是第三句测试内容。"
+        assert r3["cloud_timing"]["reused"] is True
+    finally:
+        C.clear_pool()
+        p.close(); b.close()
+
+
+def test_hedge_no_backup_or_same_endpoint_sends_only_once(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    monkeypatch.setattr(polish, "HEDGE_AFTER", 0.04)
+
+    p = _SlowFake(lambda body, h: (time.sleep(0.15), {"reply": "只有一个服务处理。"})[1])
+    try:
+        # No fallbacks
+        cfg_none = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True}
+        r1 = polish.cloud_polish("只有一个服务处理", [], None, None, cfg_none)
+        assert not r1["fell_back"] and len(p.seen) == 1 and r1["cloud_timing"]["hedged"] is False
+
+        # Fallback pointing to the SAME endpoint -> still only 1 request
+        p.seen.clear()
+        cfg_same = {**cfg_none, "fallbacks": [{"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p"}]}
+        r2 = polish.cloud_polish("只有一个服务处理", [], None, None, cfg_same)
+        assert not r2["fell_back"] and len(p.seen) == 1 and r2["cloud_timing"]["hedged"] is False
+    finally:
+        C.clear_pool()
+        p.close()
+
+
+def test_hedge_wall_clock_enforced_on_byte_by_byte_trickle(tmp_path, monkeypatch):
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    # Headers return immediately; body trickles 1 byte every 30 ms (~3 s total), never triggering per-recv socket timeout
+    p = _SlowFake(lambda body, h: {"reply": "这段正文会一个字节一个字节慢慢发出来，用来验证墙钟总时限。", "trickle": 0.03})
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True}
+        t0 = time.perf_counter()
+        r = polish.cloud_polish("这段正文会慢慢发出来", [], None, None, cfg, mode="structure_light", timeout=0.35)
+        elapsed = time.perf_counter() - t0
+        assert r["fell_back"] and r["reason"] == "cloud_timeout"
+        assert elapsed < 0.75, f"wall-clock timeout not enforced: {elapsed:.2f} s"
+    finally:
+        C.clear_pool()
+        p.close()
+
+
+def test_hedge_six_concurrent_structure_requests_on_serve_no_deadlock(tmp_path, monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    monkeypatch.setattr(polish, "RUN_DIR", tmp_path / "run")
+    monkeypatch.setattr(polish, "SERVE_FILE", tmp_path / "run" / "polish-serve.json")
+    monkeypatch.setattr(polish, "supported", lambda: False)
+    monkeypatch.setattr(polish, "HEDGE_AFTER", 0.05)
+    C.clear_pool()
+
+    stop_slow = threading.Event()
+    p = _SlowFake(lambda body, h: (stop_slow.wait(4.0), {"reply": "主服务超时。"})[1])
+    b = _SlowFake(lambda body, h: (time.sleep(0.02), {"reply": "并发结构化请求成功。"})[1])
+
+    orig_emit = polish.emit
+    monkeypatch.setattr(polish, "emit", lambda o: None)
+    monkeypatch.setattr(polish, "server_exit", lambda code=0: None)
+    srv_args = type("A", (), {"preload": False, "model_id": None, "idle": 60, "exit_after": 60, "parent": None, "priority": None})()
+    srv_th = threading.Thread(target=polish.cmd_serve, args=(srv_args,), daemon=True)
+    srv_th.start()
+    try:
+        deadline = time.time() + 3.0
+        while not polish.SERVE_FILE.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        assert polish.SERVE_FILE.exists()
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True,
+               "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
+
+        def call_one(i):
+            return polish._server_call({
+                "cmd": "structure", "text": "嗯并发结构化请求成功", "light": True,
+                "cloud": cfg, "local_fallback": False, "timeout": 3.0,
+            }, timeout=5.0)
+
+        t0 = time.perf_counter()
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            results = list(ex.map(call_one, range(6)))
+        elapsed = time.perf_counter() - t0
+        assert all(r and r.get("ok") and not r.get("fell_back") and r.get("text") == "并发结构化请求成功。" for r in results), results
+        assert all(r.get("cloud_timing", {}).get("hedged") is True and r["cloud_timing"]["won"] == "fallback" for r in results)
+        assert elapsed < 2.0, f"6 concurrent hedged structure requests took too long ({elapsed:.2f} s)"
+    finally:
+        stop_slow.set()
+        polish._server_call({"cmd": "exit"}, timeout=2.0)
+        srv_th.join(timeout=3.0)
+        monkeypatch.setattr(polish, "emit", orig_emit)
+        C.clear_pool()
+        p.close(); b.close()
+
+
+def test_hedge_respects_explicit_structure_timeout_ms(tmp_path, monkeypatch):
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    # Unset -> CLOUD_STRUCTURE_TIMEOUT = 6.0 (local STRUCTURE_TIMEOUT remains 10.0)
+    assert polish._cloud_structure_timeout_s() == 6.0
+    assert polish.structure_timeout_s() == 10.0
+    # Explicit user structure_timeout_ms wins for both cloud and local
+    (tmp_path / "config.json").write_text(json.dumps({"record": {"dictation": {"structure_timeout_ms": 8500}}}), encoding="utf-8")
+    assert polish._cloud_structure_timeout_s() == 8.5
+    assert polish.structure_timeout_s() == 8.5
+
+
+def test_stage2_prompt_hygiene_and_structure_light_examples_isolation(api):
+    # Held-out Stage 1 fixture words must never appear in any prompt or example.
+    held_out = ("squirrel", "paste", "redis", "anti", "https", "vps", "ssl", "spotlight", "superlight")
+    prompts = [
+        C.WRITTEN_FORMS,
+        C.LIGHT,
+        polish.SYSTEM,
+        polish.SYSTEM_STRUCTURE,
+        polish.structure_light_system(),
+        polish.SYSTEM_ORGANIZE,
+        *[t for pair in C.EXAMPLES for t in pair],
+        *[t for pair in polish.STRUCTURE_EXAMPLES for t in pair],
+        *[t for pair in polish.STRUCTURE_LIGHT_EXAMPLES for t in pair],
+        *[t for pair in polish.ORGANIZE_EXAMPLES for t in pair],
+    ]
+    joined = "\n".join(prompts).lower()
+    for word in held_out:
+        assert not re.search(rf"(?<![a-z]){re.escape(word)}(?![a-z])", joined), f"held-out word {word!r} found in prompt"
+
+    # STRUCTURE_LIGHT_EXAMPLES adds cloud-only examples without altering local STRUCTURE_EXAMPLES
+    assert len(polish.STRUCTURE_LIGHT_EXAMPLES) == len(polish.STRUCTURE_EXAMPLES) + 1
+    assert polish.STRUCTURE_LIGHT_EXAMPLES[:-1] == polish.STRUCTURE_EXAMPLES
+    extra_q, _ = polish.STRUCTURE_LIGHT_EXAMPLES[-1]
+    assert all(q != extra_q for q, _ in polish.STRUCTURE_EXAMPLES)
+    assert any(m["content"] == extra_q for m in polish.messages("这是一句测试的话", mode="structure")) is False
+
+    # Cloud structure_light sends STRUCTURE_LIGHT_EXAMPLES, while cloud structure sends STRUCTURE_EXAMPLES
+    cfg = {"provider": "openai", "base_url": api.url + "/v1", "model": "m", "key": "k"}
+    api.reply = "这是一句测试的话。"
+    polish.cloud_polish("这是一句测试的话", [], None, None, cfg, mode="structure_light")
+    sl_msgs = api.seen[-1]["body"]["messages"]
+    assert any(m["content"] == extra_q for m in sl_msgs)
+    polish.cloud_polish("这是一句测试的话", [], None, None, cfg, mode="structure")
+    st_msgs = api.seen[-1]["body"]["messages"]
+    assert not any(m["content"] == extra_q for m in st_msgs)

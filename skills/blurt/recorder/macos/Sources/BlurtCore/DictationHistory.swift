@@ -58,6 +58,9 @@ public struct DictationEntry: Identifiable, Hashable {
     /// that text itself — kept only when record.dictation.keep_audio is on (the default), as long as the entry
     /// (record.dictation.retention_days, 30)
     public var context: String?
+    /// sanitized terminal screen tail (Stage 4a, kept only with keep_audio, separate from `context` so `|` in terminal
+    /// output cannot corrupt `title — before|after`; never sent to cloud services)
+    public var screen: String?
     /// per-stage times (ms): asr_ms, polish_ms, load_ms (model loads waited for), total_ms (key-up → paste), segments
     /// (pieces transcribed while talking); nil in older entries
     public var timing: [String: Int]?
@@ -86,6 +89,14 @@ public struct DictationEntry: Identifiable, Hashable {
     /// only my voice (docs/design/voiceprint.md): the spans of the take another speaker said, left out of the text —
     /// in seconds of the kept audio, which is the take as recorded (nil: nothing left out, or the switch off)
     public var voiceDropped: [[Double]]?
+    /// cloud polish failure code when cloud polish fell back (auth, rate_limited, timeout, network …); nil when ok
+    public var cloudError: String?
+    /// which polish path ran: cloud_light | cloud_structure_light | cloud_structure | local | none
+    public var polishPath: String?
+    /// terms or app/title names the unspoken-terms guard reverted because they were not said in raw
+    public var unspoken: [String]?
+    /// per-call cloud polish timings (numbers, booleans and service names only — never text or keys)
+    public var cloud: [DictationCloudTiming]?
 
     public init(id: String, time: Date, app: String?, bundle: String?, duration: Double, raw: String, polished: String?,
                 text: String, model: String?, fellBack: Bool, reason: String?, insert: String, audio: String? = nil,
@@ -121,6 +132,7 @@ public struct DictationEntry: Identifiable, Hashable {
         if let t = termsApplied { o["terms_applied"] = t }
         if let c = contextUsed { o["context_used"] = c }
         if let c = context { o["context"] = c }
+        if let s = screen, !s.isEmpty { o["screen"] = s }
         for (k, v) in timing ?? [:] where DictationEntry.timingKeys.contains(k) { o[k] = v }
         if let r = repaired, !r.isEmpty { o["repaired"] = r }
         if let f = fitted, !f.isEmpty { o["fitted"] = f }
@@ -130,6 +142,10 @@ public struct DictationEntry: Identifiable, Hashable {
         if let p = pieces, !p.isEmpty { o["pieces"] = p.map(\.json) }
         if let w = windows, !w.isEmpty { o["windows"] = w.map(\.json) }
         if let v = voiceDropped, !v.isEmpty { o["voice_dropped"] = v }
+        if let e = cloudError, !e.isEmpty { o["cloud_error"] = e }
+        if let p = polishPath, !p.isEmpty { o["polish_path"] = p }
+        if let u = unspoken, !u.isEmpty { o["unspoken"] = u }
+        if let c = cloud, !c.isEmpty { o["cloud"] = c.count == 1 ? c[0].json : c.map(\.json) }
         style?.write(into: &o)
         if let t = translate { o["translate"] = t.json }
         return o
@@ -156,6 +172,7 @@ public struct DictationEntry: Identifiable, Hashable {
         termsApplied = o["terms_applied"] as? [String]
         contextUsed = o["context_used"] as? Bool
         context = o["context"] as? String
+        screen = o["screen"] as? String
         var t: [String: Int] = [:]
         for k in DictationEntry.timingKeys { if let v = o[k] as? Int { t[k] = v } }
         timing = t.isEmpty ? nil : t
@@ -166,8 +183,118 @@ public struct DictationEntry: Identifiable, Hashable {
         pieces = (o["pieces"] as? [[String: Any]])?.compactMap(DictationPieceRecord.init(json:))
         windows = (o["windows"] as? [[String: Any]])?.compactMap(DictationWindowRecord.init(json:))
         voiceDropped = o["voice_dropped"] as? [[Double]]
+        cloudError = o["cloud_error"] as? String
+        polishPath = o["polish_path"] as? String
+        unspoken = o["unspoken"] as? [String]
+        if let arr = o["cloud"] as? [[String: Any]] {
+            let parsed = arr.compactMap(DictationCloudTiming.init(json:))
+            cloud = parsed.isEmpty ? nil : parsed
+        } else if let one = o["cloud"] as? [String: Any], let parsed = DictationCloudTiming(json: one) {
+            cloud = [parsed]
+        }
         style = DictationStyleRecord(json: o)
         translate = (o["translate"] as? [String: Any]).flatMap(DictationTranslateRecord.init(json:))
+    }
+}
+
+/// Stage 2e: compact ASR request/response diagnostic record attached to pieces/windows when keepAudio is on.
+public struct DictationASRReqRecord: Hashable {
+    public var language: String
+    public var app: String?
+    public var vocabCount: Int
+    public var vocabHead: [String]
+    public var priorLen: Int
+    public var hintLen: Int
+    public var beforeLen: Int
+    public var echo: Bool
+    public var contextDump: Bool
+    public var terms: [String]
+
+    public init?(json o: [String: Any]) {
+        guard let lang = o["language"] as? String else { return nil }
+        language = lang
+        app = o["app"] as? String
+        vocabCount = o["vocab_count"] as? Int ?? 0
+        vocabHead = o["vocab_head"] as? [String] ?? []
+        priorLen = o["prior_len"] as? Int ?? 0
+        hintLen = o["hint_len"] as? Int ?? 0
+        beforeLen = o["before_len"] as? Int ?? 0
+        echo = o["echo"] as? Bool ?? false
+        contextDump = o["context_dump"] as? Bool ?? false
+        terms = o["terms"] as? [String] ?? []
+    }
+
+    public var json: [String: Any] {
+        var o: [String: Any] = ["language": language, "vocab_count": vocabCount, "vocab_head": vocabHead,
+                                "prior_len": priorLen, "hint_len": hintLen, "before_len": beforeLen,
+                                "echo": echo, "context_dump": contextDump]
+        if let a = app, !a.isEmpty { o["app"] = a }
+        if !terms.isEmpty { o["terms"] = terms }
+        return o
+    }
+}
+
+/// Per-call cloud polish timings persisted in history.jsonl (`cloud`) and `dictation_cloud_slow` events.
+/// Holds only numbers, booleans, and service names — never dictated text or API keys.
+public struct DictationCloudTiming: Hashable {
+    public var service: String
+    public var prepMS: Int
+    public var connectMS: Int
+    public var ttfbMS: Int
+    public var bodyMS: Int
+    public var totalMS: Int
+    public var reused: Bool
+    public var waitMS: Int
+    public var hedged: Bool
+    public var won: String?
+    public var fallbackFrom: String?
+
+    public init(service: String, prepMS: Int = 0, connectMS: Int = 0, ttfbMS: Int = 0, bodyMS: Int = 0,
+                totalMS: Int = 0, reused: Bool = false, waitMS: Int = 0, hedged: Bool = false,
+                won: String? = nil, fallbackFrom: String? = nil) {
+        self.service = service
+        self.prepMS = prepMS
+        self.connectMS = connectMS
+        self.ttfbMS = ttfbMS
+        self.bodyMS = bodyMS
+        self.totalMS = totalMS
+        self.reused = reused
+        self.waitMS = waitMS
+        self.hedged = hedged
+        self.won = won
+        self.fallbackFrom = fallbackFrom
+    }
+
+    public init?(json o: [String: Any]) {
+        guard let svc = o["service"] as? String, !svc.isEmpty else { return nil }
+        service = svc
+        prepMS = (o["prep_ms"] as? NSNumber)?.intValue ?? 0
+        connectMS = (o["connect_ms"] as? NSNumber)?.intValue ?? 0
+        ttfbMS = (o["ttfb_ms"] as? NSNumber)?.intValue ?? 0
+        bodyMS = (o["body_ms"] as? NSNumber)?.intValue ?? 0
+        totalMS = (o["total_ms"] as? NSNumber)?.intValue ?? 0
+        reused = o["reused"] as? Bool ?? false
+        waitMS = (o["wait_ms"] as? NSNumber)?.intValue ?? 0
+        hedged = o["hedged"] as? Bool ?? false
+        won = (o["won"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        fallbackFrom = (o["fallback_from"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    public var json: [String: Any] {
+        var o: [String: Any] = [
+            "service": service,
+            "prep_ms": prepMS,
+            "connect_ms": connectMS,
+            "ttfb_ms": ttfbMS,
+            "body_ms": bodyMS,
+            "total_ms": totalMS,
+            "reused": reused,
+            "wait_ms": waitMS,
+            "hedged": hedged,
+        ]
+        if let w = won, !w.isEmpty { o["won"] = w }
+        if let f = fallbackFrom, !f.isEmpty { o["fallback_from"] = f }
+        return o
     }
 }
 
@@ -184,10 +311,13 @@ public struct DictationPieceRecord: Hashable {
     public var polished: String?
     public var fellBack: Bool
     public var reason: String?
+    public var cloudError: String?
     /// it began at a hard cut (overlapping the piece before: no pause to cut at for 20 s)
     public var hard = false
     /// heard only as part of its window (the last piece, when the take is heard again): no transcript of its own
     public var covered = false
+    /// Stage 2e: compact ASR request metadata (only kept when keepAudio is on)
+    public var asrReq: DictationASRReqRecord?
 
     public init?(json o: [String: Any]) {
         guard let s = (o["start"] as? NSNumber)?.doubleValue, let e = (o["end"] as? NSNumber)?.doubleValue else { return nil }
@@ -202,6 +332,8 @@ public struct DictationPieceRecord: Hashable {
         polished = o["polished"] as? String
         fellBack = o["fell_back"] as? Bool ?? false
         reason = o["reason"] as? String
+        cloudError = o["cloud_error"] as? String
+        asrReq = (o["asr_req"] as? [String: Any]).flatMap(DictationASRReqRecord.init(json:))
     }
 
     public var json: [String: Any] {
@@ -212,8 +344,10 @@ public struct DictationPieceRecord: Hashable {
         if let c = committed { o["text"] = c }
         if let p = polished { o["polished"] = p }
         if let w = reason { o["reason"] = w }
+        if let ce = cloudError { o["cloud_error"] = ce }
         if hard { o["hard"] = true }
         if covered { o["covered"] = true }
+        if let req = asrReq { o["asr_req"] = req.json }
         return o
     }
 }
@@ -228,6 +362,9 @@ public struct DictationWindowRecord: Hashable {
     public var raw: String
     /// how long hearing it again took (0: one piece, not heard again)
     public var asrMS: Int
+    public var cloudError: String?
+    public var second: String?
+    public var asrReq: DictationASRReqRecord?
 
     public init?(json o: [String: Any]) {
         guard let s = (o["start"] as? NSNumber)?.doubleValue, let e = (o["end"] as? NSNumber)?.doubleValue else { return nil }
@@ -236,11 +373,18 @@ public struct DictationWindowRecord: Hashable {
         piecesText = o["pieces_text"] as? String ?? ""
         raw = o["raw"] as? String ?? ""
         asrMS = o["asr_ms"] as? Int ?? 0
+        cloudError = o["cloud_error"] as? String
+        second = o["second"] as? String
+        asrReq = (o["asr_req"] as? [String: Any]).flatMap(DictationASRReqRecord.init(json:))
     }
 
     public var json: [String: Any] {
         let r = { (x: Double) in (x * 100).rounded() / 100 }
-        return ["start": r(start), "end": r(end), "pieces": pieces, "pieces_text": piecesText, "raw": raw, "asr_ms": asrMS]
+        var o: [String: Any] = ["start": r(start), "end": r(end), "pieces": pieces, "pieces_text": piecesText, "raw": raw, "asr_ms": asrMS]
+        if let ce = cloudError { o["cloud_error"] = ce }
+        if let sec = second { o["second"] = sec }
+        if let req = asrReq { o["asr_req"] = req.json }
+        return o
     }
 }
 
