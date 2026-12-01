@@ -47,3 +47,12 @@
 {"id": "wf-neg-06", "lang": "zh", "tags": ["counterexample"], "input": "我们一起讨论一些细节问题。", "reference": "我们一起讨论一些细节问题。", "keep": ["一起", "一些"], "drop": ["1"], "untouched": true}
 {"id": "wf-neg-07", "lang": "zh", "tags": ["counterexample"], "input": "会上主要讲了两点意见。", "reference": "会上主要讲了两点意见。", "keep": ["两点意见"], "drop": ["2:", "2."], "untouched": true}
 {"id": "wf-neg-08", "lang": "zh", "tags": ["counterexample"], "input": "别理评论区里的杠精。", "reference": "别理评论区里的杠精。", "keep": ["杠精"], "drop": ["-"], "untouched": true}
+{"id": "wf-spell-03", "lang": "mix", "tags": ["spelled"], "input": "参考 S Q U I R R E L 的架构设计一个方案", "reference": "参考 Squirrel 的架构设计一个方案。", "case_keep": ["Squirrel"], "case_drop": ["SQUIRREL"], "drop": ["S Q U I R R E L"]}
+{"id": "wf-spell-04", "lang": "mix", "tags": ["spelled"], "input": "试试 P A S T E 这个软件", "reference": "试试 Paste 这个软件。", "case_keep": ["Paste"], "case_drop": ["PASTE"]}
+{"id": "wf-spell-05", "lang": "mix", "tags": ["spelled"], "input": "用 R E D I S 做一下缓存", "reference": "用 Redis 做一下缓存。", "case_keep": ["Redis"], "case_drop": ["REDIS"]}
+{"id": "wf-spell-06", "lang": "mix", "tags": ["spelled"], "input": "我只打了 A N T I 就会自动补全", "reference": "我只打了 anti 就会自动补全。", "case_keep": ["anti"], "case_drop": ["ANTI"]}
+{"id": "wf-spell-07", "lang": "mix", "tags": ["spelled"], "input": "把配置写进 H T T P S 代理里", "reference": "把配置写进 HTTPS 代理里。", "case_keep": ["HTTPS"]}
+{"id": "wf-spell-08", "lang": "mix", "tags": ["spelled"], "input": "买一个 V P S 装 S S L 证书", "reference": "买一个 VPS 装 SSL 证书。", "case_keep": ["VPS", "SSL"]}
+{"id": "wf-spell-09", "lang": "mix", "tags": ["spelled", "observe"], "input": "A B 两个方案选一个", "reference": "A、B 两个方案选一个。", "keep": ["A", "B"], "case_drop": ["AB"]}
+{"id": "wf-neg-09", "lang": "mix", "tags": ["counterexample"], "input": "中文输入法下面使用 slash 的时候触发斜杠命令", "reference": "中文输入法下面使用 slash 的时候触发斜杠命令。", "keep": ["slash"], "drop": ["/"]}
+{"id": "wf-near-01", "lang": "mix", "tags": ["near_homophone", "observe"], "input": "使用启动器的时候，就是 superlight 的时候，默认输的是英文", "reference": "使用启动器的时候，就是 Spotlight 的时候，默认输的是英文。", "case_keep": ["Spotlight"]}

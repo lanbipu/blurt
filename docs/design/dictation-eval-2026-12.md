@@ -131,3 +131,11 @@ Across 204 historical cloud Structured takes:
 Mitigations implemented:
 - **Stage 5a (observability)**: per-call `cloud` timings (`service`, `prep_ms`, `connect_ms`, `ttfb_ms`, `body_ms`, `total_ms`, `reused`, `wait_ms`, `hedged`, `won`, `fallback_from`) persisted to `history.jsonl` (single object for one call, array for multi-call takes like Auto), `dictation_cloud_slow` logged to `CaptureLog` when `total_ms > 2000`, and `dictation_lab.py stats` aggregates cloud `ttfb_ms` / `total_ms` p50/p95/p99 and `reused` / `hedged` rates.
 - **Stage 5c (pre-warm TTL & key-up refresh)**: unused pooled sockets use a **12 s** TTL while used sockets keep **55 s** (`_warm_one` 60 % freshness check uses each entry's own TTL), and `DictationStream.finish()` fires a non-blocking `cloud_warm` at key-up in parallel with last-piece ASR.
+
+## 7. Mixed-English, spelled-out words, and evaluation harness (2026-12-01)
+
+### 7.1 Stage 1 — Case-sensitive scoring & cloud eval CLI
+- `polish.score()` now supports optional case-sensitive whole-word `case_keep` / `case_drop` (ASCII word boundaries, CJK-adjacent safe) merged into `kept` / `dropped_ok` / `missing` / `leaked`, separating `Squirrel`, `SQUIRREL`, and `S Q U I R R E L` without altering legacy `keep` / `drop`.
+- `polish.py eval` adds `--cloud` (reusing `dictation_lab.cloud_settings()`, reading only `BLURT_POLISH_API_KEY`, skipping MLX load and making `--model` optional), `--mode light|structure_light`, and `--repeat N` with per-case pass counts.
+- `tests/fixtures/dictation_written_forms.jsonl` adds 9 held-out cases (`wf-spell-03..09`, `wf-neg-09`, `wf-near-01`; `wf-spell-09` and `wf-near-01` observation-only), none of whose words appear in any prompt.
+- **Cloud baseline (`light` & `structure_light`, `--repeat 3`)**: *not yet run* (`BLURT_POLISH_API_KEY` not set in environment; pending key to record baseline before Stage 2 prompt changes).

@@ -772,3 +772,64 @@ def test_unused_pool_connection_expires_at_12s_while_used_lasts_55s(monkeypatch)
         C.clear_pool()
         srv.shutdown()
         srv.server_close()
+
+
+def test_eval_cloud_mode_and_repeat_without_mlx(api, tmp_path, monkeypatch, capsys):
+    # Stage 1: polish.py eval --cloud uses dictation_lab.cloud_settings() (BLURT_POLISH_API_KEY only),
+    # never loads MLX, makes --model optional, supports --mode light|structure_light and --repeat N.
+    monkeypatch.setenv("BLURT_POLISH_API_KEY", "sk-eval-test")
+    monkeypatch.setenv("BLURT_POLISH_PROVIDER", "openai")
+    monkeypatch.setenv("BLURT_POLISH_BASE_URL", api.url + "/v1")
+    monkeypatch.setenv("BLURT_POLISH_MODEL", "fake-cloud-m")
+    monkeypatch.setattr(polish, "ensure_mlx", lambda *a, **k: (_ for _ in ()).throw(AssertionError("MLX must not load")))
+
+    fixture = tmp_path / "cases.jsonl"
+    cases = [
+        {"id": "c-1", "lang": "mix", "tags": ["spelled"], "input": "参考 S Q U I R R E L 的架构",
+         "reference": "参考 Squirrel 的架构。", "case_keep": ["Squirrel"], "case_drop": ["SQUIRREL"]},
+        {"id": "c-2", "lang": "zh", "tags": ["enum"], "input": "两件事，第一写测试，第二发版",
+         "reference": "两件事：\n1. 写测试\n2. 发版", "min_list_lines": 2},
+    ]
+    fixture.write_text("\n".join(json.dumps(c, ensure_ascii=False) for c in cases) + "\n", encoding="utf-8")
+
+    # Mode: structure_light, repeat 2; first run of c-1 fails casing, second passes; both runs of c-2 pass
+    replies = iter(["参考 SQUIRREL 的架构。", "参考 Squirrel 的架构。", "两件事：\n1. 写测试\n2. 发版", "两件事：\n1. 写测试\n2. 发版"])
+    orig_send = C._send
+
+    def scripted_send(url, body, headers, timeout):
+        api.reply = next(replies)
+        return orig_send(url, body, headers, timeout)
+
+    monkeypatch.setattr(C, "_send", scripted_send)
+    out_file = tmp_path / "out.json"
+    monkeypatch.setattr(sys, "argv", ["polish.py", "eval", "--cloud", "--mode", "structure_light",
+                                      "--repeat", "2", "--set", str(fixture), "--out", str(out_file)])
+    polish.main()
+    stdout_doc = json.loads(capsys.readouterr().out)
+    assert stdout_doc["ok"] is True
+    s = stdout_doc["summary"]
+    assert s["cloud"] is True and s["mode"] == "structure_light" and s["repeat"] == 2
+    assert s["cases"] == 2 and s["runs"] == 4
+    assert s["model"] == "openai:fake-cloud-m"
+    assert s["per_case"] == [
+        {"id": "c-1", "passed": 1, "repeat": 2},
+        {"id": "c-2", "passed": 2, "repeat": 2},
+    ]
+    saved = json.loads(out_file.read_text(encoding="utf-8"))
+    assert len(saved["rows"]) == 4
+    # Verify structure_light prompt was actually sent to the fake server
+    assert "Then format it:" in api.seen[0]["body"]["messages"][0]["content"]
+
+    # Mode: light works too and sends LIGHT prompt
+    api.seen.clear()
+    replies2 = iter(["参考 Squirrel 的架构。", "两件事，第一写测试，第二发版。"])
+    monkeypatch.setattr(C, "_send", lambda url, body, headers, timeout: (setattr(api, "reply", next(replies2)) or orig_send(url, body, headers, timeout)))
+    monkeypatch.setattr(sys, "argv", ["polish.py", "eval", "--cloud", "--mode", "light", "--set", str(fixture)])
+    polish.main()
+    s2 = json.loads(capsys.readouterr().out)["summary"]
+    assert s2["mode"] == "light" and s2["repeat"] == 1
+    assert s2["per_case"] == [
+        {"id": "c-1", "passed": 1, "repeat": 1},
+        {"id": "c-2", "passed": 0, "repeat": 1},
+    ]
+    assert api.seen[0]["body"]["messages"][0]["content"] == C.LIGHT

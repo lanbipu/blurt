@@ -2912,19 +2912,34 @@ def _has_literal(needle: str, text: str) -> bool:
     return unicodedata.normalize("NFKC", needle).lower() in unicodedata.normalize("NFKC", text or "").lower()
 
 
+def _has_case_word(needle: str, text: str) -> bool:
+    """Case-sensitive whole-word match (ASCII word boundaries so Latin tokens adjacent to CJK still match)."""
+    w = unicodedata.normalize("NFKC", needle or "")
+    if not w:
+        return False
+    t = unicodedata.normalize("NFKC", text or "")
+    pre = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", w[0]) else ""
+    post = r"(?![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", w[-1]) else ""
+    return bool(re.search(pre + re.escape(w) + post, t))
+
+
 def score(case: dict, text: str) -> dict:
     """Scripted quality for one case: the must-keep terms are there, the corrected-away ones are not, the fillers
     are gone, an untouched sentence stays the same (letters and digits), similarity to the reference. A number counts
     as kept in digits too (in_digits): 一点二万 or 1.2 万, never 一万二. Items carrying explicit formatting symbols
-    (/, $, %, :, ., -, @, ⌘ …) are matched literally so written-forms cases verify the symbols themselves."""
+    (/, $, %, :, ., -, @, ⌘ …) are matched literally so written-forms cases verify the symbols themselves.
+    Optional `case_keep` / `case_drop` enforce case-sensitive whole-word checks and merge into `kept` / `dropped_ok` /
+    `missing` / `leaked`."""
     import difflib
     n, nd = _norm(text), _norm(in_digits(text))
     keep = [k for k in case.get("keep", [])
             if not (_has_literal(k, text) if _SYMBOL_RE.search(k)
                     else (_norm(k) in n or _norm(in_digits(k)) in nd))]
+    keep += [k for k in case.get("case_keep", []) if not _has_case_word(k, text)]
     drop = [d for d in case.get("drop", [])
             if (_has_literal(d, text) if (_SYMBOL_RE.search(d) or " " in d)
                 else (bool(_norm(d)) and _norm(d) in n))]
+    drop += [d for d in case.get("case_drop", []) if _has_case_word(d, text)]
     padded = " " + (text or "").lower() + " "
     fillers_in = sum(1 for f in _EVAL_FILLERS if f in " " + case["input"].lower() + " ")
     fillers_left = sum(1 for f in _EVAL_FILLERS if f in padded and f in " " + case["input"].lower() + " ")
@@ -2934,54 +2949,134 @@ def score(case: dict, text: str) -> dict:
             "sim": round(difflib.SequenceMatcher(None, nd, _norm(in_digits(case["reference"]))).ratio(), 3)}
 
 
+def _eval_passed(case: dict, fell_back: bool, final: str, fs: dict) -> bool:
+    if fell_back or not fs["kept"] or not fs["dropped_ok"] or fs["untouched_ok"] is False:
+        return False
+    if "min_list_lines" in case and list_lines(final) < int(case["min_list_lines"]):
+        return False
+    return True
+
+
 def cmd_eval(a):
-    ensure_mlx()
-    applied = throttle(a.priority)
     cases = [json.loads(ln) for ln in Path(a.set).read_text(encoding="utf-8").splitlines() if ln.strip()]
-    eng = Engine()
-    t0 = time.perf_counter()
-    eng.load(a.model_id)
-    load_ms = int((time.perf_counter() - t0) * 1000)
+    repeat = max(1, int(getattr(a, "repeat", 1) or 1))
+    use_cloud = bool(getattr(a, "cloud", False))
+    mode = getattr(a, "mode", None) or "light"
     rows = []
-    structured = getattr(a, "style", "light") == "structured"
-    for i, c in enumerate(cases):
-        r = eng.polish(c["input"], a.model_id, a.timeout, None, c.get("context"), c.get("variant"))
-        out = r["polished"] or ""
-        row = {"id": c["id"], "lang": c["lang"], "tags": c.get("tags", []), "ms": r["ms"],
-               "fell_back": r["fell_back"], "reason": r["reason"], "output": out, "final": r["text"],
-               "repaired": r.get("repaired") or []}
-        if structured:
-            # Structured: Light's text through the structuring pass, scored on the case's structured expectations
-            s = eng.structure(r["text"], a.model_id, a.timeout)
-            sc = {**c, **(c.get("structured") or {})}
-            row.update(light=r["text"], output=s["structured"] or "", final=s["text"], ms=r["ms"] + s["ms"],
-                       structure_ms=s["ms"], fell_back=s["fell_back"], reason=s["reason"], list=s["list"],
-                       model_score=score(sc, s["structured"] or ""), final_score=score(sc, s["text"]))
-            out = s["structured"] or ""
-        else:
-            row.update(model_score=score(c, out), final_score=score(c, r["text"]))
-        rows.append(row)
-        print(f"{c['id']}: {r['ms']} ms {'FALLBACK ' + str(r['reason']) if r['fell_back'] else ''}\n  in : {c['input']}\n"
-              f"  out: {out}", file=sys.stderr, flush=True)
-    warm = sorted(x["ms"] for x in rows[1:]) or [0]
+    per_case: list[dict] = []
+
+    if use_cloud:
+        import dictation_lab  # noqa: PLC0415
+        import polish_cloud  # noqa: PLC0415
+        cloud_cfg = dictation_lab.cloud_settings()
+        if getattr(a, "model_id", None):
+            cloud_cfg = {**cloud_cfg, "model": a.model_id}
+        try:
+            resolved = polish_cloud.settings(cloud_cfg)
+        except polish_cloud.CloudError as e:
+            raise Fail(str(e), "usage") from None
+        model_label = resolved["provider"] + ":" + resolved["model"]
+        load_ms = 0
+        applied = None
+        prompt_cache = False
+        structured = mode == "structure_light"
+        for c in cases:
+            sc = {**c, **(c.get("structured") or {})} if structured else c
+            terms = c.get("terms") if "terms" in c else []
+            passed_n = 0
+            for rep in range(repeat):
+                r = cloud_polish(c["input"], terms, c.get("context"), c.get("variant"), cloud_cfg,
+                                 mode=mode, timeout=a.timeout)
+                out = r.get("structured") if structured else r.get("polished")
+                out = out or ""
+                final = r["text"]
+                ms_s = score(sc, out)
+                fs = score(sc, final)
+                passed = _eval_passed(sc, bool(r["fell_back"]), final, fs)
+                if passed:
+                    passed_n += 1
+                row = {"id": c["id"], "run": rep + 1, "lang": c["lang"], "tags": c.get("tags", []),
+                       "ms": r["ms"], "fell_back": r["fell_back"], "reason": r["reason"],
+                       "output": out, "final": final, "repaired": r.get("repaired") or [],
+                       "list_lines": list_lines(final), "passed": passed,
+                       "model_score": ms_s, "final_score": fs}
+                if structured:
+                    row["list"] = bool(r.get("list"))
+                rows.append(row)
+                print(f"{c['id']} [{rep + 1}/{repeat}]: {r['ms']} ms {'PASS' if passed else 'FAIL'}"
+                      f"{' FALLBACK ' + str(r['reason']) if r['fell_back'] else ''}\n"
+                      f"  in : {c['input']}\n  out: {final}", file=sys.stderr, flush=True)
+            per_case.append({"id": c["id"], "passed": passed_n, "repeat": repeat})
+            print(f"  => {c['id']}: {passed_n}/{repeat}", file=sys.stderr, flush=True)
+    else:
+        if not getattr(a, "model_id", None):
+            raise Fail("--model is required unless --cloud is set", "usage")
+        ensure_mlx()
+        applied = throttle(a.priority)
+        eng = Engine()
+        t0 = time.perf_counter()
+        eng.load(a.model_id)
+        load_ms = int((time.perf_counter() - t0) * 1000)
+        model_label = eng.model_id
+        prompt_cache = bool(eng.prefix)
+        structured = getattr(a, "style", "light") == "structured"
+        for c in cases:
+            passed_n = 0
+            for rep in range(repeat):
+                r = eng.polish(c["input"], a.model_id, a.timeout, None, c.get("context"), c.get("variant"))
+                out = r["polished"] or ""
+                row = {"id": c["id"], "run": rep + 1, "lang": c["lang"], "tags": c.get("tags", []), "ms": r["ms"],
+                       "fell_back": r["fell_back"], "reason": r["reason"], "output": out, "final": r["text"],
+                       "repaired": r.get("repaired") or []}
+                if structured:
+                    # Structured: Light's text through the structuring pass, scored on the case's structured expectations
+                    s = eng.structure(r["text"], a.model_id, a.timeout)
+                    sc = {**c, **(c.get("structured") or {})}
+                    ms_s = score(sc, s["structured"] or "")
+                    fs = score(sc, s["text"])
+                    passed = _eval_passed(sc, bool(s["fell_back"]), s["text"], fs)
+                    row.update(light=r["text"], output=s["structured"] or "", final=s["text"], ms=r["ms"] + s["ms"],
+                               structure_ms=s["ms"], fell_back=s["fell_back"], reason=s["reason"], list=s["list"],
+                               list_lines=list_lines(s["text"]), passed=passed, model_score=ms_s, final_score=fs)
+                    out = s["structured"] or ""
+                else:
+                    ms_s = score(c, out)
+                    fs = score(c, r["text"])
+                    passed = _eval_passed(c, bool(r["fell_back"]), r["text"], fs)
+                    row.update(list_lines=list_lines(r["text"]), passed=passed, model_score=ms_s, final_score=fs)
+                if passed:
+                    passed_n += 1
+                rows.append(row)
+                print(f"{c['id']}: {r['ms']} ms {'FALLBACK ' + str(r['reason']) if r['fell_back'] else ''}\n  in : {c['input']}\n"
+                      f"  out: {out}", file=sys.stderr, flush=True)
+            per_case.append({"id": c["id"], "passed": passed_n, "repeat": repeat})
+
+    warm = sorted(x["ms"] for x in rows[1:]) or ([rows[0]["ms"]] if rows else [0])
 
     def rate(key, sub="final_score", only=None):
         xs = [x[sub][key] for x in rows if x[sub][key] is not None and (only is None or only(x))]
         return round(sum(1 for v in xs if v) / len(xs), 3) if xs else None
+    n_rows = max(1, len(rows))
     fin = sum(x["final_score"]["fillers_in"] for x in rows)
+    passed_runs = sum(1 for x in rows if x["passed"])
     summary = {
-        "model": eng.model_id, "cases": len(rows), "load_ms": load_ms, "cold_ms": load_ms + rows[0]["ms"],
+        "model": model_label, "cloud": use_cloud, "mode": mode if use_cloud else ("structured" if structured else "light"),
+        "repeat": repeat, "cases": len(cases), "runs": len(rows),
+        "passed_runs": passed_runs, "pass_rate": round(passed_runs / n_rows, 3),
+        "passed_cases": sum(1 for p in per_case if p["passed"] == repeat), "per_case": per_case,
+        "load_ms": load_ms, "cold_ms": load_ms + (rows[0]["ms"] if rows else 0),
         "warm_ms_median": warm[len(warm) // 2], "warm_ms_p90": warm[int(len(warm) * 0.9) - 1 if len(warm) > 1 else 0],
-        "peak_mb": peak_memory_mb(), "fallback_rate": round(sum(x["fell_back"] for x in rows) / len(rows), 3),
+        "peak_mb": None if use_cloud else peak_memory_mb(),
+        "fallback_rate": round(sum(x["fell_back"] for x in rows) / n_rows, 3),
         "fallback_reasons": {k: sum(1 for x in rows if x["reason"] == k) for k in {x["reason"] for x in rows if x["fell_back"]}},
         "model_kept": rate("kept", "model_score"), "model_dropped_ok": rate("dropped_ok", "model_score"),
         "model_untouched_ok": rate("untouched_ok", "model_score"),
-        "model_sim": round(sum(x["model_score"]["sim"] for x in rows) / len(rows), 3),
+        "model_sim": round(sum(x["model_score"]["sim"] for x in rows) / n_rows, 3),
         "final_kept": rate("kept"), "final_dropped_ok": rate("dropped_ok"), "final_untouched_ok": rate("untouched_ok"),
-        "final_sim": round(sum(x["final_score"]["sim"] for x in rows) / len(rows), 3),
+        "final_sim": round(sum(x["final_score"]["sim"] for x in rows) / n_rows, 3),
         "fillers_removed": round(1 - sum(x["final_score"]["fillers_left"] for x in rows) / fin, 3) if fin else None,
-        "repaired_rate": round(sum(1 for x in rows if x["repaired"]) / len(rows), 3),
-        "priority": applied, "prompt_cache": bool(eng.prefix), "style": "structured" if structured else "light",
+        "repaired_rate": round(sum(1 for x in rows if x["repaired"]) / n_rows, 3),
+        "priority": applied, "prompt_cache": prompt_cache, "style": "structured" if structured else "light",
         "listed": sum(1 for x in rows if list_lines(x["final"]) > list_lines(x.get("light") or "")),
     }
     out = {"ok": True, "summary": summary, "rows": rows}
@@ -3031,7 +3126,12 @@ def main():
     t.add_argument("--model", "--model-id", dest="model_id")
     t.add_argument("--no-server", action="store_true")
     e = sub.add_parser("eval")
-    e.add_argument("--model", "--model-id", dest="model_id", required=True)
+    e.add_argument("--model", "--model-id", dest="model_id")
+    e.add_argument("--cloud", action="store_true",
+                   help="evaluate cloud polish via dictation_lab.cloud_settings() (BLURT_POLISH_API_KEY only, no MLX)")
+    e.add_argument("--mode", choices=["light", "structure_light"], default="light",
+                   help="cloud eval mode: light or structure_light")
+    e.add_argument("--repeat", type=int, default=1, help="runs per case (default 1)")
     e.add_argument("--set", default=str(HERE.parent.parent.parent / "tests" / "fixtures" / "polish_eval.jsonl"))
     e.add_argument("--out")
     e.add_argument("--timeout", type=float, default=30.0, help="per sentence (eval measures, it doesn't cut short)")

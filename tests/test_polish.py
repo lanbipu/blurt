@@ -408,6 +408,48 @@ class Score(unittest.TestCase):
         self.assertTrue(polish.score(u, "Run npm install")["untouched_ok"])       # punctuation doesn't count
         self.assertFalse(polish.score(u, "Run `npm i`.")["untouched_ok"])
 
+    def test_case_keep_and_case_drop_distinguish_casing_and_spaced_spelling(self):
+        c = {
+            "input": "参考 S Q U I R R E L 的架构设计一个方案",
+            "reference": "参考 Squirrel 的架构设计一个方案。",
+            "case_keep": ["Squirrel"],
+            "case_drop": ["SQUIRREL"],
+            "drop": ["S Q U I R R E L"],
+        }
+        s_ok = polish.score(c, "参考 Squirrel 的架构设计一个方案。")
+        self.assertTrue(s_ok["kept"] and s_ok["dropped_ok"])
+        self.assertEqual(s_ok["missing"], [])
+        self.assertEqual(s_ok["leaked"], [])
+
+        s_caps = polish.score(c, "参考 SQUIRREL 的架构设计一个方案。")
+        self.assertFalse(s_caps["kept"])
+        self.assertFalse(s_caps["dropped_ok"])
+        self.assertEqual(s_caps["missing"], ["Squirrel"])
+        self.assertEqual(s_caps["leaked"], ["SQUIRREL"])
+
+        s_spaced = polish.score(c, "参考 S Q U I R R E L 的架构设计一个方案。")
+        self.assertFalse(s_spaced["kept"])
+        self.assertFalse(s_spaced["dropped_ok"])
+        self.assertEqual(s_spaced["missing"], ["Squirrel"])
+        self.assertEqual(s_spaced["leaked"], ["S Q U I R R E L"])
+
+        s_lower = polish.score(c, "参考 squirrel 的架构设计一个方案。")
+        self.assertFalse(s_lower["kept"])
+        self.assertTrue(s_lower["dropped_ok"])
+        self.assertEqual(s_lower["missing"], ["Squirrel"])
+
+        # Whole-word boundary works when adjacent to CJK, without matching substrings inside longer ASCII words
+        self.assertTrue(polish.score(c, "参考Squirrel的架构")["kept"])
+        anti_c = {"input": "我只打了 A N T I 就会自动补全", "reference": "我只打了 anti 就会自动补全。",
+                  "case_keep": ["anti"], "case_drop": ["ANTI"]}
+        self.assertTrue(polish.score(anti_c, "我只打了anti就会自动补全")["kept"])
+        self.assertFalse(polish.score(anti_c, "我只打了 antigravity 就会自动补全")["kept"])
+        ab_c = {"input": "A B 两个方案选一个", "reference": "A、B 两个方案选一个。",
+                "keep": ["A", "B"], "case_drop": ["AB"]}
+        self.assertTrue(polish.score(ab_c, "A、B 两个方案选一个。")["dropped_ok"])
+        self.assertTrue(polish.score(ab_c, "ABC 两个方案选一个。")["dropped_ok"])
+        self.assertFalse(polish.score(ab_c, "AB 两个方案选一个。")["dropped_ok"])
+
 
 class Registry(unittest.TestCase):
     def test_models(self):
@@ -995,8 +1037,19 @@ class WrittenFormsFixture(unittest.TestCase):
             self.assertTrue(s["dropped_ok"], f"{c['id']}: reference leaked drop {s['leaked']}")
             if "counterexample" in c["tags"]:
                 neg += 1
+            if c.get("untouched"):
                 self.assertTrue(s["untouched_ok"], c["id"])
         self.assertGreaterEqual(neg, 6)
+
+    def test_fixture_eval_words_do_not_appear_in_any_prompt(self):
+        import polish_cloud
+        prompts = "\n".join([
+            polish.SYSTEM, polish.SYSTEM_STRUCTURE, polish.SYSTEM_ORGANIZE,
+            str(polish.EXAMPLES), str(polish.STRUCTURE_EXAMPLES), str(polish.ORGANIZE_EXAMPLES),
+            polish_cloud.WRITTEN_FORMS, polish_cloud.LIGHT, str(polish_cloud.EXAMPLES),
+        ]).lower()
+        for word in ("squirrel", "paste", "redis", "anti", "https", "vps", "ssl", "spotlight", "superlight"):
+            self.assertNotIn(word, prompts, f"fixture word {word!r} leaked into prompt")
 
     def test_symbol_aware_score_catches_unformatted_and_false_conversions(self):
         cmd_case = {"input": "先执行一下 slash ask", "reference": "先执行一下 /ask。",
