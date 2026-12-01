@@ -1252,7 +1252,7 @@ Then:
 - add punctuation, and start a new paragraph when the speaker moves to a new point;
 - fix punctuation across what are just pauses in speech; don't end a sentence at a pause unless the sentence is complete (a full stop in the middle of a clause goes: 等我回到家以后。再慢慢整理 → 等我回到家以后再慢慢整理), and a capital the recognizer gave a word only because a pause came before it goes too;
 - write a number in digits where a writer would — amounts, durations, versions, sizes, model names — changing only the number, never its value or the words around it (四十八小时 → 48 小时, 五百块 → 500 块, 一万多 → 1 万多, 三D → 3D, 五点六K → 5.6K, V 二 → V2); a numeral that is part of a word stays (一下, 一些, 一起, 一方面, 上一个, 三言两语);
-- letters spelled out one by one are one word: A I → AI, C L I → CLI, H T M L → HTML, and a name spelled out is written as the name;
+- letters spelled out one by one are joined into one word with no spaces: an acronym stays in capitals (A I → AI, C L I → CLI, H T M L → HTML), an ordinary word or a name is written the way it is normally written, not in capitals (A P P → App, N O T I O N → Notion, D R A F T → draft);
 - fix words the recognizer obviously misheard (wrong homophones).
 
 Apart from the fillers and stutters, every word stays, in the order it was said. Self-corrections are not fillers: when the speaker changes their mind or restates something, keep what they said first, the words with which they corrected themselves, and the new version — all of it, just punctuated; the reader decides which version counts, not you. Never remove a phrase that carries meaning, even when the sentence sounds clumsy with it: a condition (短的时候, if it fails), a contrast, an alternative (或者…, or), a name, a number.
@@ -1331,6 +1331,12 @@ STRUCTURE_EXAMPLES = [
      "1. 在译文对比的时候，不需要上面一整块原文、下面一整块译文，而是应该逐行对齐，当前行是原文、下面一行就是对应的译文，这样扫一眼就能对照\n2. 翻译结果不要计入历史记录，因为临时查词太多会把真正的笔记冲掉"),
     ("首先把环境变量配好，其次跑一遍集成测试确认接口返回正常，最后把变更记录写进发布说明。",
      "1. 把环境变量配好\n2. 跑一遍集成测试确认接口返回正常\n3. 把变更记录写进发布说明"),
+]
+
+# Cloud structure_light-only examples (keeps local STRUCTURE_EXAMPLES untouched).
+STRUCTURE_LIGHT_EXAMPLES = STRUCTURE_EXAMPLES + [
+    ("Dictation: 在 N O T I O N 里搜笔记的时候，刚敲了 A U T O 就会匹配到，导出成 H T M L 就行，按 slash 本身不要转符号。",
+     "在 Notion 里搜笔记的时候，刚敲了 auto 就会匹配到，导出成 HTML 就行，按 slash 本身不要转符号。"),
 ]
 
 
@@ -2640,7 +2646,7 @@ def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None,
         elif mode == "structure_light":   # Light's job and the structuring in one call: the words and context too
             sys_prompt = structure_light_system() + (polish_cloud.SECOND_NOTE if polish_cloud.second_of(ctx) else "")
             msgs = [{"role": "system", "content": sys_prompt}]
-            for q, a in STRUCTURE_EXAMPLES:
+            for q, a in STRUCTURE_LIGHT_EXAMPLES:
                 msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
             msgs.append({"role": "user", "content": polish_cloud.user_message(raw, [t["term"] for t in use], ctx, variant)})
         elif structured:    # the local structuring prompt: the cloud model followed it (lists in 5 of 5 takes)

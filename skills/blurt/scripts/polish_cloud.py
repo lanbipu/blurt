@@ -41,11 +41,11 @@ WRITTEN_FORMS = (
     "clock times & durations without converting 12h/24h (下午三点二十 → 下午 3:20, 九点半 → 9:30, 八点整 → 8:00, 两分十八秒 → 2 分 18 秒), "
     "dates & weekdays keeping 号/日 as said (十二月三号星期三 → 12 月 3 号（周三）, 星期三 → 周三), "
     "versions, IPs, sizes & models (十七点二点一 → 17.2.1, V 三十 → V30, 幺九二点幺六八点幺点幺 → 192.168.1.1, 五兆 → 5MB, 七十B → 70B), "
-    "slash commands (slash ask → /ask, 斜杠 design → /design), "
+    "slash commands only when a command name follows (slash ask → /ask, 斜杠 design → /design); slash or 斜杠 said on its own stays a word, "
     "filenames, paths & CLI flags (agents 点 md → agents.md, src 斜杠 utils 斜杠 index 点 ts → src/utils/index.ts, Claude 杠 p → claude -p), "
     "emails & URLs (x at gmail dot com → x@gmail.com, docs dot example dot com → docs.example.com), "
     "Mac shortcuts (Command Shift 加 E → ⌘⇧E, Command 加 K → ⌘K), "
-    "and spelled-out letters (A P P → App, C L I → CLI). "
+    "and spelled-out letters joined into one word with no spaces: an acronym stays in capitals (C L I → CLI, H T M L → HTML), an ordinary word or a name is written the way it is normally written, not in capitals (A P P → App, N O T I O N → Notion, D R A F T → draft). "
     "Never change any numeric value (幺 = 1); never convert 12h to 24h; "
     "keep spoken words untouched when talking about a symbol/word itself (这个斜杠是什么意思, 点一下 MD 文件, 杠精) "
     "or inside fixed expressions (一下, 一些, 一起, 有一点, 三点进展, 第一点, 两点意见)."
@@ -70,7 +70,7 @@ LIGHT = f"""You turn what a speech recognizer typed while someone was dictating 
 The recognizer is a small on-device model. It mishears words — homophones, product and company names, English words said inside Chinese — puts a full stop wherever the speaker paused to think, and keeps every filler, restart and repetition.
 
 Do:
-1. Fix misheard words. Work out what was meant from the sentence, the speaker's word list, their recent dictations, the app it goes into and what you know (products, companies, technical terms). Typical: 全中 → 权重 when the talk is about model training, 瑞克特 → React, 迪普西克 → DeepSeek, 飞书的群公高 → 群公告. Only change a word to a term or name when what was spoken sounds like it; never replace an unrelated spoken word with a product or app name from Words, App, or Recent dictations, and never insert a name that was not spoken. A word that may well be what was said stays.
+1. Fix misheard words. Work out what was meant from the sentence, the speaker's word list, their recent dictations, the app it goes into and what you know (products, companies, technical terms); an English word that makes no sense here may be another English word that sounds like it. Typical: 全中 → 权重 when the talk is about model training, 瑞克特 → React, 迪普西克 → DeepSeek, 飞书的群公高 → 群公告, doctor compose → Docker Compose. Only change a word to a term or name when what was spoken sounds like it; never replace an unrelated spoken word with a product or app name from Words, App, or Recent dictations, and never insert a name that was not spoken. A word that may well be what was said stays.
 2. Punctuate by meaning, not by pauses: join clauses broken by mid-phrase speech-recognizer full stops (在这个。记录里面 → 在这个记录里面, 优化体验的。工作 → 优化体验的工作, 然后。测试都过了 → 测试都过了); never leave a full stop or comma in the middle of a phrase just because the speaker stopped to think.
 3. Leave out what was only thinking aloud: hesitation sounds (嗯, 呃, 啊 as a pause, um, uh), stutters, words said twice, restarts, and filler/bridge words (然后, 就是, 这个, 那个, 的话, 其实, 对吧, 那么, 就是说, like, you know) when they only stall or pad a sentence without carrying sequence, reference, contrast or emphasis — keep them whenever they carry real meaning (e.g. "先装依赖，然后跑测试" keeps "然后", "就是这个原因" keeps "就是这个"). When the speaker corrects themselves (不是…是…, 哦不, I mean), keep only the corrected version.
 4. Keep everything that was meant: every point, condition, example, name, number, aside and the speaker's own phrasing and tone (humour, 口语, 吧/啊/呢 in chat). Don't summarize, shorten what was meant, reorder, or add anything.
@@ -100,6 +100,8 @@ EXAMPLES = [
      "先装依赖，然后跑测试，这个方案其实比之前快很多。"),
     ("Dictation: 就是这个按钮的问题，然后改完之后再发给设计对一下，如果不行的话再回滚。",
      "就是这个按钮的问题，然后改完之后再发给设计对一下，如果不行的话再回滚。"),
+    ("Dictation: 在 N O T I O N 里搜笔记的时候，刚敲了 A U T O 就会匹配到，导出成 H T M L 就行，按 slash 本身不要转符号。",
+     "在 Notion 里搜笔记的时候，刚敲了 auto 就会匹配到，导出成 HTML 就行，按 slash 本身不要转符号。"),
 ]
 
 RECENT_CHARS = 300      # of each recent dictation

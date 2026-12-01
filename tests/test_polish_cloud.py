@@ -7,6 +7,7 @@ model. A fake API on 127.0.0.1: nothing leaves the machine.
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1226,3 +1227,40 @@ def test_hedge_respects_explicit_structure_timeout_ms(tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text(json.dumps({"record": {"dictation": {"structure_timeout_ms": 8500}}}), encoding="utf-8")
     assert polish._cloud_structure_timeout_s() == 8.5
     assert polish.structure_timeout_s() == 8.5
+
+
+def test_stage2_prompt_hygiene_and_structure_light_examples_isolation(api):
+    # Held-out Stage 1 fixture words must never appear in any prompt or example.
+    held_out = ("squirrel", "paste", "redis", "anti", "https", "vps", "ssl", "spotlight", "superlight")
+    prompts = [
+        C.WRITTEN_FORMS,
+        C.LIGHT,
+        polish.SYSTEM,
+        polish.SYSTEM_STRUCTURE,
+        polish.structure_light_system(),
+        polish.SYSTEM_ORGANIZE,
+        *[t for pair in C.EXAMPLES for t in pair],
+        *[t for pair in polish.STRUCTURE_EXAMPLES for t in pair],
+        *[t for pair in polish.STRUCTURE_LIGHT_EXAMPLES for t in pair],
+        *[t for pair in polish.ORGANIZE_EXAMPLES for t in pair],
+    ]
+    joined = "\n".join(prompts).lower()
+    for word in held_out:
+        assert not re.search(rf"(?<![a-z]){re.escape(word)}(?![a-z])", joined), f"held-out word {word!r} found in prompt"
+
+    # STRUCTURE_LIGHT_EXAMPLES adds cloud-only examples without altering local STRUCTURE_EXAMPLES
+    assert len(polish.STRUCTURE_LIGHT_EXAMPLES) == len(polish.STRUCTURE_EXAMPLES) + 1
+    assert polish.STRUCTURE_LIGHT_EXAMPLES[:-1] == polish.STRUCTURE_EXAMPLES
+    extra_q, _ = polish.STRUCTURE_LIGHT_EXAMPLES[-1]
+    assert all(q != extra_q for q, _ in polish.STRUCTURE_EXAMPLES)
+    assert any(m["content"] == extra_q for m in polish.messages("这是一句测试的话", mode="structure")) is False
+
+    # Cloud structure_light sends STRUCTURE_LIGHT_EXAMPLES, while cloud structure sends STRUCTURE_EXAMPLES
+    cfg = {"provider": "openai", "base_url": api.url + "/v1", "model": "m", "key": "k"}
+    api.reply = "这是一句测试的话。"
+    polish.cloud_polish("这是一句测试的话", [], None, None, cfg, mode="structure_light")
+    sl_msgs = api.seen[-1]["body"]["messages"]
+    assert any(m["content"] == extra_q for m in sl_msgs)
+    polish.cloud_polish("这是一句测试的话", [], None, None, cfg, mode="structure")
+    st_msgs = api.seen[-1]["body"]["messages"]
+    assert not any(m["content"] == extra_q for m in st_msgs)

@@ -560,7 +560,7 @@ scratch servers, the 43 references): 1.7B 3.21 %, 0.6B 3.82 % — the prototype'
 `rehear_window_s` = 10 the same code gives the old 3.65 / 4.76 %. (The latencies above are the study's; the re-runs ran
 four at a time and their timings aren't comparable.)
 
-- **30 s hard cap tested, not adopted (2026-12-01)**: `transcribe.py` already splits windows via `group_chunks(max_len=30, max_gap=1.0)` on VAD boundaries, so `mlx-qwen3-asr`'s `MAX_CHUNK_SECONDS` does not fire on rehear windows. Replaying all 32 labeled Lab cases > 30 s (Qwen3-ASR 1.7B pure ASR) with a 30 s hard cap changed 31/32 windowings and worsened WER (30.76 % → 30.98 %; excluding 1 echo outlier 23.39 % → 24.12 %; 9 better / 14 worse; windows 201 → 254, un-reheard single-piece windows 27 → 35), and adding `max_gap=3` regressed further (30.95 % / 31.06 %). Capping in `finish()` would also create an extra non-`last` window at key-up outside `skipGiantKeyUp` and `keyUpCap` stall guards. See `dictation-eval-2026-12.md` §7.3.
+- **30 s hard cap tested, not adopted (2026-12-01)**: `transcribe.py` already splits windows via `group_chunks(max_len=30, max_gap=1.0)` on VAD boundaries, so `mlx-qwen3-asr`'s `MAX_CHUNK_SECONDS` does not fire on rehear windows. Replaying all 32 labeled Lab cases > 30 s (Qwen3-ASR 1.7B pure ASR) with a 30 s hard cap changed 31/32 windowings and worsened WER (30.76 % → 30.98 %; excluding 1 echo outlier 23.39 % → 24.12 %; 9 better / 14 worse; windows 201 → 254, un-reheard single-piece windows 27 → 35), and adding `max_gap=3` regressed further (30.95 % / 31.06 %). Capping in `finish()` would also create an extra non-`last` window at key-up outside `skipGiantKeyUp` and `keyUpCap` stall guards. See `dictation-eval-2026-12.md` §7.4.
 
 ### Cloud recognition: the whole take at key-up (2026-10-31)
 
@@ -1369,8 +1369,12 @@ past its time (4 s + 6 ms a character), an answer the guard refuses — is answe
     head; TUI box-drawing/ANSI/spinner chrome is stripped before prompting (`DictationContextSanitizer` /
     `dictation_vocab.sanitize_context`).
   - **Written forms & numeric guard**: shared `WRITTEN_FORMS` prompt rules cover currency, percentages, clock times
-    (without 12/24 h conversion), dates/weekdays, versions/IPs, slash commands, paths/flags, emails/URLs, Mac
-    shortcuts, and spelled-out letters; `repair(..., numbers_only=True)` runs on cloud output to catch numeric drift
+    (without 12/24 h conversion), dates/weekdays, versions/IPs, slash commands (only when a command name follows;
+    standalone `slash` / 「斜杠」 stays a word), paths/flags, emails/URLs, Mac shortcuts, and spelled-out letters
+    (joined with no spaces: acronyms stay in capitals like `CLI`/`HTML`, ordinary words and names use normal casing
+    like `App`/`Notion`/`draft`); `LIGHT` rule 1 also notes English near-homophones (`doctor compose → Docker Compose`),
+    and cloud `structure_light` adds one cloud-only non-fixture example via `STRUCTURE_LIGHT_EXAMPLES` (keeping local
+    `STRUCTURE_EXAMPLES` untouched). `repair(..., numbers_only=True)` runs on cloud output to catch numeric drift
     (e.g. `幺九九点九九 → 99.99`, `V 三十 → V3`) while preserving dates, ranges, ratios, `H.264`/`H.265`, self-corrections
     and list markers (2/2 real drifts caught, 0/772 false reverts on historical replay).
   - **Unspoken-terms mechanical guard** (`polish.unspoken_terms`): runs after `guard()` on both cloud and local paths;

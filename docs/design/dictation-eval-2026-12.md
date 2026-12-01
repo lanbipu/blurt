@@ -135,13 +135,39 @@ Mitigations implemented:
 
 ## 7. Mixed-English, spelled-out words, and evaluation harness (2026-12-01)
 
-### 7.1 Stage 1 — Case-sensitive scoring & cloud eval CLI
+### 7.1 Stage 1 — Case-sensitive scoring, cloud eval CLI, and DeepSeek baselines
 - `polish.score()` now supports optional case-sensitive whole-word `case_keep` / `case_drop` (ASCII word boundaries, CJK-adjacent safe) merged into `kept` / `dropped_ok` / `missing` / `leaked`, separating `Squirrel`, `SQUIRREL`, and `S Q U I R R E L` without altering legacy `keep` / `drop`.
 - `polish.py eval` adds `--cloud` (reusing `dictation_lab.cloud_settings()`, reading only `BLURT_POLISH_API_KEY`, skipping MLX load and making `--model` optional), `--mode light|structure_light`, and `--repeat N` with per-case pass counts.
 - `tests/fixtures/dictation_written_forms.jsonl` adds 9 held-out cases (`wf-spell-03..09`, `wf-neg-09`, `wf-near-01`; `wf-spell-09` and `wf-near-01` observation-only), none of whose words appear in any prompt.
-- **Cloud baseline (`light` & `structure_light`, `--repeat 3`)**: *not yet run* (`BLURT_POLISH_API_KEY` not set in environment; pending key to record baseline before Stage 2 prompt changes).
+- **Pre-change cloud baselines** (`deepseek:deepseek-flash`, `--repeat 3` on `dictation_written_forms.jsonl`):
 
-### 7.2 Stage 3 — Mechanical guard spelled-word fixes & 800-take offline replay
+  | Mode | Total runs | Original 49 | `wf-spell-03` | `wf-spell-04` | `wf-spell-05` | `wf-spell-06` | `wf-spell-07` | `wf-spell-08` | `wf-neg-09` | Obs `09`/`near-01` | Fallback |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `light` | 160 / 174 (92.0%) | 49 / 49 | 0/3 (`SQUIRREL`) | 1/3 (`PASTE`×2) | 3/3 | 0/3 (`ANTI`) | 3/3 | 3/3 | 0/3 (`/`) | 3/3 · 0/3 | 0.0% |
+  | `structure_light` | 162 / 174 (93.1%) | 48 / 49 (`wf-neg-03` 0/3) | 3/3 | 3/3 | 3/3 | 0/3 (`ANTI`) | 3/3 | 3/3 | 0/3 (`/`) | 3/3 · 0/3 | 0.0% |
+
+  Pre-change guardrails: `polish_overdelete.jsonl` (`light`): **34/37** (`--repeat 1`; `--repeat 3`: **33/37** cases / **101/111** runs, 1 `cloud_timeout` on `od-13`, 0/37 genuine overdeletions); `polish_enumeration.jsonl` (`structure_light`, `--repeat 1`): **6/6 (100.0%)**, `listed = 6`.
+
+### 7.2 Stage 2 — Cloud prompt & local `SYSTEM` spelled-word updates
+- Updated `polish_cloud.WRITTEN_FORMS` (standalone `slash`/「斜杠」 stays a word unless followed by a command name; spelled-out letters join with no spaces keeping acronyms uppercase and ordinary words/names in normal casing) and `LIGHT` rule 1 (`doctor compose → Docker Compose` + English near-homophone note).
+- **Round 1 (rules 1–3 only, no new examples)**:
+  - `light`: original 49 **49/49**, `wf-spell-03/04/05/07/08` & `wf-neg-09` all **3/3**, `wf-spell-06` (`A N T I → anti`) **0/3** (`ANTI`).
+  - `structure_light`: original 49 **48/49**, `wf-spell-03/04/05/07/08` **3/3**, `wf-spell-06` **0/3**, `wf-neg-09` **2/3**.
+- **Round 2 (+1 non-fixture example in `EXAMPLES` and cloud-only `STRUCTURE_LIGHT_EXAMPLES`, keeping local `STRUCTURE_EXAMPLES` untouched)**:
+
+  | Mode | Total runs | Original 49 | `wf-spell-03..08` | `wf-neg-09` | Obs `09`/`near-01` | Fallback |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `light` | **171 / 174 (98.3%)** | **49 / 49** | **all 3/3** | **3/3** | 3/3 · 0/3 | 0.0% |
+  | `structure_light` | **168 / 174 (96.6%)** | **48 / 49** (= baseline) | **all 3/3** | **3/3** | 3/3 · 0/3 | 0.0% |
+
+- **Additional Stage 2 checks**:
+  - `polish_enumeration.jsonl` (`structure_light`, `--repeat 1`): **6/6 (100.0%)**, `listed = 6`, `fallback = 0` (= baseline).
+  - `polish_overdelete.jsonl` (`light`): `--repeat 1` scored 32/37 (`od-34` 1× noise + `od-17` `100MB`); `--repeat 3` scored **33/37** cases / **99/111 (89.2%)** runs, `fallback = 0` (`od-34` 3/3, **0/37 genuine overdeletions**; the sole systematic difference vs baseline 101/111 is `od-17` converting `a hundred megabytes → 100MB` 3/3, matching §5.2's written-form upgrade).
+  - **80-case isolated cloud Lab** (`mode=windows,cloud=on,second=off`): **WER 10.19%** (gate ≤ 10.96%, baseline 10.46%), **CER 10.37%** (baseline 10.92%), **Score 89.8** (baseline 89.5), **Terms 58/60 (96.67%)** (gate ≥ 58/60), **fallbacks 0/80** (gate = 0), `listed = 0`.
+  - **63 historical spelled-out takes** re-polished from `raw` (`0/63` fallbacks, manual diff audit): all acronyms (`VPS`, `SSL`, `CLI`, `MCP`, `API`, `TLS`, `UE`, `SOP`, `OPC`, `UI`, `PC`, `GB`, `CG`, `AI`, `VP`, `SUP`, `SRT`, `BBC`, `QYSC`) remained uppercase; `11:31` `S Q U I R R E L → Squirrel`, `11:27` `S Q U I R R E L → squirrel` + standalone `slash` preserved, `A P P → App`.
+  - **Local `SYSTEM` (`polish.py`)** updated with the same spelled-word sentence (`gemma4-e2b` on `polish_eval.jsonl`): **fallback 0.022 / kept 0.957 / drop 0.891** (exact match to baseline, 0 regression); local `dictation_written_forms.jsonl` passed `wf-spell-01/02/04/05/07/08` and `wf-neg-09`.
+
+### 7.3 Stage 3 — Mechanical guard spelled-word fixes & 800-take offline replay
 - `collapse_repeats()` joins ≥ 3-letter single-space spelled-out runs before repeat collapse (`S Q U I R R E L → squirrel`, `A P P → app`, `G O O G L E → google`, `S S L → ssl`), while preserving 2-letter stutter collapse (`I I think → i think`).
 - `unit_spans()` global behavior is unchanged; `_join_spelled(spans, text, other)` merges ≥ 2 single-letter runs separated by a single space only when the joined lower-case word appears in the opposite side's units, applied before alignment in `repair()`, `unspoken_terms()`, and `kept_content()`.
 - **Offline replay across 800 real spoken takes** in `history.jsonl` (339 with `polished`, 461 `text`-only) comparing before vs after on `guard` (local & cloud), `repair` (full & `numbers_only`), and `unspoken_terms`:
@@ -150,7 +176,7 @@ Mitigations implemented:
   - `unspoken_terms`: **0 / 800** changes (`polish_unspoken_terms.jsonl` 31/31 pass).
   - `repair()` (full local): **14 / 800** changes — all 14 contained spelled-out letter sequences (`M D`, `A N T I`, `U E`, `A P P`/`P A S T E`, `P T`, `O K`, `S U R G E`, `G B`, `C G`, `A G Y`, `V P`, `U I`, `N I K I`, `A I`), eliminating false spelled-word rollbacks (`UE`, `APP`, `Paste`, `PT`, `OK`, `Surge`, `479GB`, `AGY`, `VP`, `UI`, `NIKI`); **0 / 786** non-spelled takes changed.
 
-### 7.3 Rehear 30 s hard cap (not adopted) & Ghostty terminal-tail context (Stage 4a)
+### 7.4 Rehear 30 s hard cap (not adopted) & Ghostty terminal-tail context (Stage 4a)
 
 #### 30 s rehear hard cap — evaluated and rejected
 `transcribe.py`'s `group_chunks(max_len=30, max_gap=1.0)` already splits rehear windows along VAD pauses before calling `mlx-qwen3-asr`, so `MAX_CHUNK_SECONDS` does not trigger. Across all 32 labeled Lab cases > 30 s (Qwen3-ASR 1.7B pure ASR, 1 run each; 31/32 windowings changed):
