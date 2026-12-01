@@ -92,6 +92,8 @@ public struct DictationEntry: Identifiable, Hashable {
     public var polishPath: String?
     /// terms or app/title names the unspoken-terms guard reverted because they were not said in raw
     public var unspoken: [String]?
+    /// per-call cloud polish timings (numbers, booleans and service names only — never text or keys)
+    public var cloud: [DictationCloudTiming]?
 
     public init(id: String, time: Date, app: String?, bundle: String?, duration: Double, raw: String, polished: String?,
                 text: String, model: String?, fellBack: Bool, reason: String?, insert: String, audio: String? = nil,
@@ -139,6 +141,7 @@ public struct DictationEntry: Identifiable, Hashable {
         if let e = cloudError, !e.isEmpty { o["cloud_error"] = e }
         if let p = polishPath, !p.isEmpty { o["polish_path"] = p }
         if let u = unspoken, !u.isEmpty { o["unspoken"] = u }
+        if let c = cloud, !c.isEmpty { o["cloud"] = c.count == 1 ? c[0].json : c.map(\.json) }
         style?.write(into: &o)
         if let t = translate { o["translate"] = t.json }
         return o
@@ -178,6 +181,12 @@ public struct DictationEntry: Identifiable, Hashable {
         cloudError = o["cloud_error"] as? String
         polishPath = o["polish_path"] as? String
         unspoken = o["unspoken"] as? [String]
+        if let arr = o["cloud"] as? [[String: Any]] {
+            let parsed = arr.compactMap(DictationCloudTiming.init(json:))
+            cloud = parsed.isEmpty ? nil : parsed
+        } else if let one = o["cloud"] as? [String: Any], let parsed = DictationCloudTiming(json: one) {
+            cloud = [parsed]
+        }
         style = DictationStyleRecord(json: o)
         translate = (o["translate"] as? [String: Any]).flatMap(DictationTranslateRecord.init(json:))
     }
@@ -216,6 +225,70 @@ public struct DictationASRReqRecord: Hashable {
                                 "echo": echo, "context_dump": contextDump]
         if let a = app, !a.isEmpty { o["app"] = a }
         if !terms.isEmpty { o["terms"] = terms }
+        return o
+    }
+}
+
+/// Per-call cloud polish timings persisted in history.jsonl (`cloud`) and `dictation_cloud_slow` events.
+/// Holds only numbers, booleans, and service names — never dictated text or API keys.
+public struct DictationCloudTiming: Hashable {
+    public var service: String
+    public var prepMS: Int
+    public var connectMS: Int
+    public var ttfbMS: Int
+    public var bodyMS: Int
+    public var totalMS: Int
+    public var reused: Bool
+    public var waitMS: Int
+    public var hedged: Bool
+    public var won: String?
+    public var fallbackFrom: String?
+
+    public init(service: String, prepMS: Int = 0, connectMS: Int = 0, ttfbMS: Int = 0, bodyMS: Int = 0,
+                totalMS: Int = 0, reused: Bool = false, waitMS: Int = 0, hedged: Bool = false,
+                won: String? = nil, fallbackFrom: String? = nil) {
+        self.service = service
+        self.prepMS = prepMS
+        self.connectMS = connectMS
+        self.ttfbMS = ttfbMS
+        self.bodyMS = bodyMS
+        self.totalMS = totalMS
+        self.reused = reused
+        self.waitMS = waitMS
+        self.hedged = hedged
+        self.won = won
+        self.fallbackFrom = fallbackFrom
+    }
+
+    public init?(json o: [String: Any]) {
+        guard let svc = o["service"] as? String, !svc.isEmpty else { return nil }
+        service = svc
+        prepMS = (o["prep_ms"] as? NSNumber)?.intValue ?? 0
+        connectMS = (o["connect_ms"] as? NSNumber)?.intValue ?? 0
+        ttfbMS = (o["ttfb_ms"] as? NSNumber)?.intValue ?? 0
+        bodyMS = (o["body_ms"] as? NSNumber)?.intValue ?? 0
+        totalMS = (o["total_ms"] as? NSNumber)?.intValue ?? 0
+        reused = o["reused"] as? Bool ?? false
+        waitMS = (o["wait_ms"] as? NSNumber)?.intValue ?? 0
+        hedged = o["hedged"] as? Bool ?? false
+        won = (o["won"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        fallbackFrom = (o["fallback_from"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    public var json: [String: Any] {
+        var o: [String: Any] = [
+            "service": service,
+            "prep_ms": prepMS,
+            "connect_ms": connectMS,
+            "ttfb_ms": ttfbMS,
+            "body_ms": bodyMS,
+            "total_ms": totalMS,
+            "reused": reused,
+            "wait_ms": waitMS,
+            "hedged": hedged,
+        ]
+        if let w = won, !w.isEmpty { o["won"] = w }
+        if let f = fallbackFrom, !f.isEmpty { o["fallback_from"] = f }
         return o
     }
 }

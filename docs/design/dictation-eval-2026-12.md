@@ -119,3 +119,15 @@ Zero TLS 1.3 false evictions across all 19 warm calls (`19/19` reused).
 | **`style=organize`** | **10.62%** | **10.98%** | 95.00% | **89.4** | **0** | **0 / 80** |
 
 A 40-case randomized blind A/B HTML page (`40/40` differing outputs) was generated for founder voting (promotion gate: ≥ 70% win rate and 0 dropped-content votes). Stage 2d (`qwen3-asr-flash` cloud ASR vs local 1.7B) remains optional when run with `--dashscope-key`.
+
+## 6. Cloud slow-request tail latency & pre-warm idle close (2026-12-01)
+
+Forensic inspection of an outlier 7.7 s take (`d-20261201-114236-f0c2`: Ghostty, 7.78 s audio, 37 chars; total 7,703 ms = ASR 407 ms + Structured 7,274 ms + ~22 ms) against kernel TCP connection logs (`api.deepseek.com` direct via Surge, RTT 3.8 ms, 0 retransmits, 0 out-of-order packets, 6,458 / 19,261 bytes identical to normal 708–1,101 ms calls) isolated the delay to occasional upstream server queuing/inference tail latency rather than network or reconnect overhead.
+
+Across 204 historical cloud Structured takes:
+- Latency distribution: p50 **673 ms**, p90 **1,129 ms**, p95 **1,452 ms**, p99 **3,629 ms**, max **7,274 ms** (5 takes > 2 s, 1 take > 5 s).
+- Kernel logs also showed DeepSeek closing pre-warmed connections that have not sent a request after **~15 s** (12:13:50 → 12:14:05, 12:16:30 → 12:16:45), invalidating key-down pre-warm on takes > 15 s (~50 ms reconnect cost).
+
+Mitigations implemented:
+- **Stage 5a (observability)**: per-call `cloud` timings (`service`, `prep_ms`, `connect_ms`, `ttfb_ms`, `body_ms`, `total_ms`, `reused`, `wait_ms`, `hedged`, `won`, `fallback_from`) persisted to `history.jsonl` (single object for one call, array for multi-call takes like Auto), `dictation_cloud_slow` logged to `CaptureLog` when `total_ms > 2000`, and `dictation_lab.py stats` aggregates cloud `ttfb_ms` / `total_ms` p50/p95/p99 and `reused` / `hedged` rates.
+- **Stage 5c (pre-warm TTL & key-up refresh)**: unused pooled sockets use a **12 s** TTL while used sockets keep **55 s** (`_warm_one` 60 % freshness check uses each entry's own TTL), and `DictationStream.finish()` fires a non-blocking `cloud_warm` at key-up in parallel with last-piece ASR.

@@ -2034,6 +2034,7 @@ class Engine:
                 return {**res, "cloud_error": res.get("cloud_error") or res.get("reason")}
             local = self.polish(text, model_id, None, terms, context, variant)
             return {**local, "cloud_error": res.get("reason"), "cloud_ms": res.get("ms", 0),
+                    **({"cloud_timing": res["cloud_timing"]} if isinstance(res.get("cloud_timing"), dict) else {}),
                     "ms": local.get("ms", 0) + res.get("ms", 0)}
         res = self._light(text, model_id, timeout, terms, context, variant)
         if res.get("fell_back") and res.get("reason") in CONTEXT_FAULTS and context:
@@ -2123,6 +2124,7 @@ class Engine:
                 text = self.polish(text, model_id, None, terms, context, variant).get("text") or text
             local = self.structure(text, model_id, timeout, terms, context)
             return {**local, "cloud_error": res.get("reason"), "cloud_ms": res.get("ms", 0),
+                    **({"cloud_timing": res["cloud_timing"]} if isinstance(res.get("cloud_timing"), dict) else {}),
                     "ms": local.get("ms", 0) + res.get("ms", 0)}
         res = self._structure(text, model_id, timeout, terms, context)
         return res if res.get("list") else self.cased(res, context, vocab.load() if terms is None else vocab.normalize(terms))
@@ -2342,6 +2344,8 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
     if not res.get("fell_back") or res.get("reason") not in _CLOUD_RETRY_CODES or not fallbacks:
         return res
     first_reason, total_ms = res.get("reason"), int(res.get("ms") or 0)
+    first_service = ((res.get("cloud_timing") or {}).get("service")
+                     or (primary.get("provider") if isinstance(primary, dict) else None))
     # Shared fallback budget across secondary providers so total wait fits inside the app's socket timeout before local
     # Gemma runs (P0-5: 3.5 s total for Light, 6.0 s total for Structured/Organize).
     fb_budget = 3.5 if mode == "light" else 6.0
@@ -2355,8 +2359,25 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
         alt = _cloud_polish_one(text, terms, context, variant, fb, mode, rem)
         total_ms += int(alt.get("ms") or 0)
         if not alt.get("fell_back"):
-            return {**alt, "cloud_fallback_from": first_reason, "ms": total_ms}
+            alt_out = {**alt, "cloud_fallback_from": first_reason, "ms": total_ms}
+            if isinstance(alt_out.get("cloud_timing"), dict) and first_service:
+                alt_out["cloud_timing"] = {**alt_out["cloud_timing"], "fallback_from": first_service}
+            return alt_out
     return {**res, "ms": total_ms}
+
+
+def _make_cloud_timing(service: str, prep_ms: int, timing: dict | None, fallback_total_ms: int) -> dict:
+    t = timing if isinstance(timing, dict) else {}
+    return {
+        "service": service,
+        "prep_ms": prep_ms,
+        "connect_ms": int(t.get("connect_ms") or 0),
+        "ttfb_ms": int(t.get("ttfb_ms") or 0),
+        "body_ms": int(t.get("body_ms") or 0),
+        "total_ms": int(t["total_ms"]) if isinstance(t.get("total_ms"), (int, float)) else fallback_total_ms,
+        "reused": bool(t.get("reused", False)),
+        "hedged": False,
+    }
 
 
 def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None, variant: str | None, cloud: dict,
@@ -2379,8 +2400,11 @@ def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None,
     # (布兰德 → Blender, 迪普西克 → DeepSeek) are always visible to the model; the unspoken-terms guard keeps
     # unused terms from being invented.
     use = vocab.ranked(all_terms, raw, context_all(ctx), limit=None)
+    service = str(cloud.get("provider") or "custom") if isinstance(cloud, dict) else "custom"
+    prep_ms = 0
     try:
         cfg = polish_cloud.settings(cloud)
+        service = cfg["provider"]
         res["model"] = cfg["provider"] + ":" + cfg["model"]
         limit = (structure_timeout_s() if structured else CLOUD_TIMEOUT) + CLOUD_PER_CHAR * len(raw)
         if mode == "organize":
@@ -2401,14 +2425,16 @@ def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None,
             msgs = polish_cloud.messages(raw, [t["term"] for t in use], ctx, variant)
         # Respect explicit timeout (e.g., secondary fallback's remaining budget) in BOTH Light and Structured modes!
         req_timeout = min(timeout, limit) if (timeout and timeout > 0) else limit
+        prep_ms = int((time.perf_counter() - t0) * 1000)
         r = polish_cloud.complete(cfg, msgs, req_timeout,
                                   max_tokens=int(len(raw) * 2) + 200)
     except polish_cloud.CloudError as e:
-        res.update(fell_back=True, reason="cloud_" + e.code, error=str(e)[:200])
-        return {**res, "ms": int((time.perf_counter() - t0) * 1000)}
+        ms = int((time.perf_counter() - t0) * 1000)
+        res.update(fell_back=True, reason="cloud_" + e.code, error=str(e)[:200],
+                   cloud_timing=_make_cloud_timing(service, prep_ms or ms, getattr(e, "timing", None), ms))
+        return {**res, "ms": ms}
     res["usage"] = {k: v for k, v in r["usage"].items() if isinstance(v, (int, float))}
-    if isinstance(r.get("timing"), dict):
-        res["cloud_timing"] = r["timing"]
+    res["cloud_timing"] = _make_cloud_timing(service, prep_ms, r.get("timing"), int(r.get("ms") or 0))
     out = clean_structured(r["text"]) if structured else clean_output(r["text"])
     res["polished"] = out
     if structured:

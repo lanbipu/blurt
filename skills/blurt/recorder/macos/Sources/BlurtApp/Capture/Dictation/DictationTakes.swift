@@ -586,6 +586,7 @@ extension Dictation {
             entry.translate = r.translation
             entry.cloudError = r.polishCloudError
             entry.polishPath = r.polishPath
+            if !r.cloud.isEmpty { entry.cloud = r.cloud }
             // Privacy (P2-1): when keepAudio is off (context is not persisted), log only active vocab terms in
             // `unspoken` so window-title tokens never leak into history.jsonl.
             if Dictation.keepAudio {

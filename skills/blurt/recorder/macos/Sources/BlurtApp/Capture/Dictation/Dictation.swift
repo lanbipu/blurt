@@ -1839,12 +1839,24 @@ final class Dictation {
         if let c = cloud { req["cloud"] = c }
         let hasFallbacks = ((cloud?["fallbacks"] as? [[String: Any]])?.isEmpty == false)
         let extra = cloud == nil ? 0 : DictationCloud.requestBudget(chars: raw.count) + (hasFallbacks ? 3.5 : 0)
-        guard let limit = polishWait(timeout: timeout, loadBudget: loadBudget, extra: extra, cmd: "polish"),
-              var r = polishCall(req, limit: limit, cmd: "polish") else {
+        guard let limit = polishWait(timeout: timeout, loadBudget: loadBudget, extra: extra, cmd: "polish") else {
             return ["ok": true, "text": raw, "fell_back": true, "reason": "timeout", "load_ms": waited]
+        }
+        let waitMS = Int(Date().timeIntervalSince(t0) * 1000)
+        guard var r = polishCall(req, limit: limit, cmd: "polish") else {
+            var out: [String: Any] = ["ok": true, "text": raw, "fell_back": true, "reason": "timeout", "load_ms": waited]
+            if let c = cloud {
+                let svc = (c["provider"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "custom"
+                let totalMS = Int(Date().timeIntervalSince(t0) * 1000)
+                let ct = DictationCloudTiming(service: svc, totalMS: totalMS, waitMS: waitMS)
+                out["cloud_timing"] = ct.json
+                logSlowCloud(ct)
+            }
+            return out
         }
         guard r["ok"] as? Bool == true else { return nil }
         r["load_ms"] = (r["load_ms"] as? Int ?? 0) + waited
+        annotateCloudTiming(&r, waitMS: waitMS)
         return r
     }
 
@@ -1856,7 +1868,8 @@ final class Dictation {
         if DictationStitch.nothingToPolish(text) {
             return ["ok": true, "raw": text, "text": text, "fell_back": false, "reason": "short", "list": false, "ms": 0]
         }
-        let until = Date().addingTimeInterval(loadBudget)
+        let t0 = Date()
+        let until = t0.addingTimeInterval(loadBudget)
         while !WarmServer.running("polish-serve") && Date() < until { usleep(50_000) }
         guard WarmServer.running("polish-serve") else { return nil }
         var req: [String: Any] = ["cmd": "structure", "text": text, "timeout": timeout, "vocab": vocab]
@@ -1867,9 +1880,35 @@ final class Dictation {
         if let v = variant { req["variant"] = v }
         let hasFallbacks = ((cloud?["fallbacks"] as? [[String: Any]])?.isEmpty == false)
         let extra = cloud == nil ? 0 : timeout + DictationCloud.requestBudget(chars: text.count) + (hasFallbacks ? 6.0 : 0)
-        guard let limit = polishWait(timeout: timeout, loadBudget: loadBudget, extra: extra, cmd: "structure"),
-              let r = polishCall(req, limit: limit, cmd: "structure"), r["ok"] as? Bool == true else { return nil }
+        guard let limit = polishWait(timeout: timeout, loadBudget: loadBudget, extra: extra, cmd: "structure") else { return nil }
+        let waitMS = Int(Date().timeIntervalSince(t0) * 1000)
+        guard var r = polishCall(req, limit: limit, cmd: "structure"), r["ok"] as? Bool == true else {
+            if let c = cloud {
+                let svc = (c["provider"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "custom"
+                logSlowCloud(DictationCloudTiming(service: svc, totalMS: Int(Date().timeIntervalSince(t0) * 1000), waitMS: waitMS))
+            }
+            return nil
+        }
+        annotateCloudTiming(&r, waitMS: waitMS)
         return r
+    }
+
+    private static func annotateCloudTiming(_ r: inout [String: Any], waitMS: Int) {
+        guard var raw = r["cloud_timing"] as? [String: Any] else { return }
+        raw["wait_ms"] = waitMS
+        if let ct = DictationCloudTiming(json: raw) {
+            r["cloud_timing"] = ct.json
+            logSlowCloud(ct)
+        } else {
+            r["cloud_timing"] = raw
+        }
+    }
+
+    private static func logSlowCloud(_ ct: DictationCloudTiming) {
+        guard ct.totalMS > 2000 else { return }
+        var ev = ct.json
+        ev["event"] = "dictation_cloud_slow"
+        emit(ev)
     }
 
     /// How long a request to the polish server may wait (PolishWait): a ping — answered at once, also while the model

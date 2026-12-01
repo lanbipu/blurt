@@ -607,6 +607,34 @@ def test_stats_summarises_paths_latency_fillers_lists_and_unspoken(home):
     assert since["takes"] == 1 and since["failed_or_cancelled"] == 1
 
 
+def test_stats_reports_cloud_ttfb_total_reused_and_hedged(home):
+    hd = home / "dictation"
+    rows = [
+        {"id": "d-1", "t": "2026-12-01T10:00:00+09:00", "duration": 5.0, "style": "structured",
+         "model": "deepseek:deepseek-flash", "total_ms": 800, "raw": "第一测试", "text": "第一测试。",
+         "cloud": {"service": "deepseek", "prep_ms": 2, "connect_ms": 0, "ttfb_ms": 100, "body_ms": 500,
+                   "total_ms": 600, "reused": True, "wait_ms": 3, "hedged": False}},
+        {"id": "d-2", "t": "2026-12-01T10:01:00+09:00", "duration": 8.0, "style": "auto",
+         "model": "deepseek:deepseek-flash", "total_ms": 2600, "raw": "第二测试", "text": "第二测试。",
+         "cloud": [
+             {"service": "deepseek", "prep_ms": 1, "connect_ms": 25, "ttfb_ms": 200, "body_ms": 600,
+              "total_ms": 825, "reused": False, "wait_ms": 2, "hedged": False},
+             {"service": "dashscope", "prep_ms": 2, "connect_ms": 0, "ttfb_ms": 300, "body_ms": 2100,
+              "total_ms": 2400, "reused": True, "wait_ms": 4, "hedged": True, "won": "fallback",
+              "fallback_from": "deepseek"},
+         ]},
+    ]
+    (hd / "history.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    out = cli("stats", home=home)
+    assert out["ok"]
+    c = out["cloud"]
+    assert c["calls"] == 3
+    assert c["ttfb_ms"] == {"n": 3, "p50": 200, "p95": 300, "p99": 300}
+    assert c["total_ms"] == {"n": 3, "p50": 825, "p95": 2400, "p99": 2400}
+    assert c["reused_rate"] == round(2 / 3, 4)
+    assert c["hedged_rate"] == round(1 / 3, 4)
+
+
 def test_cloud_settings_prefers_v2_record_cloud(home, monkeypatch):
     (home / "config.json").write_text(json.dumps({
         "record": {

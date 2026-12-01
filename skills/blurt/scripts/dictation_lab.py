@@ -2029,6 +2029,9 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
     pause_stop_takes = 0
     unspoken_takes = unspoken_total = 0
     win_total = win_second = 0
+    cloud_ttfb: list[int] = []
+    cloud_total: list[int] = []
+    cloud_calls = cloud_reused = cloud_hedged = 0
 
     prev_ts: datetime | None = None
     quick_resay = 0
@@ -2089,6 +2092,24 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
                 if (w.get("second") or "").strip():
                     win_second += 1
 
+        cloud_field = e.get("cloud")
+        cloud_items = (cloud_field if isinstance(cloud_field, list)
+                       else [cloud_field] if isinstance(cloud_field, dict) else [])
+        for ci in cloud_items:
+            if not isinstance(ci, dict):
+                continue
+            cloud_calls += 1
+            if ci.get("reused") is True:
+                cloud_reused += 1
+            if ci.get("hedged") is True:
+                cloud_hedged += 1
+            v = ci.get("ttfb_ms")
+            if isinstance(v, (int, float)) and v >= 0:
+                cloud_ttfb.append(int(v))
+            v = ci.get("total_ms")
+            if isinstance(v, (int, float)) and v >= 0:
+                cloud_total.append(int(v))
+
         ts_str = e.get("t")
         if isinstance(ts_str, str):
             try:
@@ -2142,6 +2163,15 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
         "second_transcript": {"windows": win_total, "with_second": win_second,
                               "rate": round(win_second / win_total, 4) if win_total else None},
         "quick_resay_15s": {"count": quick_resay, "rate": round(quick_resay / n_takes, 4) if n_takes else 0.0},
+        "cloud": {
+            "calls": cloud_calls,
+            "ttfb_ms": {"n": len(cloud_ttfb), "p50": _percentile(cloud_ttfb, 0.5),
+                        "p95": _percentile(cloud_ttfb, 0.95), "p99": _percentile(cloud_ttfb, 0.99)},
+            "total_ms": {"n": len(cloud_total), "p50": _percentile(cloud_total, 0.5),
+                         "p95": _percentile(cloud_total, 0.95), "p99": _percentile(cloud_total, 0.99)},
+            "reused_rate": round(cloud_reused / cloud_calls, 4) if cloud_calls else None,
+            "hedged_rate": round(cloud_hedged / cloud_calls, 4) if cloud_calls else None,
+        },
     }
 
 

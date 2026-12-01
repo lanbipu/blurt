@@ -83,6 +83,34 @@ final class DictationHistoryTests: XCTestCase {
         XCTAssertEqual(back.windows?.first?.second, "hello there")
     }
 
+    func testCloudTimingsSingleAndArraySurviveRoundTrip() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dh-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let h = DictationHistory(url: dir.appendingPathComponent("history.jsonl"))
+        let now = Date().timeIntervalSince1970
+        var single = entry("d-c1", "hello", now)
+        let t1 = DictationCloudTiming(service: "deepseek", prepMS: 2, connectMS: 0, ttfbMS: 90, bodyMS: 410,
+                                      totalMS: 500, reused: true, waitMS: 4, hedged: false)
+        single.cloud = [t1]
+        XCTAssertTrue(single.json["cloud"] is [String: Any])
+        var auto = entry("d-c2", "world", now + 1)
+        let t2 = DictationCloudTiming(service: "dashscope", prepMS: 3, connectMS: 22, ttfbMS: 180, bodyMS: 700,
+                                      totalMS: 902, reused: false, waitMS: 5, hedged: true, won: "fallback", fallbackFrom: "deepseek")
+        auto.cloud = [t1, t2]
+        XCTAssertTrue(auto.json["cloud"] is [[String: Any]])
+        h.append(single)
+        h.append(auto)
+        XCTAssertEqual(h.prune(days: 30), 0)
+        let loaded = h.load()
+        let backAuto = try XCTUnwrap(loaded.first { $0.id == "d-c2" })
+        let backSingle = try XCTUnwrap(loaded.first { $0.id == "d-c1" })
+        XCTAssertEqual(backSingle.cloud, [t1])
+        XCTAssertEqual(backAuto.cloud, [t1, t2])
+        XCTAssertNil(backSingle.cloud?.first?.won)
+        XCTAssertEqual(backAuto.cloud?.last?.won, "fallback")
+        XCTAssertEqual(backAuto.cloud?.last?.fallbackFrom, "deepseek")
+    }
+
     /// v0.9 dogfood: Undo of a delete brought back a row without its recording (Retry and Add to Lab gone). The
     /// recording now waits aside until Undo is unlikely.
     func testADeletedRecordingComesBackWithUndoAndGoesLater() throws {

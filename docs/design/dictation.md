@@ -1383,14 +1383,20 @@ past its time (4 s + 6 ms a character), an answer the guard refuses — is answe
   - **Organize mode (Lab-only Phase 1)**: `SYSTEM_ORGANIZE` + mechanical `kept_content(raw, out, terms)` guard
     (numeric value parity, vocab/Latin term retention, non-numeral CJK bigram recall ≥ 0.55, unit length ratio
     0.65–1.15) with automatic fallback to Structured; `dictation_lab.py blind-ab` generates blind randomized A/B pages.
-  - **Connection pool, key-down warm, parallel Auto, bounded post-key-up rehear**: `polish_cloud.py` pools keep-alive
+  - **Connection pool, key-down & key-up warm, parallel Auto, bounded post-key-up rehear**: `polish_cloud.py` pools keep-alive
     `http.client` connections per host (HTTP proxy `CONNECT` + `urllib` fallback with `truststore` for HTTPS/SOCKS/auth
     proxies, TLS 1.3 `NewSessionTicket`-safe liveness check, monotonic + wall-clock TTL for Mac lid sleep, auto-retrying
-    stale sockets once) and reports `connect_ms` / `ttfb_ms` / `total_ms` / `reused`; launch prewarm and key-down
-    `Dictation.warm()` fire `cloud_warm` (0 API tokens); `polish.py serve` handles connections on a `ThreadPoolExecutor`
+    stale sockets once) and reports `connect_ms` / `ttfb_ms` / `body_ms` / `total_ms` / `reused` on both success and failure
+    (plus `prep_ms` and `service` in `polish.py`, and `wait_ms` in Swift). Upstream closes pre-warmed connections that have
+    not yet sent a request after ~15 s (measured on DeepSeek: 12:13:50 → 12:14:05, 12:16:30 → 12:16:45), so unused pooled
+    sockets expire after **12 s** while used sockets keep **55 s** (`_warm_one()` applies its 60 % freshness rule against
+    each entry's own TTL). Launch prewarm, key-down `Dictation.warm()`, and key-up `DictationStream.finish()` (parallel with
+    last-piece ASR) fire `cloud_warm` (0 API tokens; returns immediately when a fresh socket is already pooled, and covers
+    takes > 12 s whose key-down socket aged out). `polish.py serve` handles connections on a `ThreadPoolExecutor`
     (keeping local MLX serialized on `Engine._exec`); Auto + cloud runs Light and list-checking `structure(light: true)`
     in parallel; post-key-up rehear is bounded via server-side `max_s` (never falling through to a cold CLI) and skips
-    full rehear on > 25 s final windows.
+    full rehear on > 25 s final windows. Any cloud call with `total_ms > 2000` logs a `dictation_cloud_slow` event to
+    `CaptureLog` (timings and service names only).
 
 ### Second transcript: cloud polish hears a second reading too (2026-10-31; macOS 15 local fallback 2026-12-01)
 
@@ -2590,7 +2596,10 @@ mainland China). Until then dictation types the raw transcript. `mlx-lm` is adde
   password field had the focus: neither typed nor copied);
 - since 2026-12: `cloud_error` (why cloud polish fell back, on entries, pieces and windows), `polish_path`
   (`cloud_light` | `cloud_structure_light` | `cloud_structure` | `local` | `none`), `unspoken` (names reverted by the
-  unspoken-terms guard), `windows[].second`, and (only when `keep_audio` is on) `pieces[].asr_req` /
+  unspoken-terms guard), `windows[].second`, `cloud` (per-call cloud polish timings: `{service, prep_ms, connect_ms,
+  ttfb_ms, body_ms, total_ms, reused, wait_ms, hedged, won?, fallback_from?}`, stored as an object for one call and an
+  array when a take makes multiple calls such as Auto style; numbers, booleans and service names only — never text or
+  keys), and (only when `keep_audio` is on) `pieces[].asr_req` /
   `windows[].asr_req` (compact ASR request diagnostics: `language`, `app`, `vocab_count`, `vocab_head`, lengths of
   `prior`/`hint`/`before`, `echo`, `context_dump`, `terms`).
 

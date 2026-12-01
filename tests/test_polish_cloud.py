@@ -553,7 +553,7 @@ def test_keep_alive_pool_reuses_connection_warms_and_recovers_on_drop():
         # warm() must not extend the age of an already-aging socket; an old socket (>60% TTL) gets refreshed
         with C._pool_lock:
             for k, bucket in C._pool.items():
-                C._pool[k] = [(c, time.monotonic() - C._POOL_TTL * 0.8, time.time() - C._POOL_TTL * 0.8) for c, _, _ in bucket]
+                C._pool[k] = [(c, time.monotonic() - C._POOL_TTL * 0.8, time.time() - C._POOL_TTL * 0.8, u) for c, _, _, u in bucket]
         w_refresh = C.warm(cfg_raw)
         assert w_refresh["ok"] and w_refresh["reused"] is False
         deadline = time.time() + 1.0
@@ -564,7 +564,7 @@ def test_keep_alive_pool_reuses_connection_warms_and_recovers_on_drop():
         # Mac lid sleep simulation: monotonic barely moved, but wall-clock jumped > TTL -> socket must be evicted
         with C._pool_lock:
             for k, bucket in C._pool.items():
-                C._pool[k] = [(c, time.monotonic(), time.time() - C._POOL_TTL - 10) for c, _, _ in bucket]
+                C._pool[k] = [(c, time.monotonic(), time.time() - C._POOL_TTL - 10, u) for c, _, _, u in bucket]
         r5 = C.complete(cfg, msgs, 5, 50)
         assert r5["text"] == "好的。" and r5["timing"]["reused"] is False
         assert len(accepted) == 4
@@ -610,3 +610,165 @@ def test_conn_alive_handles_tls_new_session_ticket_and_ssl_eof_in_retry_exc():
         os.close(r_fd)
         if w_fd >= 0:
             os.close(w_fd)
+
+
+def test_cloud_timing_records_body_ms_prep_ms_and_service_on_success_and_failure(monkeypatch):
+    from http.server import ThreadingHTTPServer
+    import time
+
+    mode = {"status": 200, "body_delay": 0.04, "reply": "测试一下这个方案。"}
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if mode["status"] != 200:
+                self.send_response(mode["status"])
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            d = json.dumps({"choices": [{"message": {"content": mode["reply"]}}], "usage": {"prompt_tokens": 5}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(d)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.flush()
+            if mode["body_delay"] > 0:
+                time.sleep(mode["body_delay"])
+            self.wfile.write(d)
+            self.wfile.flush()
+
+        def log_message(self, *a):
+            pass
+
+    C.clear_pool()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg_raw = {"provider": "deepseek", "base_url": f"http://127.0.0.1:{srv.server_port}/v1", "model": "m", "key": "sk-secret"}
+        # Success: body_ms, prep_ms, service are populated
+        r = polish.cloud_polish("嗯测试一下这个方案", [], None, None, cfg_raw)
+        assert not r["fell_back"]
+        ct = r["cloud_timing"]
+        assert ct["service"] == "deepseek"
+        assert isinstance(ct["prep_ms"], int) and ct["prep_ms"] >= 0
+        assert isinstance(ct["body_ms"], int) and ct["body_ms"] >= 20
+        assert isinstance(ct["ttfb_ms"], int) and isinstance(ct["total_ms"], int)
+        assert "sk-secret" not in json.dumps(ct)
+
+        # _send_urllib also records body_ms
+        C._tls.timing = None
+        data = C._send_urllib(f"http://127.0.0.1:{srv.server_port}/v1/chat/completions", {"x": 1}, {"Content-Type": "application/json"}, 5.0)
+        assert "choices" in data
+        assert isinstance(C._tls.timing["body_ms"], int) and C._tls.timing["body_ms"] >= 20
+
+        # HTTP failure: _cloud_polish_one still returns cloud_timing with service & prep_ms
+        mode["status"] = 500
+        mode["body_delay"] = 0.0
+        rf = polish.cloud_polish("嗯测试一下这个方案", [], None, None, cfg_raw)
+        assert rf["fell_back"] and rf["reason"] == "cloud_server"
+        ctf = rf["cloud_timing"]
+        assert ctf["service"] == "deepseek" and isinstance(ctf["prep_ms"], int) and isinstance(ctf["total_ms"], int)
+
+        # Engine.polish preserves cloud_timing when falling back to local
+        eng = polish.Engine()
+        monkeypatch.setattr(eng, "_light", lambda *a, **k: {"ok": True, "text": "本机的", "fell_back": False, "ms": 5})
+        monkeypatch.setattr(eng, "cased", lambda res, *a: res)
+        rl = eng.polish("嗯测试一下这个方案", terms=[], cloud=cfg_raw)
+        assert rl["cloud_error"] == "cloud_server" and rl["cloud_timing"]["service"] == "deepseek"
+
+        # Sequential fallback to secondary provider records fallback_from = primary service name
+        mode["status"] = 200
+        fb = {"provider": "dashscope", "base_url": f"http://127.0.0.1:{srv.server_port}/v1", "model": "m2", "key": "sk-fb"}
+        primary_bad = {"provider": "deepseek", "base_url": "http://127.0.0.1:9/v1", "model": "m1", "key": "sk-p", "fallbacks": [fb]}
+        rfb = polish.cloud_polish("嗯测试一下这个方案", [], None, None, primary_bad)
+        assert not rfb["fell_back"]
+        assert rfb["cloud_timing"]["service"] == "dashscope"
+        assert rfb["cloud_timing"]["fallback_from"] == "deepseek"
+        assert "sk-p" not in json.dumps(rfb["cloud_timing"]) and "sk-fb" not in json.dumps(rfb["cloud_timing"])
+    finally:
+        C.clear_pool()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_unused_pool_connection_expires_at_12s_while_used_lasts_55s(monkeypatch):
+    from http.server import ThreadingHTTPServer
+
+    accepted = []
+
+    class TrackServer(ThreadingHTTPServer):
+        def get_request(self):
+            conn, addr = super().get_request()
+            accepted.append(addr)
+            return conn, addr
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            d = json.dumps({"choices": [{"message": {"content": "好的。"}}], "usage": {}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(d)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(d)
+
+        def log_message(self, *a):
+            pass
+
+    clock = {"mono": 1000.0, "wall": 1_700_000_000.0}
+    monkeypatch.setattr(C.time, "monotonic", lambda: clock["mono"])
+    monkeypatch.setattr(C.time, "time", lambda: clock["wall"])
+
+    C.clear_pool()
+    srv = TrackServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg_raw = {"provider": "deepseek", "base_url": f"http://127.0.0.1:{srv.server_port}/v1", "model": "m", "key": "sk-test"}
+        cfg = C.settings(cfg_raw)
+        msgs = [{"role": "user", "content": "hi"}]
+
+        # Warm creates an unused socket (TTL 12 s, 60% = 7.2 s)
+        w1 = C.warm(cfg_raw)
+        assert w1["ok"] and w1["reused"] is False
+
+        # At +6 s (< 7.2 s): warm reuses the unused socket without opening a new one
+        clock["mono"] += 6.0
+        clock["wall"] += 6.0
+        w2 = C.warm(cfg_raw)
+        assert w2["ok"] and w2["reused"] is True
+
+        # At +13 s total (> 12 s): unused socket is evicted, complete() opens a fresh connection
+        clock["mono"] += 7.0
+        clock["wall"] += 7.0
+        r1 = C.complete(cfg, msgs, 5, 50)
+        assert r1["timing"]["reused"] is False
+
+        # Now the returned socket is marked used (TTL 55 s, 60% = 33 s)
+        # At +30 s (< 33 s): warm reuses it
+        clock["mono"] += 30.0
+        clock["wall"] += 30.0
+        w3 = C.warm(cfg_raw)
+        assert w3["ok"] and w3["reused"] is True
+
+        # At +50 s total (< 55 s): complete() STILL reuses the used socket
+        clock["mono"] += 20.0
+        clock["wall"] += 20.0
+        r2 = C.complete(cfg, msgs, 5, 50)
+        assert r2["timing"]["reused"] is True
+
+        # At +56 s (> 55 s): used socket expires too
+        clock["mono"] += 56.0
+        clock["wall"] += 56.0
+        r3 = C.complete(cfg, msgs, 5, 50)
+        assert r3["timing"]["reused"] is False
+    finally:
+        C.clear_pool()
+        srv.shutdown()
+        srv.server_close()

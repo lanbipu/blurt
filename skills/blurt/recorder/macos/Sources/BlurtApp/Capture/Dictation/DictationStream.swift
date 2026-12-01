@@ -213,6 +213,8 @@ final class DictationStream {
         var translated: String?
         /// what the translation did, for the history (nil: the take wasn't translated)
         var translation: DictationTranslateRecord?
+        /// per-call cloud polish timings (numbers, booleans, service names only)
+        var cloud: [DictationCloudTiming] = []
         var empty: Bool { raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
@@ -930,6 +932,13 @@ final class DictationStream {
         }
         if opt.rehear { closeWindow(end: lock.locked { pieces.last?.end } ?? audio.count, last: true) }
         if opt.wholeAtKeyUp { askCloud() }
+        // Stage 5c: refresh cloud keep-alive socket at key-up in parallel with last-piece ASR (0 requests/billing
+        // when a fresh socket is already pooled; covers takes > 12 s whose key-down socket aged out).
+        if (opt.polish || structure), let cloud = opt.cloud, WarmServer.running("polish-serve") {
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = WarmServer.call("polish-serve", ["cmd": "cloud_warm", "cloud": cloud], timeout: 4)
+            }
+        }
         onStage?("asr")
         // never open-ended (DictationTakeDeadline): words not in by then → "the speech model didn't answer", the
         // recording kept for Retry; what still comes later is dropped (`delivered`), the pieces not yet started skip
@@ -1089,11 +1098,17 @@ final class DictationStream {
         if let ce = s?["cloud_error"] as? String, !ce.isEmpty, r.polishCloudError == nil {
             r.polishCloudError = ce
         }
+        if let ct = (s?["cloud_timing"] as? [String: Any]).flatMap(DictationCloudTiming.init(json:)) {
+            r.cloud.append(ct)
+        }
         if light, s?["fell_back"] as? Bool != false {
             // the one call failed: the text whose Light was skipped still gets it, as without the shortcut
             let l = Dictation.polish(r.text, timeout: opt.polishTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab,
                                      context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud)
             if let ce = l?["cloud_error"] as? String, !ce.isEmpty, r.polishCloudError == nil { r.polishCloudError = ce }
+            if let ct = (l?["cloud_timing"] as? [String: Any]).flatMap(DictationCloudTiming.init(json:)) {
+                r.cloud.append(ct)
+            }
             if let t = l?["text"] as? String, !t.isEmpty, l?["fell_back"] as? Bool != true {
                 r.text = t
                 if r.model == nil { r.model = l?["model"] as? String }
@@ -1229,6 +1244,7 @@ final class DictationStream {
         r.windows = ws.map(describeWindow)
         r.fellBackParts = parts
         r.polishCloudError = pol.lazy.compactMap { $0["cloud_error"] as? String }.first
+        r.cloud = pol.compactMap { ($0["cloud_timing"] as? [String: Any]).flatMap(DictationCloudTiming.init(json:)) }
         r.unspoken = us.flatMap { ($0.polish?["unspoken"] as? [String]) ?? [] }
         if pol.contains(where: { $0["cloud"] as? Bool == true }) {
             r.polishPath = "cloud_light"
@@ -1403,6 +1419,9 @@ final class DictationStream {
                                 "case": pol?["case"] ?? NSNull()]])
         if let t = r["tag"] as? [String: Any] { out.tags = [t] }
         out.polishCloudError = pol?["cloud_error"] as? String
+        if let ct = (pol?["cloud_timing"] as? [String: Any]).flatMap(DictationCloudTiming.init(json:)) {
+            out.cloud = [ct]
+        }
         out.unspoken = pol?["unspoken"] as? [String] ?? []
         if pol?["cloud"] as? Bool == true {
             out.polishPath = "cloud_light"

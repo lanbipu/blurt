@@ -130,9 +130,10 @@ def second_of(context: dict | None) -> str:
 class CloudError(Exception):
     """code: auth | rate_limited | timeout | network | server | config | empty"""
 
-    def __init__(self, message: str, code: str):
+    def __init__(self, message: str, code: str, timing: dict | None = None):
         super().__init__(message)
         self.code = code
+        self.timing = timing
 
 
 def settings(cloud: dict | None) -> dict:
@@ -250,6 +251,14 @@ def request(cfg: dict, msgs: list[dict], max_tokens: int) -> tuple[str, dict, di
     return url, body, headers
 
 
+def _current_timing(t0: float) -> dict:
+    t = getattr(_tls, "timing", None)
+    if isinstance(t, dict):
+        return dict(t)
+    ms = int((time.perf_counter() - t0) * 1000)
+    return {"connect_ms": 0, "ttfb_ms": 0, "body_ms": 0, "total_ms": ms, "reused": False}
+
+
 def complete(cfg: dict, msgs: list[dict], timeout: float, max_tokens: int, allow_empty: bool = False) -> dict:
     """One request → {"text", "usage", "ms", "timing"}. Raises CloudError. The key goes in a header only. `allow_empty`: an
     answer with no text still counts (Test: a model that only thought within the few tokens it was given)."""
@@ -267,37 +276,51 @@ def complete(cfg: dict, msgs: list[dict], timeout: float, max_tokens: int, allow
             try:
                 j = _send(url, {k: v for k, v in body.items() if k not in OPTIONAL}, headers, timeout)
             except urllib.error.HTTPError as e2:
-                raise _http_error(e2) from None
+                err = _http_error(e2)
+                err.timing = _current_timing(t0)
+                raise err from None
             except Exception as e2:  # noqa: BLE001 — the same mapping as the first try
-                raise _error(e2) from None
+                err = _error(e2)
+                err.timing = _current_timing(t0)
+                raise err from None
         else:
-            raise _http_error(e) from None
+            err = _http_error(e)
+            err.timing = _current_timing(t0)
+            raise err from None
     except Exception as e:  # noqa: BLE001
-        raise _error(e) from None
+        err = _error(e)
+        err.timing = _current_timing(t0)
+        raise err from None
     if cfg["protocol"] == "anthropic":
         text = "".join(b.get("text", "") for b in j.get("content") or [] if b.get("type") == "text")
     else:
         ch = (j.get("choices") or [{}])[0]
         text = (ch.get("message") or {}).get("content") or ""
     if not text.strip() and not allow_empty:
-        raise CloudError("empty answer", "empty")
+        raise CloudError("empty answer", "empty", timing=_current_timing(t0))
     ms = int((time.perf_counter() - t0) * 1000)
-    timing = getattr(_tls, "timing", None) or {"connect_ms": 0, "ttfb_ms": ms, "total_ms": ms, "reused": False}
+    timing = getattr(_tls, "timing", None) or {"connect_ms": 0, "ttfb_ms": ms, "body_ms": 0, "total_ms": ms, "reused": False}
     return {"text": text, "usage": j.get("usage") or {}, "ms": ms, "timing": timing}
 
 
 # ------------------------------------------------------------------ Stage 6a/6b/6c: proxy-aware keep-alive pool & warm
-_POOL_TTL = 55.0               # evict idle sockets before upstream 60 s keep-alive timeout
+_POOL_TTL = 55.0               # evict idle used sockets before upstream 60 s keep-alive timeout
+_POOL_UNUSED_TTL = 12.0        # pre-warmed sockets that never sent a request are closed at ~15 s by upstream
 _POOL_MAX_PER_HOST = 4
 _pool_lock = threading.Lock()
-# Each bucket holds (conn, monotonic_ts, wall_ts) so Mac sleep (which freezes monotonic) still evicts old sockets.
-_pool: dict[tuple, list[tuple[http.client.HTTPConnection, float, float]]] = {}
+# Each bucket holds (conn, monotonic_ts, wall_ts, used) so Mac sleep still evicts old sockets and unused pre-warmed
+# sockets use the shorter 12 s TTL.
+_pool: dict[tuple, list[tuple[http.client.HTTPConnection, float, float, bool]]] = {}
 _ssl_ctx_lock = threading.Lock()
 _ssl_ctx: ssl.SSLContext | None = None
 _tls = threading.local()
 _RETRY_EXC = (http.client.RemoteDisconnected, http.client.BadStatusLine, http.client.CannotSendRequest,
               http.client.ResponseNotReady, BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
               ssl.SSLEOFError, ssl.SSLZeroReturnError)
+
+
+def _entry_ttl(used: bool) -> float:
+    return _POOL_TTL if used else _POOL_UNUSED_TTL
 
 
 def _get_ssl_context() -> ssl.SSLContext:
@@ -336,7 +359,7 @@ def _conn_alive(conn: http.client.HTTPConnection) -> bool:
 def clear_pool() -> None:
     """Close and remove all pooled keep-alive connections (for tests and shutdown)."""
     with _pool_lock:
-        conns = [c for bucket in _pool.values() for c, _, _ in bucket]
+        conns = [c for bucket in _pool.values() for c, _, _, _ in bucket]
         _pool.clear()
     for c in conns:
         try:
@@ -379,7 +402,7 @@ def _sweep_locked(mono_now: float, wall_now: float) -> list[http.client.HTTPConn
     for k, bucket in _pool.items():
         keep = []
         for item in bucket:
-            if _expired(item[1], item[2], mono_now, wall_now, _POOL_TTL):
+            if _expired(item[1], item[2], mono_now, wall_now, _entry_ttl(item[3])):
                 stale.append(item[0])
             else:
                 keep.append(item)
@@ -392,16 +415,16 @@ def _sweep_locked(mono_now: float, wall_now: float) -> list[http.client.HTTPConn
     return stale
 
 
-def _pool_pop(key: tuple, max_age: float = _POOL_TTL) -> tuple[http.client.HTTPConnection, float, float] | None:
+def _pool_pop(key: tuple, max_age_frac: float = 1.0) -> tuple[http.client.HTTPConnection, float, float, bool] | None:
     mono_now, wall_now = time.monotonic(), time.time()
-    chosen: tuple[http.client.HTTPConnection, float, float] | None = None
+    chosen: tuple[http.client.HTTPConnection, float, float, bool] | None = None
     with _pool_lock:
         stale = _sweep_locked(mono_now, wall_now)
         bucket = _pool.get(key)
         while bucket:
-            conn, mts, wts = bucket.pop()
-            if not _expired(mts, wts, mono_now, wall_now, max_age) and _conn_alive(conn):
-                chosen = (conn, mts, wts)
+            conn, mts, wts, used = bucket.pop()
+            if not _expired(mts, wts, mono_now, wall_now, _entry_ttl(used) * max_age_frac) and _conn_alive(conn):
+                chosen = (conn, mts, wts, used)
                 break
             stale.append(conn)
         if bucket is not None and not bucket:
@@ -414,14 +437,15 @@ def _pool_pop(key: tuple, max_age: float = _POOL_TTL) -> tuple[http.client.HTTPC
     return chosen
 
 
-def _pool_push(key: tuple, conn: http.client.HTTPConnection, mts: float | None = None, wts: float | None = None) -> None:
+def _pool_push(key: tuple, conn: http.client.HTTPConnection, mts: float | None = None, wts: float | None = None,
+               used: bool = True) -> None:
     mono_now, wall_now = time.monotonic(), time.time()
     with _pool_lock:
         stale = _sweep_locked(mono_now, wall_now)
         bucket = _pool.setdefault(key, [])
         if len(bucket) >= _POOL_MAX_PER_HOST:
             stale.append(bucket.pop(0)[0])
-        bucket.append((conn, mono_now if mts is None else mts, wall_now if wts is None else wts))
+        bucket.append((conn, mono_now if mts is None else mts, wall_now if wts is None else wts, used))
     for c in stale:
         try:
             c.close()
@@ -448,11 +472,21 @@ def _send_urllib(url: str, body: dict, headers: dict, timeout: float) -> dict:
     t0 = time.perf_counter()
     req = urllib.request.Request(url, json.dumps(body).encode(), headers)
     ctx = _get_ssl_context() if url.lower().startswith("https://") else None
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-        ttfb = int((time.perf_counter() - t0) * 1000)
-        data = json.load(r)
-    total = int((time.perf_counter() - t0) * 1000)
-    _tls.timing = {"connect_ms": 0, "ttfb_ms": ttfb, "total_ms": total, "reused": False}
+    ttfb = 0
+    body_ms = 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            t_hdr = time.perf_counter()
+            ttfb = int((t_hdr - t0) * 1000)
+            data = json.load(r)
+            t_end = time.perf_counter()
+            body_ms = int((t_end - t_hdr) * 1000)
+    except Exception:
+        _tls.timing = {"connect_ms": 0, "ttfb_ms": ttfb, "body_ms": body_ms,
+                       "total_ms": int((time.perf_counter() - t0) * 1000), "reused": False}
+        raise
+    total = int((t_end - t0) * 1000)
+    _tls.timing = {"connect_ms": 0, "ttfb_ms": ttfb, "body_ms": body_ms, "total_ms": total, "reused": False}
     return data
 
 
@@ -484,6 +518,9 @@ def _send(url: str, body: dict, headers: dict, timeout: float) -> dict:
             try:
                 conn.connect()
             except Exception:
+                connect_ms = int((time.perf_counter() - t_conn0) * 1000)
+                _tls.timing = {"connect_ms": connect_ms, "ttfb_ms": 0, "body_ms": 0,
+                               "total_ms": int((time.perf_counter() - t_start) * 1000), "reused": False}
                 try:
                     conn.close()
                 except Exception:  # noqa: BLE001
@@ -497,11 +534,16 @@ def _send(url: str, body: dict, headers: dict, timeout: float) -> dict:
                 conn.sock.settimeout(rem_timeout)
 
         t_req0 = time.perf_counter()
+        ttfb_ms = 0
+        body_ms = 0
         try:
             conn.request("POST", req_target, body=payload, headers=hdrs)
             resp = conn.getresponse()
-            ttfb_ms = int((time.perf_counter() - t_req0) * 1000)
+            t_hdr = time.perf_counter()
+            ttfb_ms = int((t_hdr - t_req0) * 1000)
             raw = resp.read()
+            t_body = time.perf_counter()
+            body_ms = int((t_body - t_hdr) * 1000)
         except _RETRY_EXC:
             try:
                 conn.close()
@@ -509,20 +551,25 @@ def _send(url: str, body: dict, headers: dict, timeout: float) -> dict:
                 pass
             if reused and attempt == 0:
                 continue
+            _tls.timing = {"connect_ms": connect_ms, "ttfb_ms": ttfb_ms, "body_ms": body_ms,
+                           "total_ms": int((time.perf_counter() - t_start) * 1000), "reused": reused}
             raise
         except Exception:
             try:
                 conn.close()
             except Exception:  # noqa: BLE001
                 pass
+            _tls.timing = {"connect_ms": connect_ms, "ttfb_ms": ttfb_ms, "body_ms": body_ms,
+                           "total_ms": int((time.perf_counter() - t_start) * 1000), "reused": reused}
             raise
 
         total_ms = int((time.perf_counter() - t_start) * 1000)
-        _tls.timing = {"connect_ms": connect_ms, "ttfb_ms": ttfb_ms, "total_ms": total_ms, "reused": reused}
+        _tls.timing = {"connect_ms": connect_ms, "ttfb_ms": ttfb_ms, "body_ms": body_ms,
+                       "total_ms": total_ms, "reused": reused}
 
         keep = not resp.will_close and resp.status < 500
         if keep:
-            _pool_push(key, conn)
+            _pool_push(key, conn, used=True)
         else:
             try:
                 conn.close()
@@ -552,16 +599,16 @@ def _warm_one(cloud: dict, timeout: float) -> dict:
     if proxy and proxy[0] != "http":
         return {"ok": True, "reused": False, "skipped": proxy[0], "ms": 0}
     key = (scheme, host, port, proxy[1] if proxy else "", proxy[2] if proxy else 0)
-    # Keep only genuinely fresh (< 60% TTL) live sockets without refreshing their original timestamps
-    existing = _pool_pop(key, max_age=_POOL_TTL * 0.6)
+    # Keep only genuinely fresh (< 60% of the entry's own TTL: 7.2 s unused / 33 s used) live sockets
+    existing = _pool_pop(key, max_age_frac=0.6)
     if existing is not None:
-        conn, orig_mts, orig_wts = existing
-        _pool_push(key, conn, mts=orig_mts, wts=orig_wts)
+        conn, orig_mts, orig_wts, orig_used = existing
+        _pool_push(key, conn, mts=orig_mts, wts=orig_wts, used=orig_used)
         return {"ok": True, "host": host, "reused": True, "ms": int((time.perf_counter() - t0) * 1000)}
     conn = _make_conn(scheme, host, port, proxy, timeout)
     try:
         conn.connect()
-        _pool_push(key, conn)
+        _pool_push(key, conn, used=False)
         return {"ok": True, "host": host, "reused": False, "ms": int((time.perf_counter() - t0) * 1000)}
     except Exception as e:  # noqa: BLE001
         try:
