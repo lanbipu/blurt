@@ -111,6 +111,7 @@ STRUCT_ITEM = 2           # … plus this many units for each list line: the cou
 
 
 _SPELLED = re.compile(r"(?<![a-z])[a-z](?: [a-z])+(?![a-z])")
+_SPELLED3 = re.compile(r"(?<![a-z])[a-z](?: [a-z]){2,}(?![a-z])")
 
 
 def units(text: str) -> list[str]:
@@ -123,8 +124,11 @@ def units(text: str) -> list[str]:
 
 def collapse_repeats(text: str) -> str:
     """The text with what was said twice in a row once (a unit or a 2–4 character run, a Latin word): a stutter is no
-    content, so removing it never counts as a loss. Mechanical: repetition, not word lists."""
+    content, so removing it never counts as a loss. Spelled-out runs of ≥ 3 single letters are joined before repeat
+    collapse so doubled letters inside spelled words (S Q U I R R E L, A P P, G O O G L E, S S L) stay intact while
+    2-letter stutters (I I think) still collapse. Mechanical: repetition, not word lists."""
     t = unicodedata.normalize("NFKC", text or "").lower()
+    t = _SPELLED3.sub(lambda m: m.group().replace(" ", ""), t)
     t = re.sub(rf"([{_CJK}]{{1,4}})(?:\s*\1)+", r"\1", t)
     return re.sub(r"\b([a-z]+)(?:\s+\1\b)+", r"\1", t)
 
@@ -390,6 +394,44 @@ _PUNCT_GAP = re.compile(r"[，。、；：！？,.;:!?\n]")
 def unit_spans(text: str) -> list[tuple[str, int, int]]:
     """units() with where each one is in `text` (the original, not normalised)."""
     return [(unicodedata.normalize("NFKC", m.group()).lower(), m.start(), m.end()) for m in _UNIT_SPAN.finditer(text or "")]
+
+
+def _join_spelled(spans: list[tuple[str, int, int]], text: str, other: set[str] | list[str]) -> list[tuple[str, int, int]]:
+    """Merge a contiguous run of ≥ 2 single ASCII letters separated by exactly one space into one span ONLY when the
+    joined lower-case word appears in `other` (the opposite side's units). Leaves separate single letters such as
+    `选 A B 两个方案 → 选 A、B 两个方案` untouched while letting `S Q U I R R E L` align 1:1 with `Squirrel`."""
+    other_set = other if isinstance(other, set) else set(other)
+    if not spans or not other_set:
+        return spans
+    out: list[tuple[str, int, int]] = []
+    n = len(spans)
+    i = 0
+    while i < n:
+        u, s, e = spans[i]
+        if len(u) == 1 and u.isascii() and u.isalpha():
+            j = i + 1
+            while j < n:
+                uj, sj, _ = spans[j]
+                if len(uj) == 1 and uj.isascii() and uj.isalpha() and text[spans[j - 1][2]:sj] == " ":
+                    j += 1
+                else:
+                    break
+            matched = False
+            if j - i >= 2:
+                for k in range(j, i + 1, -1):
+                    word = "".join(spans[m][0] for m in range(i, k))
+                    if word in other_set:
+                        out.append((word, s, spans[k - 1][2]))
+                        i = k
+                        matched = True
+                        break
+            if not matched:
+                out.append((u, s, e))
+                i += 1
+        else:
+            out.append((u, s, e))
+            i += 1
+    return out
 
 
 def _numeral(u: str) -> bool:
@@ -685,6 +727,9 @@ def repair(raw: str, out: str, allowed: set[str] | None = None, drop_max: int = 
     `numbers_only=True` (cloud polish): only verify numeric values, never revert cloud filler/self-correction cleanup."""
     import difflib
     r, o = unit_spans(raw), unit_spans(out)
+    r_set, o_set = {u for u, _, _ in r}, {u for u, _, _ in o}
+    r = _join_spelled(r, raw, o_set)
+    o = _join_spelled(o, out, r_set)
     rv, ov = [u for u, _, _ in r], [u for u, _, _ in o]
     if not rv or not ov:
         return out, []
@@ -857,6 +902,9 @@ def unspoken_terms(raw: str, out: str, terms: list[dict] | None = None,
     → (fixed_out, list_of_reverted_term_names)."""
     import difflib
     r_spans, o_spans = unit_spans(raw), unit_spans(out)
+    r_set, o_set = {u for u, _, _ in r_spans}, {u for u, _, _ in o_spans}
+    r_spans = _join_spelled(r_spans, raw, o_set)
+    o_spans = _join_spelled(o_spans, out, r_set)
     rv, ov = [u for u, _, _ in r_spans], [u for u, _, _ in o_spans]
     if not rv or not ov:
         return out, []
@@ -1093,6 +1141,9 @@ def kept_content(raw: str, out: str, terms: list[dict] | list[str] | None = None
         out_set = set(out_u)
         out_stems = {u.rstrip("s") for u in out_set}
         r_spans, o_spans = unit_spans(raw_n), unit_spans(out_body)
+        r_set, o_set = {u for u, _, _ in r_spans}, {u for u, _, _ in o_spans}
+        r_spans = _join_spelled(r_spans, raw_n, o_set)
+        o_spans = _join_spelled(o_spans, out_body, r_set)
         rv, ov = [u for u, _, _ in r_spans], [u for u, _, _ in o_spans]
         ops = difflib.SequenceMatcher(None, rv, ov, autojunk=False).get_opcodes()
         lost_en: list[str] = []

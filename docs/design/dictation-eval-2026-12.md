@@ -140,3 +140,12 @@ Mitigations implemented:
 - `polish.py eval` adds `--cloud` (reusing `dictation_lab.cloud_settings()`, reading only `BLURT_POLISH_API_KEY`, skipping MLX load and making `--model` optional), `--mode light|structure_light`, and `--repeat N` with per-case pass counts.
 - `tests/fixtures/dictation_written_forms.jsonl` adds 9 held-out cases (`wf-spell-03..09`, `wf-neg-09`, `wf-near-01`; `wf-spell-09` and `wf-near-01` observation-only), none of whose words appear in any prompt.
 - **Cloud baseline (`light` & `structure_light`, `--repeat 3`)**: *not yet run* (`BLURT_POLISH_API_KEY` not set in environment; pending key to record baseline before Stage 2 prompt changes).
+
+### 7.2 Stage 3 — Mechanical guard spelled-word fixes & 800-take offline replay
+- `collapse_repeats()` joins ≥ 3-letter single-space spelled-out runs before repeat collapse (`S Q U I R R E L → squirrel`, `A P P → app`, `G O O G L E → google`, `S S L → ssl`), while preserving 2-letter stutter collapse (`I I think → i think`).
+- `unit_spans()` global behavior is unchanged; `_join_spelled(spans, text, other)` merges ≥ 2 single-letter runs separated by a single space only when the joined lower-case word appears in the opposite side's units, applied before alignment in `repair()`, `unspoken_terms()`, and `kept_content()`.
+- **Offline replay across 800 real spoken takes** in `history.jsonl` (339 with `polished`, 461 `text`-only) comparing before vs after on `guard` (local & cloud), `repair` (full & `numbers_only`), and `unspoken_terms`:
+  - `guard` (local & cloud): **0 / 800** changes.
+  - `repair(numbers_only=True)`: **0 / 800** changes.
+  - `unspoken_terms`: **0 / 800** changes (`polish_unspoken_terms.jsonl` 31/31 pass).
+  - `repair()` (full local): **14 / 800** changes — all 14 contained spelled-out letter sequences (`M D`, `A N T I`, `U E`, `A P P`/`P A S T E`, `P T`, `O K`, `S U R G E`, `G B`, `C G`, `A G Y`, `V P`, `U I`, `N I K I`, `A I`), eliminating false spelled-word rollbacks (`UE`, `APP`, `Paste`, `PT`, `OK`, `Surge`, `479GB`, `AGY`, `VP`, `UI`, `NIKI`); **0 / 786** non-spelled takes changed.

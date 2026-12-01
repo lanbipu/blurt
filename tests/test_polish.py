@@ -345,6 +345,29 @@ class Repair(unittest.TestCase):
         fixed, spans = polish.repair(raw, "周五前发方案。")
         self.assertGreater(polish.repaired_share(raw, spans), polish.REPAIR_MAX)
 
+    def test_spelled_out_words_do_not_trigger_repair_unspoken_or_kept_content_rollbacks(self):
+        # Stage 3: _join_spelled aligns spelled-out letters when the joined word appears on the other side
+        fixed, spans = polish.repair("那个 S Q U I R R E L 的架构设计一个方案", "Squirrel 的架构设计一个方案。")
+        self.assertEqual(fixed, "Squirrel 的架构设计一个方案。")
+        self.assertEqual(spans, [])
+
+        fixed2, spans2 = polish.repair("跨 A P P 的调用", "跨 App 的调用。")
+        self.assertEqual(fixed2, "跨 App 的调用。")
+        self.assertEqual(spans2, [])
+
+        # Separate single letters that do NOT form a word on the other side stay separate
+        fixed3, spans3 = polish.repair("选 A B 两个方案", "选 A、B 两个方案。")
+        self.assertEqual(fixed3, "选 A、B 两个方案。")
+        self.assertEqual(spans3, [])
+
+        # unspoken_terms accepts short spelled-out vocab terms (e.g. A P P -> App)
+        u_out, u_rev = polish.unspoken_terms("用 A P P 写一个", "用 App 写一个。", [{"term": "App"}])
+        self.assertEqual((u_out, u_rev), ("用 App 写一个。", []))
+
+        # kept_content aligns spelled-out words cleanly too
+        kc = polish.kept_content("参考 S Q U I R R E L 的架构设计一个方案", "参考 Squirrel 的架构设计一个方案。")
+        self.assertTrue(kc["pass"], kc)
+
     def test_adaptive_idle(self):
         from _common import adaptive_idle
         now = 10_000.0
@@ -393,6 +416,16 @@ class CleanOutput(unittest.TestCase):
         self.assertEqual(polish.units("They're here."), ["they're", "here"])
         self.assertEqual(polish.units(polish.collapse_repeats("嗯嗯那个我我我觉得")), ["嗯", "那", "个", "我", "觉", "得"])
         self.assertEqual(polish.units(polish.collapse_repeats("the the button")), ["the", "button"])
+        # Stage 3: spelled-out runs of >= 3 letters keep doubled letters intact while 2-letter stutters still collapse
+        self.assertEqual(polish.collapse_repeats("参考 S Q U I R R E L 的架构"), "参考 squirrel 的架构")
+        self.assertEqual(polish.collapse_repeats("跨 A P P 调用"), "跨 app 调用")
+        self.assertEqual(polish.collapse_repeats("用 G O O G L E 搜索"), "用 google 搜索")
+        self.assertEqual(polish.collapse_repeats("装 S S L 证书"), "装 ssl 证书")
+        self.assertEqual(polish.collapse_repeats("I I think"), "i think")
+        self.assertEqual(polish.collapse_repeats("the the button"), "the button")
+        # unit_spans global behavior stays unchanged
+        self.assertEqual([u for u, _, _ in polish.unit_spans("选 A B 两个方案")], ["选", "a", "b", "两", "个", "方", "案"])
+        self.assertEqual([u for u, _, _ in polish.unit_spans("跨 A P P")], ["跨", "a", "p", "p"])
 
 
 class Score(unittest.TestCase):
