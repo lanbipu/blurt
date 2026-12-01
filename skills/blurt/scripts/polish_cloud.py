@@ -45,7 +45,7 @@ WRITTEN_FORMS = (
     "filenames, paths & CLI flags (agents 点 md → agents.md, src 斜杠 utils 斜杠 index 点 ts → src/utils/index.ts, Claude 杠 p → claude -p), "
     "emails & URLs (x at gmail dot com → x@gmail.com, docs dot example dot com → docs.example.com), "
     "Mac shortcuts (Command Shift 加 E → ⌘⇧E, Command 加 K → ⌘K), "
-    "and spelled-out letters joined into one word with no spaces: an acronym stays in capitals (C L I → CLI, H T M L → HTML), an ordinary word or a name is written the way it is normally written, not in capitals (A P P → App, N O T I O N → Notion, D R A F T → draft). "
+    "and spelled-out letters joined into one word with no spaces: only an acronym stays in capitals (C L I → CLI, H T M L → HTML); any ordinary word, word prefix, or name — including letters someone typed or searched — is written in normal casing, not all caps (A P P → App, N O T I O N → Notion, D R A F T → draft, A U T O → auto). "
     "Never change any numeric value (幺 = 1); never convert 12h to 24h; "
     "keep spoken words untouched when talking about a symbol/word itself (这个斜杠是什么意思, 点一下 MD 文件, 杠精) "
     "or inside fixed expressions (一下, 一些, 一起, 有一点, 三点进展, 第一点, 两点意见)."
@@ -100,8 +100,8 @@ EXAMPLES = [
      "先装依赖，然后跑测试，这个方案其实比之前快很多。"),
     ("Dictation: 就是这个按钮的问题，然后改完之后再发给设计对一下，如果不行的话再回滚。",
      "就是这个按钮的问题，然后改完之后再发给设计对一下，如果不行的话再回滚。"),
-    ("Dictation: 在 N O T I O N 里搜笔记的时候，刚敲了 A U T O 就会匹配到，导出成 H T M L 就行，按 slash 本身不要转符号。",
-     "在 Notion 里搜笔记的时候，刚敲了 auto 就会匹配到，导出成 HTML 就行，按 slash 本身不要转符号。"),
+    ("Dictation: 这篇方案先存进 N O T I O N 的 D R A F T 里，导出成 H T M L 发出去，说明里单独提到的 slash 保持原词。",
+     "这篇方案先存进 Notion 的 draft 里，导出成 HTML 发出去，说明里单独提到的 slash 保持原词。"),
 ]
 
 RECENT_CHARS = 300      # of each recent dictation
@@ -596,7 +596,7 @@ def _send(url: str, body: dict, headers: dict, timeout: float) -> dict:
     raise CloudError("connection closed", "network")
 
 
-def _warm_one(cloud: dict, timeout: float) -> dict:
+def _warm_one(cloud: dict, timeout: float, max_age_frac: float = 0.6) -> dict:
     t0 = time.perf_counter()
     try:
         cfg = settings(cloud)
@@ -612,8 +612,10 @@ def _warm_one(cloud: dict, timeout: float) -> dict:
     if proxy and proxy[0] != "http":
         return {"ok": True, "reused": False, "skipped": proxy[0], "ms": 0}
     key = (scheme, host, port, proxy[1] if proxy else "", proxy[2] if proxy else 0)
-    # Keep only genuinely fresh (< 60% of the entry's own TTL: 7.2 s unused / 33 s used) live sockets
-    existing = _pool_pop(key, max_age_frac=0.6)
+    frac = min(1.0, max(0.05, float(max_age_frac)))
+    # Key-down uses max_age_frac=0.6 (7.2 s unused / 33 s used) so the socket outlives speech; key-up passes 1.0
+    # so any live socket still within its full TTL (12 s unused / 55 s used) is reused without an extra reconnect.
+    existing = _pool_pop(key, max_age_frac=frac)
     if existing is not None:
         conn, orig_mts, orig_wts, orig_used = existing
         _pool_push(key, conn, mts=orig_mts, wts=orig_wts, used=orig_used)
@@ -633,16 +635,16 @@ def _warm_one(cloud: dict, timeout: float) -> dict:
                 "ms": int((time.perf_counter() - t0) * 1000)}
 
 
-def warm(cloud: dict | None, timeout: float = 4.0) -> dict:
-    """Pre-establish TCP/TLS connection(s) into the keep-alive pool on key-down (Stage 6c, 0 API tokens spent)."""
+def warm(cloud: dict | None, timeout: float = 4.0, max_age_frac: float = 0.6) -> dict:
+    """Pre-establish TCP/TLS connection(s) into the keep-alive pool on key-down/key-up (0 API tokens spent)."""
     if not isinstance(cloud, dict):
         return {"ok": False, "code": "config", "error": "missing cloud config", "ms": 0}
     primary = {k: v for k, v in cloud.items() if k != "fallbacks"}
-    res = _warm_one(primary, timeout)
+    res = _warm_one(primary, timeout, max_age_frac=max_age_frac)
     # Warm first configured fallback host too if distinct, without failing the primary result
     for fb in (cloud.get("fallbacks") or [])[:1]:
         if isinstance(fb, dict):
-            _warm_one(fb, timeout)
+            _warm_one(fb, timeout, max_age_frac=max_age_frac)
     return res
 
 

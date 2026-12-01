@@ -779,7 +779,7 @@ final class DictationStream {
         let skipLight = lock.locked { lightInStructure }
         if skipLight { lock.locked { lightSkipped = true } }
         let r = skipLight ? nil : Dictation.polish(input, timeout: opt.polishTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab,
-                                                   context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud)
+                                                   context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud, takeID: id)
         p.polishSpan = (t0, CACurrentMediaTime())
         p.loadMS += r?["load_ms"] as? Int ?? 0
         p.polish = r
@@ -932,11 +932,12 @@ final class DictationStream {
         }
         if opt.rehear { closeWindow(end: lock.locked { pieces.last?.end } ?? audio.count, last: true) }
         if opt.wholeAtKeyUp { askCloud() }
-        // Stage 5c: refresh cloud keep-alive socket at key-up in parallel with last-piece ASR (0 requests/billing
-        // when a fresh socket is already pooled; covers takes > 12 s whose key-down socket aged out).
+        // Stage 5c: refresh cloud keep-alive socket at key-up in parallel with last-piece ASR (max_age_frac=1.0
+        // keeps any live socket still within its full 12 s unused / 55 s used TTL so 7.2–12 s takes do not close
+        // and reconnect a still-usable connection; only expired sockets > 12 s / > 55 s are rebuilt).
         if (opt.polish || structure), let cloud = opt.cloud, WarmServer.running("polish-serve") {
             DispatchQueue.global(qos: .userInitiated).async {
-                _ = WarmServer.call("polish-serve", ["cmd": "cloud_warm", "cloud": cloud], timeout: 4)
+                _ = WarmServer.call("polish-serve", ["cmd": "cloud_warm", "cloud": cloud, "max_age_frac": 1.0], timeout: 4)
             }
         }
         onStage?("asr")
@@ -998,7 +999,7 @@ final class DictationStream {
             defer { grp.leave() }
             guard !self.cancelled else { return }
             let s = Dictation.structure(raw, timeout: budget, loadBudget: loadBudget, vocab: vocab, cloud: cloud,
-                                        localFallback: false, light: true, context: ctx.isEmpty ? nil : ctx, variant: variant)
+                                        localFallback: false, light: true, context: ctx.isEmpty ? nil : ctx, variant: variant, takeID: self.id)
             let elapsed = Int((CACurrentMediaTime() - t0) * 1000)
             self.lock.locked {
                 self.parallelStructResult = s
@@ -1091,9 +1092,9 @@ final class DictationStream {
         } else {
             s = onlyForLists && opt.cloud != nil
                 ? Dictation.structure(r.text, timeout: DictationCloud.requestBudget(chars: r.text.count), loadBudget: opt.loadBudget,
-                                      vocab: opt.vocab, cloud: opt.cloud, localFallback: false)
+                                      vocab: opt.vocab, cloud: opt.cloud, localFallback: false, takeID: id)
                 : Dictation.structure(r.text, timeout: opt.structureTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab, cloud: opt.cloud,
-                                      light: light, context: light && !ctx.isEmpty ? ctx : nil, variant: light ? opt.variant : nil)
+                                      light: light, context: light && !ctx.isEmpty ? ctx : nil, variant: light ? opt.variant : nil, takeID: id)
         }
         if let ce = s?["cloud_error"] as? String, !ce.isEmpty, r.polishCloudError == nil {
             r.polishCloudError = ce
@@ -1104,7 +1105,7 @@ final class DictationStream {
         if light, s?["fell_back"] as? Bool != false {
             // the one call failed: the text whose Light was skipped still gets it, as without the shortcut
             let l = Dictation.polish(r.text, timeout: opt.polishTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab,
-                                     context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud)
+                                     context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud, takeID: id)
             if let ce = l?["cloud_error"] as? String, !ce.isEmpty, r.polishCloudError == nil { r.polishCloudError = ce }
             if let ct = (l?["cloud_timing"] as? [String: Any]).flatMap(DictationCloudTiming.init(json:)) {
                 r.cloud.append(ct)
@@ -1270,7 +1271,7 @@ final class DictationStream {
         last.polishInput = raw
         let t0 = CACurrentMediaTime()
         let r = Dictation.polish(raw, timeout: opt.polishTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab,
-                                 context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud)
+                                 context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud, takeID: id)
         last.polishSpan = (t0, CACurrentMediaTime())
         last.loadMS += r?["load_ms"] as? Int ?? 0
         last.polish = r
@@ -1397,7 +1398,7 @@ final class DictationStream {
         let skip = lock.locked { skipped }
         let pol = opt.polish && !raw.isEmpty && !skip ? Dictation.polish(raw, timeout: opt.polishTimeout, loadBudget: opt.loadBudget,
                                                                         vocab: opt.vocab, context: wctx, variant: opt.variant,
-                                                                        cloud: opt.cloud) : nil
+                                                                        cloud: opt.cloud, takeID: id) : nil
         let t2 = CACurrentMediaTime()
         let text = (pol?["text"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? raw
         var timing = ["asr_ms": Int((t1 - t0) * 1000), "polish_ms": Int((t2 - t1) * 1000), "segments": n,

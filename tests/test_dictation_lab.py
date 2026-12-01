@@ -630,6 +630,7 @@ def test_stats_reports_cloud_ttfb_total_reused_and_hedged(home):
     c = out["cloud"]
     assert c["calls"] == 3
     assert c["ttfb_ms"] == {"n": 3, "p50": 200, "p95": 300, "p99": 300}
+    assert c["body_ms"] == {"n": 3, "p50": 600, "p95": 2100, "p99": 2100}
     assert c["total_ms"] == {"n": 3, "p50": 825, "p95": 2400, "p99": 2400}
     assert c["reused_rate"] == round(2 / 3, 4)
     assert c["hedged_rate"] == round(1 / 3, 4)

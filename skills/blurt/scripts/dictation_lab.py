@@ -1717,12 +1717,8 @@ def import_feedback(d: Path, rid: str | None = None) -> dict:
         c["device"], c["app_version"] = report.get("device") or {}, version
         c["feedback"] = {"report": rid, "platform": report.get("platform"), "created": report.get("created"),
                          "context_included": bool(report.get("context_included")), "models": report.get("models")}
-        if report.get("context_included"):
-            ctx = _context_from_debug(e["context"]) if isinstance(e.get("context"), str) and e["context"] else {}
-            if isinstance(e.get("screen"), str) and e["screen"]:
-                ctx["screen"] = e["screen"]
-            if ctx:
-                c["context"] = {"included": True, **ctx}
+        if report.get("context_included") and isinstance(e.get("context"), str) and e["context"]:
+            c["context"] = {"included": True, **_context_from_debug(e["context"])}
         else:
             c["context"] = {"included": False}
         cd = case_path(cid)
@@ -2038,6 +2034,7 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
     unspoken_takes = unspoken_total = 0
     win_total = win_second = 0
     cloud_ttfb: list[int] = []
+    cloud_body: list[int] = []
     cloud_total: list[int] = []
     cloud_calls = cloud_reused = cloud_hedged = 0
 
@@ -2114,6 +2111,9 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
             v = ci.get("ttfb_ms")
             if isinstance(v, (int, float)) and v >= 0:
                 cloud_ttfb.append(int(v))
+            v = ci.get("body_ms")
+            if isinstance(v, (int, float)) and v >= 0:
+                cloud_body.append(int(v))
             v = ci.get("total_ms")
             if isinstance(v, (int, float)) and v >= 0:
                 cloud_total.append(int(v))
@@ -2175,6 +2175,8 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
             "calls": cloud_calls,
             "ttfb_ms": {"n": len(cloud_ttfb), "p50": _percentile(cloud_ttfb, 0.5),
                         "p95": _percentile(cloud_ttfb, 0.95), "p99": _percentile(cloud_ttfb, 0.99)},
+            "body_ms": {"n": len(cloud_body), "p50": _percentile(cloud_body, 0.5),
+                        "p95": _percentile(cloud_body, 0.95), "p99": _percentile(cloud_body, 0.99)},
             "total_ms": {"n": len(cloud_total), "p50": _percentile(cloud_total, 0.5),
                          "p95": _percentile(cloud_total, 0.95), "p99": _percentile(cloud_total, 0.99)},
             "reused_rate": round(cloud_reused / cloud_calls, 4) if cloud_calls else None,

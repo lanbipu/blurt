@@ -739,17 +739,33 @@ def test_unused_pool_connection_expires_at_12s_while_used_lasts_55s(monkeypatch)
         w1 = C.warm(cfg_raw)
         assert w1["ok"] and w1["reused"] is False
 
-        # At +6 s (< 7.2 s): warm reuses the unused socket without opening a new one
+        # At +6 s (< 7.2 s): key-down warm reuses the unused socket without opening a new one
         clock["mono"] += 6.0
         clock["wall"] += 6.0
         w2 = C.warm(cfg_raw)
         assert w2["ok"] and w2["reused"] is True
 
-        # At +13 s total (> 12 s): unused socket is evicted, complete() opens a fresh connection
-        clock["mono"] += 7.0
-        clock["wall"] += 7.0
+        # At +8.5 s (between 7.2 s and 12 s unused TTL): key-up warm (max_age_frac=1.0) KEEPS the still-usable
+        # connection without closing & reconnecting it
+        clock["mono"] += 2.5
+        clock["wall"] += 2.5
+        w_up = C.warm(cfg_raw, max_age_frac=1.0)
+        assert w_up["ok"] and w_up["reused"] is True
+
+        # At +13 s total (> 12 s): unused socket is evicted; key-up warm rebuilds a fresh socket, and complete() reuses it
+        clock["mono"] += 4.5
+        clock["wall"] += 4.5
         r1 = C.complete(cfg, msgs, 5, 50)
         assert r1["timing"]["reused"] is False
+
+        # Verify key-up warm rebuilds an expired (> 12 s) unused socket and complete() reuses that rebuilt socket
+        C.clear_pool()
+        assert C.warm(cfg_raw)["reused"] is False
+        clock["mono"] += 13.0
+        clock["wall"] += 13.0
+        assert C.warm(cfg_raw, max_age_frac=1.0)["reused"] is False
+        r1b = C.complete(cfg, msgs, 5, 50)
+        assert r1b["timing"]["reused"] is True
 
         # Now the returned socket is marked used (TTL 55 s, 60% = 33 s)
         # At +30 s (< 33 s): warm reuses it

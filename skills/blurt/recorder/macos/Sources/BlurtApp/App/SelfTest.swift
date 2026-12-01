@@ -102,16 +102,18 @@ func runSelfTest(_ args: [String]) -> Never {
           && vocab.learn(heard: "cloud code", fixed: "Claude Code") == .learned("Claude Code") && vocab.active().first?.soundsLike == ["cloud code"],
           fx.map { "\($0.heard)→\($0.fixed)" })
     check("dictation_context_clean",
-          DictationContextSanitizer.clean("────────────────────── ❯ ") == ""
+          DictationContextSanitizer.clean("────────────────────── \u{276F} ") == ""
           && DictationContextSanitizer.clean("⠋ Claude Code — \u{001B}[32mok\u{001B}[0m ██") == "Claude Code — ok")
     // Stage 4a: terminal tail extraction (record-only, never in payload/asrBefore/hint/debugText)
     let termTop = "Last login: Mon Dec 1\n" + String(repeating: "old scrollback\n", count: 450)
     let termBottom = "╭────╮\n│ \u{001B}[32m⠋\u{001B}[0m Squirrel.app ██ │\n╰────╯\nprompt_tail" + String(repeating: "\n   \n", count: 60)
     let termTail = DictationTerminalTail.tail(termTop + termBottom)
-    let emojiSample = "top " + String(repeating: "a", count: 20) + "🚀 mid 👨‍👩‍👧‍👦 end_tok"
+    let rocket = "\u{1F680}"
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}"
+    let emojiSample = "top " + String(repeating: "a", count: 20) + rocket + " mid " + family + " end_tok"
     let emojiNS = emojiSample as NSString
-    let emojiTail1 = DictationTerminalTail.tail(emojiSample, raw: emojiNS.length - (emojiNS.range(of: "🚀").location + 1), chars: 500)
-    let emojiTail2 = DictationTerminalTail.tail(emojiSample, raw: emojiNS.length - (emojiNS.range(of: "👨‍👩‍👧‍👦").location + 4), chars: 500)
+    let emojiTail1 = DictationTerminalTail.tail(emojiSample, raw: emojiNS.length - (emojiNS.range(of: rocket).location + 1), chars: 500)
+    let emojiTail2 = DictationTerminalTail.tail(emojiSample, raw: emojiNS.length - (emojiNS.range(of: family).location + 4), chars: 500)
     let wordsOut = DictationTerminalTail.words(
         "cd a alpha beta alpha Squirrel.app C++ sk-1234567890abcdef1234567890 01234567890123456789abcdef DictationContextSanitizer",
         limit: 300
@@ -138,8 +140,8 @@ func runSelfTest(_ args: [String]) -> Never {
           && !termTail.contains("Last login") && termTail.contains("Squirrel.app") && termTail.contains("prompt_tail")
           && !termTail.contains("╭") && termTail.count <= 500
           && DictationTerminalTail.tail("──────────\n   \n⠋⠙") == ""
-          && emojiTail1.contains("🚀") && emojiTail1.contains("end_tok") && !emojiTail1.contains("\u{FFFD}")
-          && emojiTail2.contains("👨") && emojiTail2.contains("👦") && emojiTail2.contains("end_tok") && !emojiTail2.contains("\u{FFFD}")
+          && emojiTail1.contains(rocket) && emojiTail1.contains("end_tok") && !emojiTail1.contains("\u{FFFD}")
+          && emojiTail2.contains("\u{1F468}") && emojiTail2.contains("\u{1F466}") && emojiTail2.contains("end_tok") && !emojiTail2.contains("\u{FFFD}")
           && wordsOut == "beta alpha Squirrel.app C++ DictationContextSanitizer"
           && wordsCap == "fourth fifth"
           && ghosttyCtx.before.isEmpty && ghosttyCtx.after.isEmpty && ghosttyCtx.selection.isEmpty

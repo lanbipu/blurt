@@ -1807,7 +1807,7 @@ final class Dictation {
     /// — that time never counts against `timeout`, which the server applies to the generation alone once the model is
     /// loaded. nil = no polish (raw text, not a fall-back). Blocking: off the main thread.
     static func polish(_ raw: String, timeout: Double, loadBudget: Double, vocab: [[String: Any]], context: [String: Any]?,
-                       variant: String? = nil, cloud: [String: Any]? = nil) -> [String: Any]? {
+                       variant: String? = nil, cloud: [String: Any]? = nil, takeID: String? = nil) -> [String: Any]? {
         // nothing to tidy: polish.py would answer "short" without its model — no wait for a server or a load
         if DictationStitch.nothingToPolish(raw) {
             var r: [String: Any] = ["ok": true, "raw": raw, "text": raw, "fell_back": false, "reason": "short", "ms": 0, "load_ms": 0]
@@ -1850,13 +1850,13 @@ final class Dictation {
                 let totalMS = Int(Date().timeIntervalSince(t0) * 1000)
                 let ct = DictationCloudTiming(service: svc, totalMS: totalMS, waitMS: waitMS)
                 out["cloud_timing"] = ct.json
-                logSlowCloud(ct)
+                logSlowCloud(ct, takeID: takeID)
             }
             return out
         }
         guard r["ok"] as? Bool == true else { return nil }
         r["load_ms"] = (r["load_ms"] as? Int ?? 0) + waited
-        annotateCloudTiming(&r, waitMS: waitMS)
+        annotateCloudTiming(&r, waitMS: waitMS, takeID: takeID)
         return r
     }
 
@@ -1864,7 +1864,7 @@ final class Dictation {
     /// was enumerated laid out — or nil (no server: Light's text is typed). Blocking: off the main thread.
     static func structure(_ text: String, timeout: Double, loadBudget: Double, vocab: [[String: Any]],
                           cloud: [String: Any]? = nil, localFallback: Bool = true, light: Bool = false,
-                          context: [String: Any]? = nil, variant: String? = nil) -> [String: Any]? {
+                          context: [String: Any]? = nil, variant: String? = nil, takeID: String? = nil) -> [String: Any]? {
         if DictationStitch.nothingToPolish(text) {
             return ["ok": true, "raw": text, "text": text, "fell_back": false, "reason": "short", "list": false, "ms": 0]
         }
@@ -1885,29 +1885,30 @@ final class Dictation {
         guard var r = polishCall(req, limit: limit, cmd: "structure"), r["ok"] as? Bool == true else {
             if let c = cloud {
                 let svc = (c["provider"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "custom"
-                logSlowCloud(DictationCloudTiming(service: svc, totalMS: Int(Date().timeIntervalSince(t0) * 1000), waitMS: waitMS))
+                logSlowCloud(DictationCloudTiming(service: svc, totalMS: Int(Date().timeIntervalSince(t0) * 1000), waitMS: waitMS), takeID: takeID)
             }
             return nil
         }
-        annotateCloudTiming(&r, waitMS: waitMS)
+        annotateCloudTiming(&r, waitMS: waitMS, takeID: takeID)
         return r
     }
 
-    private static func annotateCloudTiming(_ r: inout [String: Any], waitMS: Int) {
+    private static func annotateCloudTiming(_ r: inout [String: Any], waitMS: Int, takeID: String?) {
         guard var raw = r["cloud_timing"] as? [String: Any] else { return }
         raw["wait_ms"] = waitMS
         if let ct = DictationCloudTiming(json: raw) {
             r["cloud_timing"] = ct.json
-            logSlowCloud(ct)
+            logSlowCloud(ct, takeID: takeID)
         } else {
             r["cloud_timing"] = raw
         }
     }
 
-    private static func logSlowCloud(_ ct: DictationCloudTiming) {
+    private static func logSlowCloud(_ ct: DictationCloudTiming, takeID: String? = nil) {
         guard ct.totalMS > 2000 else { return }
         var ev = ct.json
         ev["event"] = "dictation_cloud_slow"
+        if let id = takeID, !id.isEmpty { ev["id"] = id }
         emit(ev)
     }
 

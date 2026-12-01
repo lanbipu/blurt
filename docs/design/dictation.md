@@ -1371,10 +1371,11 @@ past its time (4 s + 6 ms a character), an answer the guard refuses — is answe
   - **Written forms & numeric guard**: shared `WRITTEN_FORMS` prompt rules cover currency, percentages, clock times
     (without 12/24 h conversion), dates/weekdays, versions/IPs, slash commands (only when a command name follows;
     standalone `slash` / 「斜杠」 stays a word), paths/flags, emails/URLs, Mac shortcuts, and spelled-out letters
-    (joined with no spaces: acronyms stay in capitals like `CLI`/`HTML`, ordinary words and names use normal casing
-    like `App`/`Notion`/`draft`); `LIGHT` rule 1 also notes English near-homophones (`doctor compose → Docker Compose`),
-    and cloud `structure_light` adds one cloud-only non-fixture example via `STRUCTURE_LIGHT_EXAMPLES` (keeping local
-    `STRUCTURE_EXAMPLES` untouched). `repair(..., numbers_only=True)` runs on cloud output to catch numeric drift
+    (joined with no spaces: only acronyms stay in capitals like `CLI`/`HTML`; ordinary words, word prefixes, and names
+    — including letters someone typed or searched — use normal casing like `App`/`Notion`/`draft`/`auto`); `LIGHT` rule 1
+    also notes English near-homophones (`doctor compose → Docker Compose`), and cloud `structure_light` adds one
+    cloud-only non-fixture example via `STRUCTURE_LIGHT_EXAMPLES` (keeping local `STRUCTURE_EXAMPLES` untouched).
+    `repair(..., numbers_only=True)` runs on cloud output to catch numeric drift
     (e.g. `幺九九点九九 → 99.99`, `V 三十 → V3`) while preserving dates, ranges, ratios, `H.264`/`H.265`, self-corrections
     and list markers (2/2 real drifts caught, 0/772 false reverts on historical replay).
   - **Unspoken-terms mechanical guard** (`polish.unspoken_terms`): runs after `guard()` on both cloud and local paths;
@@ -1404,14 +1405,17 @@ past its time (4 s + 6 ms a character), an answer the guard refuses — is answe
     stale sockets once) and reports `connect_ms` / `ttfb_ms` / `body_ms` / `total_ms` / `reused` on both success and failure
     (plus `prep_ms` and `service` in `polish.py`, and `wait_ms` in Swift). Upstream closes pre-warmed connections that have
     not yet sent a request after ~15 s (measured on DeepSeek: 12:13:50 → 12:14:05, 12:16:30 → 12:16:45), so unused pooled
-    sockets expire after **12 s** while used sockets keep **55 s** (`_warm_one()` applies its 60 % freshness rule against
-    each entry's own TTL). Launch prewarm, key-down `Dictation.warm()`, and key-up `DictationStream.finish()` (parallel with
-    last-piece ASR) fire `cloud_warm` (0 API tokens; returns immediately when a fresh socket is already pooled, and covers
-    takes > 12 s whose key-down socket aged out). `polish.py serve` handles connections on a `ThreadPoolExecutor`
+    sockets expire after **12 s** while used sockets keep **55 s** (`_warm_one()` applies `max_age_frac=0.6` on key-down
+    — 7.2 s unused / 33 s used — so sockets outlive upcoming speech, and `max_age_frac=1.0` on key-up so still-usable
+    7.2–12 s sockets are reused rather than closed and reconnected). Launch prewarm, key-down `Dictation.warm()`, and
+    key-up `DictationStream.finish()` (parallel with last-piece ASR) fire `cloud_warm` (0 API tokens; returns immediately
+    when a usable socket is already pooled, and rebuilds expired > 12 s sockets). Note that DeepSeek sends HTTP response
+    headers early (~78 ms `ttfb_ms`, ~302 ms `body_ms` on normal takes), so upstream generation/queue latency sits in
+    `body_ms` and `total_ms`, not `ttfb_ms`. `polish.py serve` handles connections on a `ThreadPoolExecutor`
     (keeping local MLX serialized on `Engine._exec`); Auto + cloud runs Light and list-checking `structure(light: true)`
     in parallel; post-key-up rehear is bounded via server-side `max_s` (never falling through to a cold CLI) and skips
     full rehear on > 25 s final windows. Any cloud call with `total_ms > 2000` logs a `dictation_cloud_slow` event to
-    `CaptureLog` (timings and service names only).
+    `CaptureLog` (including dictation `id`, timings and service names only).
 
 ### Second transcript: cloud polish hears a second reading too (2026-10-31; macOS 15 local fallback 2026-12-01)
 
@@ -2633,8 +2637,8 @@ mainland China). Until then dictation types the raw transcript. `mlx-lm` is adde
   array when a take makes multiple calls such as Auto style; numbers, booleans and service names only — never text or
   keys), `screen` (Stage 4a sanitized terminal screen tail; kept only with `keep_audio` when non-empty — not blocked
   by `context_used == false`, stored separately from `context` so `|` in terminal output never breaks
-  `title — before|after` parsing, stripped alongside `context` by `feedback.py --no-context`, and never sent to cloud
-  services), and (only when `keep_audio` is on) `pieces[].asr_req` /
+  `title — before|after` parsing, **always** stripped by `feedback.py` even when "Include the text near the cursor" is
+  checked, and never sent to cloud services), and (only when `keep_audio` is on) `pieces[].asr_req` /
   `windows[].asr_req` (compact ASR request diagnostics: `language`, `app`, `vocab_count`, `vocab_head`, lengths of
   `prior`/`hint`/`before`, `echo`, `context_dump`, `terms`).
 

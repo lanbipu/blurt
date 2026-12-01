@@ -124,44 +124,40 @@ def test_no_context_strips_it_from_every_line(home, tmp_path):
     assert json.loads(text.splitlines()[1])["raw"] == "use cloud code"       # the rest of the line kept
 
 
-def test_no_context_strips_screen_alongside_context(home, tmp_path, monkeypatch):
+def test_feedback_never_sends_screen_even_with_context_enabled(home, tmp_path, monkeypatch):
     hist = home / "dictation" / "history.jsonl"
     extra = [
         {"id": "t-term", "t": "2026-10-24T10:04:00+08:00", "app": "Ghostty", "bundle": "com.mitchellh.ghostty",
-         "duration": 1.2, "raw": "run tests", "text": "Run tests.", "screen": "Squirrel.app terminal tail"},
+         "duration": 1.2, "raw": "run tests", "text": "Run tests.", "screen": "Squirrel.app secret_token_123"},
         {"id": "t-both", "t": "2026-10-24T10:05:00+08:00", "app": "Ghostty", "bundle": "com.mitchellh.ghostty",
          "duration": 1.0, "raw": "check status", "text": "Check status.", "context": "zsh — |",
          "screen": "git status clean"},
     ]
     hist.write_text(hist.read_text(encoding="utf-8") + "".join(json.dumps(r) + "\n" for r in extra), encoding="utf-8")
+    # Without context: both context and screen are stripped
     r_off, z_off = bundle(tmp_path, ids=["t-term", "t-both"], context=False)
     text_off = z_off.read("history.jsonl").decode()
-    assert "screen" not in text_off and "Squirrel.app" not in text_off and "git status clean" not in text_off
+    assert "screen" not in text_off and "secret_token_123" not in text_off and "git status clean" not in text_off
     assert "context" not in text_off
     assert [t["has_context"] for t in r_off["takes"]] == [False, False]
     assert [json.loads(ln)["raw"] for ln in text_off.splitlines()] == ["run tests", "check status"]
+    # Even WITH context=True (the default checkbox in DictationFeedback): screen is STILL stripped
     r_on, z_on = bundle(tmp_path, ids=["t-term", "t-both"], context=True)
     text_on = z_on.read("history.jsonl").decode()
-    assert "Squirrel.app terminal tail" in text_on and "git status clean" in text_on
-    assert [t["has_context"] for t in r_on["takes"]] == [True, True]
-    # Feedback Lab import respects context_included for screen as well
-    d_off = tmp_path / "unpacked-off"
+    assert "screen" not in text_on and "secret_token_123" not in text_on and "git status clean" not in text_on
+    assert "zsh — |" in text_on
+    assert [t["has_context"] for t in r_on["takes"]] == [False, True]
+    # Feedback Lab import never imports screen even when context_included is True
     d_on = tmp_path / "unpacked-on"
-    z_off.extractall(d_off)
     z_on.extractall(d_on)
-    dev_off = tmp_path / "dev-off"
-    monkeypatch.setenv("BLURT_HOME", str(dev_off))
-    L.import_feedback(d_off, rid="r-off")
-    for c in L.all_cases():
-        assert c["context"] == {"included": False}
     dev_on = tmp_path / "dev-on"
     monkeypatch.setenv("BLURT_HOME", str(dev_on))
     L.import_feedback(d_on, rid="r-on")
     by_hid = {c["history_id"]: c for c in L.all_cases()}
-    assert by_hid["t-term"]["context"] == {"included": True, "screen": "Squirrel.app terminal tail"}
+    assert by_hid["t-term"]["context"] == {"included": False}
     assert by_hid["t-both"]["context"]["included"] is True
-    assert by_hid["t-both"]["context"]["screen"] == "git status clean"
     assert by_hid["t-both"]["context"]["title"] == "zsh"
+    assert "screen" not in by_hid["t-both"]["context"]
 
 
 def test_preview_cli_and_unknown_ids(home):

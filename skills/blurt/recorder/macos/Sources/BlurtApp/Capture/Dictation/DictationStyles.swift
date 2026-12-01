@@ -310,7 +310,7 @@ extension Dictation {
         let vocab = DictationVocabulary.shared.payload(), variant = lp.category == .chat ? "chat" : DictationAppCategory.isTerminal(bundle: lp.bundle) ? "terminal" : nil
         DispatchQueue.global(qos: .userInitiated).async {
             let r = Dictation.polish(lp.raw, timeout: Dictation.polishTimeout, loadBudget: Dictation.loadBudget, vocab: vocab,
-                                     context: nil, variant: variant, cloud: cloud)
+                                     context: nil, variant: variant, cloud: cloud, takeID: lp.id)
             let text = (r?["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             DispatchQueue.main.async {
                 if r?["fell_back"] as? Bool != true, let t = text { lp.light = t }
@@ -330,7 +330,7 @@ extension Dictation {
         DispatchQueue.global(qos: .userInitiated).async {
             let t0 = CACurrentMediaTime()
             let r = Dictation.structure(src, timeout: Dictation.structureTimeout, loadBudget: Dictation.loadBudget, vocab: vocab,
-                                        cloud: DictationCloud.payload())
+                                        cloud: DictationCloud.payload(), takeID: lp.id)
             let text = (r?["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             DispatchQueue.main.async {
                 if r?["fell_back"] as? Bool != true, let t = text { lp.structured = t }
@@ -357,11 +357,11 @@ extension Dictation {
             switch style {
             case .structured, .auto:
                 if let r = Dictation.structure(edited, timeout: Dictation.structureTimeout, loadBudget: Dictation.loadBudget, vocab: vocab,
-                                               cloud: DictationCloud.payload()),
+                                               cloud: DictationCloud.payload(), takeID: lp.id),
                    r["fell_back"] as? Bool != true, let t = r["text"] as? String, !t.isEmpty { out = t; fellBack = false }
             case .light:
                 if let r = Dictation.polish(edited, timeout: Dictation.polishTimeout, loadBudget: Dictation.loadBudget, vocab: vocab,
-                                            context: nil, variant: variant, cloud: DictationCloud.payload()),
+                                            context: nil, variant: variant, cloud: DictationCloud.payload(), takeID: lp.id),
                    r["fell_back"] as? Bool != true, let t = r["text"] as? String, !t.isEmpty { out = t; fellBack = false }
             case .verbatim:
                 break

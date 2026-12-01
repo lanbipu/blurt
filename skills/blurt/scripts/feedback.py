@@ -81,8 +81,9 @@ def folded(ids: list[str]) -> list[dict]:
 
 def history_lines(ids: list[str], context: bool) -> list[str]:
     """history.jsonl's lines for these takes, as written: their entry lines and the edit lines naming them. A
-    delete line naming other takes too keeps only these (the others are not the user's to send). Without context,
-    a line that has it is written again without it."""
+    delete line naming other takes too keeps only these (the others are not the user's to send). Terminal `screen`
+    is ALWAYS stripped (even when context is included, because terminal output can contain paths, logs, or secrets);
+    without context, `context` is stripped too."""
     want = set(ids)
     out = []
     try:
@@ -108,8 +109,9 @@ def history_lines(ids: list[str], context: bool) -> list[str]:
                 continue
         elif o.get("id") not in want:
             continue
-        if not context and ("context" in o or "screen" in o):
-            o = {k: v for k, v in o.items() if k not in ("context", "screen")}
+        drop = ("screen",) if context else ("context", "screen")
+        if any(k in o for k in drop):
+            o = {k: v for k, v in o.items() if k not in drop}
             ln = json.dumps(o, ensure_ascii=False, sort_keys=True)
         out.append(ln)
     return out
@@ -280,7 +282,7 @@ def build(ids: list[str], context: bool, out: Path, app_version: str, app_build:
                 own = [ln for ln in lines if e["id"] in ln]
                 rows.append({"id": e["id"], "t": e.get("t"), "app": e.get("app"), "duration": e.get("duration"),
                              "text": (e.get("text") or "")[:80], "has_audio": bool(wav),
-                             "has_context": bool(context and (e.get("context") or e.get("screen"))),
+                             "has_context": bool(context and e.get("context")),
                              "bytes": (sent.stat().st_size if sent else 0) + sum(len(ln.encode()) + 1 for ln in own)})
             report = {"schema": SCHEMA, "created": now_iso(), "platform": platform_name(),
                       "app": {"version": app_version, "build": app_build}, "device": dev, "dictation": settings,

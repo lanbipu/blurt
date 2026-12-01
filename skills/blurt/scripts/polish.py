@@ -1335,8 +1335,8 @@ STRUCTURE_EXAMPLES = [
 
 # Cloud structure_light-only examples (keeps local STRUCTURE_EXAMPLES untouched).
 STRUCTURE_LIGHT_EXAMPLES = STRUCTURE_EXAMPLES + [
-    ("Dictation: 在 N O T I O N 里搜笔记的时候，刚敲了 A U T O 就会匹配到，导出成 H T M L 就行，按 slash 本身不要转符号。",
-     "在 Notion 里搜笔记的时候，刚敲了 auto 就会匹配到，导出成 HTML 就行，按 slash 本身不要转符号。"),
+    ("Dictation: 这篇方案先存进 N O T I O N 的 D R A F T 里，导出成 H T M L 发出去，说明里单独提到的 slash 保持原词。",
+     "这篇方案先存进 Notion 的 draft 里，导出成 HTML 发出去，说明里单独提到的 slash 保持原词。"),
 ]
 
 
@@ -2804,11 +2804,16 @@ def cmd_serve(a):
                             eng.load(req.get("model"))
                             eng.last = time.time()
                             resp = {"ok": True, "model": eng.model_id, "load_ms": eng.load_ms}
-                    elif cmd == "cloud_warm":   # Stage 6c: pre-connect TLS socket into keep-alive pool on key-down
+                    elif cmd == "cloud_warm":   # Stage 6c/5c: pre-connect TLS socket into keep-alive pool
                         import polish_cloud
                         with state_lock:
                             last = time.time()
-                        resp = polish_cloud.warm(req.get("cloud") or {}, float(req.get("timeout") or 4.0))
+                        frac = req.get("max_age_frac")
+                        resp = polish_cloud.warm(
+                            req.get("cloud") or {},
+                            float(req.get("timeout") or 4.0),
+                            max_age_frac=float(frac) if isinstance(frac, (int, float)) else 0.6,
+                        )
                     elif cmd == "polish":
                         mark_used()
                         resp = eng.polish(str(req.get("text") or ""), req.get("model"), req.get("timeout"),
