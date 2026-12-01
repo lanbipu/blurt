@@ -1422,14 +1422,16 @@ names 79 → 89 %). macOS's own recogniser runs on every Mac with macOS 26, in-p
   `--speech`) and polishes the take once (`second=off`: window by window without it, as before); `second=whole` or
   `second=<asr_model_id>` (on a dedicated `asr-second-serve` warm server) lets the Lab compare local second
   recognisers.
-- **macOS < 26 local second transcript (2026-12-01)**: on macOS 13–15 where macOS 26's SpeechAnalyzer is unavailable,
-  `DictationSpeechModels.localSecondModel(configured:ramGB:)` picks an installed complementary local ASR model
-  (default order: `sensevoice-small`, plus `fun-asr-nano-mlx` / `qwen3-asr-0.6b-mlx` on ≥ 24 GB Macs, never matching
-  the primary model and never downloading; overridable via `record.dictation.second_model` or `"off"`). `sensevoice-small`
-  runs on CPU ONNX (97 ms p50 vs primary Qwen3-ASR 1.7B's 470 ms Metal decode → 0 GPU contention and 0 extra key-up wait,
-  with 20.60% complementary oracle WER vs 25.05% alone across 80 personal takes). `opt.second` is enabled only once
-  `asr-second-serve` is warm and loaded (so cold starts never suppress streaming polish), and `DictationStream.structure()`
-  with `oneCall` (`structure_light`) also passes `Also heard` (`SECOND_NOTE`) and propagates full polish metadata.
+- **macOS < 26 local second transcript (2026-12-01, opt-in)**: on macOS 13–15 where macOS 26's SpeechAnalyzer is
+  unavailable, live cloud evaluation on 80 personal takes ([dictation-eval-2026-12.md](dictation-eval-2026-12.md) §5)
+  found that `second=off` (Qwen3-ASR 1.7B + 71-term vocab → DeepSeek cloud polish) achieved **10.46% WER / 98.33% term
+  accuracy**, outperforming every local second-transcript candidate (`sensevoice-small` 10.92%, `fun-asr-nano-mlx`
+  11.18%, `qwen3-asr-0.6b-mlx` 11.20%, `whole` 10.75%) because weaker local models inject noisy words into `Also heard`.
+  `DictationSpeechModels.localSecondModel(configured:ramGB:)` therefore defaults to **off** (`nil`) on macOS < 26;
+  power users can still opt in via `record.dictation.second_model` (`"auto"` or an installed model ID such as
+  `"sensevoice-small"`), in which case `opt.second` activates only once `asr-second-serve` is warm and loaded.
+  `DictationStream.structure()` with `oneCall` (`structure_light`) also passes `Also heard` (`SECOND_NOTE`) and
+  propagates full polish metadata.
 
 Re-measured with the shipped code on the founder's 95 takes (the eval's harness, references and scorer; DeepSeek V4.1
 Flash on Model Studio; each cloud row run two or three times — one run moves by up to ±0.2 points, a single take that

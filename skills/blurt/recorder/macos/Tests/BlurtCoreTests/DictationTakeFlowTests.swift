@@ -205,7 +205,8 @@ final class DictationTakeFlowTests: XCTestCase {
                                                ["id": "sensevoice-small", "installed": true],
                                                ["id": "fun-asr-nano-mlx", "installed": true],
                                            ]])!
-        XCTAssertEqual(multi.localSecondModel(), "sensevoice-small")
+        XCTAssertNil(multi.localSecondModel())
+        XCTAssertEqual(multi.localSecondModel(configured: "auto", ramGB: 16), "sensevoice-small")
         XCTAssertEqual(multi.localSecondModel(configured: "fun-asr-nano-mlx"), "fun-asr-nano-mlx")
         XCTAssertNil(multi.localSecondModel(configured: "qwen3-asr-1.7b-mlx"))
         XCTAssertNil(multi.localSecondModel(configured: "off"))

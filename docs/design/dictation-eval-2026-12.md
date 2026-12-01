@@ -50,7 +50,7 @@ All 5 local ASR paths evaluated on the same 80-case set with `polish=off,vocab=o
 
 Key takeaways:
 - **Primary local recognizer**: `qwen3-asr-1.7b-mlx` (windows) remains the clear local winner on both WER (25.05%) and term accuracy (73.33%).
-- **macOS < 26 second transcript default (`sensevoice-small`)**: Runs on CPU ONNX (~250 MB RAM, **97 ms p50**, **0 Metal GPU contention** with Qwen3-ASR 1.7B), achieves the strongest complementary oracle WER (**20.60%**) alongside 1.7B, and adds 0 ms to key-up wait. MLX second-model fallbacks (`fun-asr-nano-mlx`, `qwen3-asr-0.6b-mlx`) are only auto-selected on ≥ 24 GB Macs when `sensevoice-small` is absent, and `opt.second` is gated on `asr-second-serve` already being warm and loaded so cold starts never suppress streaming polish.
+- **macOS < 26 local second transcript (opt-in only — see §5.3)**: While `sensevoice-small` has the fastest standalone decode (CPU ONNX, **97 ms p50**, 0 GPU contention) and strongest theoretical oracle WER (**20.60%**), live cloud evaluation (§5.3) showed every local second-transcript candidate hurt real cloud polish WER (`10.75%–11.20%` vs `10.46%` with `second=off`). Local second transcript therefore defaults to **off** on macOS < 26 and remains opt-in via `record.dictation.second_model` (`"auto"` or an explicit model ID).
 - **`language=zh` vs `language=auto` (Stage 2f)**: On 80 cases (`polish=off`), `language=auto` scored WER 25.02% / CER 22.40% / term acc 73.33% with **2 fragile language tags**, vs `language=zh` at WER 25.05% / CER 22.39% / term acc 73.33% with **0 fragile language tags** (only 4/80 cases differed). Recommendation: keep `asr.language = "zh"` for Mandarin-primary bilingual dictation.
 
 ## 4. Guard, echo, and stall measurements (Stages 1, 2g, 3, 4, 5)
@@ -77,11 +77,45 @@ Key takeaways:
 | `polish_overdelete.jsonl` | 22 → 37 (+15 `filler-keep`) | fallback / kept / drop / sim | 0.000 / 1.000 / 1.000 / 0.982 | **0.000 / 0.973 / 1.000 / 0.988** |
 | `dictation_written_forms.jsonl` | 49 (incl. counterexamples) | fallback / kept / drop | 0.082 / 0.408 / 0.531 | **0.041 / 0.490 / 0.592** |
 
-## 5. Pending cloud-API measurements (user-run with API key)
+## 5. Live cloud-API evaluation (DeepSeek, 2026-12-01)
 
-Because production cloud API keys are stored in macOS Keychain (`"Blurt Cloud Polish"`, ACL-bound to `Blurt.app`), live cloud benchmarks are run interactively by the founder with `BLURT_POLISH_API_KEY` (and optionally `DASHSCOPE_API_KEY` / Volcengine credentials for Stage 2d) to complete:
+Run against live DeepSeek API via `polish_cloud.py` keep-alive pool and isolated `dictation_lab.py` on the same 80 personal cases and synthetic fixtures:
 
-1. **Stage 6a**: `polish_cloud.py` keep-alive pool timing breakdown (`connect_ms`, `ttfb_ms`, `total_ms`, `reused`) on live DeepSeek / DashScope endpoints.
-2. **Stages 4 & 5**: Cloud `dictation_written_forms.jsonl` (49 cases), `polish_enumeration.jsonl` (6 cases), `polish_overdelete.jsonl` (37 cases), and 80-case `cloud=on` Lab regression comparing `second=off` vs `second=sensevoice-small` vs `second=fun-asr-nano-mlx`.
-3. **Stage 5e**: Blind randomized A/B voting (`dictation_lab.py blind-ab`) comparing `style=structured` vs Lab-only `style=organize` (promotion threshold: founder win rate ≥ 70% and 0 dropped-content votes).
-4. **Stage 2d**: Cloud ASR comparison (`qwen3-asr-flash` / `volcengine-seed-asr`) vs local `qwen3-asr-1.7b-mlx` on the 80-case set.
+### 5.1 Stage 6a — Keep-alive connection pool latency (20 calls)
+
+| Metric | Cold call (1st) | Warm pooled calls (19/19 reused, 100%) | Historical baseline (`stats`) |
+|---|---:|---:|---:|
+| `connect_ms` | 24 ms | **0 ms** (p50) | — |
+| `ttfb_ms` | 62 ms | **74 ms** (p50) | — |
+| `total_ms` | 766 ms | **630 ms** p50 / **743 ms** p90 | 1,395 ms p50 / 2,326 ms p90 |
+
+Zero TLS 1.3 false evictions across all 19 warm calls (`19/19` reused).
+
+### 5.2 Stages 4 & 5a/5b — Synthetic cloud fixtures
+
+| Fixture | Pass rate | Fallbacks | Notes |
+|---|---:|---:|---|
+| `dictation_written_forms.jsonl` (49 cases) | **49 / 49 (100.0%)** | 0 | All currencies, percentages, clock times, dates, versions, IPs, slash commands, shortcuts, spelled letters, and negative counterexamples passed |
+| `polish_overdelete.jsonl` (37 cases) | **32 / 37 (86.5%)** | 0 | 3 of 5 strict misses were valid Stage 4 written-form upgrades (`100MB`, `¥500`, `9:00`) and 1 was self-correction; only **1 / 37** genuine filler/demonstrative overdelete (`od-27`) |
+| `polish_enumeration.jsonl` (6 cases) | **4 / 6 (66.7%)** | 0 | Both misses (`en-03`, `en-06`) began directly with `首先…其次…最后…` without an intro clause; `SYSTEM_STRUCTURE` rule 2 and `STRUCTURE_EXAMPLES` were subsequently updated to cover bare `首先…` lists |
+
+### 5.3 Stage 2a — 80-case cloud polish A/B across local second-transcript candidates
+
+| Configuration (`mode=windows,cloud=on`) | WER | CER | Term acc (60 exp) | Score | Fallbacks | Key-up p50 |
+|---|---:|---:|---:|---:|---:|---:|
+| **`second=off` (Qwen3-ASR 1.7B + 71-term vocab alone)** | **10.46%** | **10.92%** | **98.33% (59/60)** | **89.5** | **0** | 683 ms |
+| `second=whole` (1.7B whole-take second pass) | 10.75% | 10.89% | 96.67% | 89.2 | 0 | 727 ms |
+| `second=sensevoice-small` | 10.92% | 10.95% | 96.67% | 89.1 | 0 | 655 ms |
+| `second=fun-asr-nano-mlx` | 11.18% | 11.11% | 98.33% | 88.8 | 0 | 718 ms |
+| `second=qwen3-asr-0.6b-mlx` | 11.20% | 11.10% | 96.67% | 88.8 | 0 | 680 ms |
+
+**Decision**: Despite `sensevoice-small` having a strong theoretical oracle WER (20.60%), **every local second-transcript candidate hurt live cloud polish WER** compared to `second=off` (`sensevoice-small` regressed 29 cases vs improved 21, injecting noisy CJK/English tokens into `Also heard` because its standalone WER is 27.37% and term accuracy is 18.33%). Meanwhile, expanded 71-term vocab + coarse frequency-tier ranking + uncapped cloud vocab already brought `second=off` to **10.46% WER and 98.33% term accuracy**. Accordingly, `DictationSpeechModels.localSecondModel()` defaults to **off** on macOS < 26 (kept opt-in via `record.dictation.second_model`).
+
+### 5.4 Stage 5e — `Structured` vs `Organize` (80 cases + 40-case blind A/B)
+
+| Style (`mode=windows,cloud=on,second=sensevoice-small`) | WER | CER | Term acc | Score | Fallbacks | `kept_content` fallbacks |
+|---|---:|---:|---:|---:|---:|---:|
+| `style=structured` | 11.15% | 11.30% | 95.00% | 88.8 | 0 | — |
+| **`style=organize`** | **10.62%** | **10.98%** | 95.00% | **89.4** | **0** | **0 / 80** |
+
+A 40-case randomized blind A/B HTML page (`40/40` differing outputs) was generated for founder voting (promotion gate: ≥ 70% win rate and 0 dropped-content votes). Stage 2d (`qwen3-asr-flash` cloud ASR vs local 1.7B) remains optional when run with `--dashscope-key`.

@@ -231,18 +231,21 @@ public struct DictationSpeechModels: Equatable {
         selectedCloud = r["selected_cloud"] as? Bool ?? false
     }
 
-    /// Picks an installed complementary local ASR model for macOS < 26 second-transcript ("Also heard") when
-    /// AppleSpeech is unavailable (Stage 2a). Never picks `selected` itself and never downloads.
-    /// `configured`: optional `record.dictation.second_model` ("off"/"none" disables; a specific installed ID wins).
-    /// `ramGB`: physical memory in GiB; below 24 GB only CPU-resident `sensevoice-small` is auto-picked.
+    /// Opt-in complementary local ASR model for macOS < 26 second-transcript ("Also heard", Stage 2a).
+    /// Defaults to `nil` (off): 2026-12 cloud eval on 80 personal takes measured `second=off` at 10.46% WER / 98.33%
+    /// term accuracy, beating every local second candidate (10.75%–11.20% WER) because weaker local models inject
+    /// noisy tokens into "Also heard". Never picks `selected` itself and never downloads.
+    /// `configured`: `record.dictation.second_model` — `nil`/`""`/`"off"`/`"none"` disables; `"auto"` picks from
+    /// installed candidates (`sensevoice-small` on <24 GB Macs, else `localSecondCandidates`); an installed ID wins.
     public func localSecondModel(configured: String? = nil, ramGB: Double = 24) -> String? {
-        if let c = configured?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
-            let low = c.lowercased()
-            if low == "off" || low == "none" { return nil }
-            return installedIDs.contains(c) && c != selected ? c : nil
+        guard let c = configured?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty else { return nil }
+        let low = c.lowercased()
+        if low == "off" || low == "none" { return nil }
+        if low == "auto" {
+            let pool = ramGB >= 23.5 ? Self.localSecondCandidates : Self.localSecondCPUCandidates
+            return pool.first { installedIDs.contains($0) && $0 != selected }
         }
-        let pool = ramGB >= 23.5 ? Self.localSecondCandidates : Self.localSecondCPUCandidates
-        return pool.first { installedIDs.contains($0) && $0 != selected }
+        return installedIDs.contains(c) && c != selected ? c : nil
     }
 
     /// Only the VAD is missing (the model is there): the island says that, not "no speech model".
