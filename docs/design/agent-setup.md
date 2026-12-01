@@ -193,9 +193,11 @@ site; the Windows app had no SKILL.md to link; an agent's own runs found neither
 Verified on this Mac (2026-11-18, apps installed): bundle ids and homes of Cursor (`~/.cursor`), Qoder (`~/.qoder`,
 `mcp.json` with `mcpServers`), QoderWork, Trae / Trae CN, Kimi Code, Antigravity, DoubaoWork, WorkBuddy 国内版
 (`com.tencent.workbuddy.mac`, `~/.workbuddy`), Windsurf (now Devin.app, same bundle id; `~/.codeium/windsurf`).
-From documentation: Kiro (`~/.kiro/settings/mcp.json`, `~/.kiro/skills`), Windsurf's `mcp_config.json`. Marked
-`unverified` in agents.json: WorkBuddy AI's app ids, every Windows program stem (from the Mac names), Linux ids,
-Antigravity's skill / MCP paths (sources disagree), Windsurf's and Trae CN's skill folders, ZCode. Needs a Windows VM:
+From documentation: Kiro (`~/.kiro/settings/mcp.json`, `~/.kiro/skills`), Windsurf's `mcp_config.json`. Verified on this
+Mac + official Antigravity docs (2026-12-01, `customization-discovery` / `mcp` / `skills`): Antigravity App, CLI and IDE
+all load personal skills from `~/.gemini/config/skills/` and MCP servers from `~/.gemini/config/mcp_config.json` (moved
+from `~/.gemini/antigravity/`). Marked `unverified` in agents.json: WorkBuddy AI's app ids, every Windows program stem
+(from the Mac names), Linux ids, Windsurf's and Trae CN's skill folders, ZCode. Needs a Windows VM:
 the registry / shortcut lookup on a real install of WorkBuddy (both editions) and Cursor, Connect into
 `%USERPROFILE%\.workbuddy`, the skill copy at launch from Program Files, card drags into WorkBuddy AI.
 

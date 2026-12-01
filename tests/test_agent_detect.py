@@ -246,10 +246,12 @@ def test_connect_anyway_writes_into_the_home(home, monkeypatch, tmp_path):
 
 
 def test_empty_mcp_config_file_is_no_config(home, monkeypatch, tmp_path):
-    (home / ".gemini" / "antigravity").mkdir(parents=True)
-    (home / ".gemini" / "antigravity" / "mcp_config.json").write_text("")
+    (home / ".gemini" / "config").mkdir(parents=True)
+    (home / ".gemini" / "config" / "mcp_config.json").write_text("")
     out = agents.install("antigravity", skill=False)
     assert out["applied"], out
+    cfg = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text())
+    assert cfg["mcpServers"]["blurt"]["args"][-1] == str(agents.MCP_SERVER)
 
 
 def test_refuses_to_link_a_folder_without_skill_md(home, monkeypatch, tmp_path):
