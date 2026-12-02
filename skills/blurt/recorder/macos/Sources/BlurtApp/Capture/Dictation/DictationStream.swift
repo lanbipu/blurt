@@ -376,6 +376,9 @@ final class DictationStream {
         let done: ((Result) -> Void)? = lock.locked {
             if delivered { return nil }
             delivered = true
+            // Break the DictationTake ↔ DictationStream retain cycle once the take is delivered.
+            let d = finished
+            finished = nil
             // the history keeps what was left out (merged, in seconds of the take as recorded)
             var spans: [[Double]] = []
             for m in muted.sorted(by: { $0.lowerBound < $1.lowerBound }) {
@@ -384,10 +387,15 @@ final class DictationStream {
                 else { spans.append([s, e]) }
             }
             r.voiceDropped = spans.map { $0.map { ($0 * 100).rounded() / 100 } }
-            return finished
+            return d
         }
         guard let d = done else { return }
-        DispatchQueue.main.async { d(r) }
+        DispatchQueue.main.async {
+            self.onStage = nil
+            self.onLive = nil
+            self.audio.removeAll(keepingCapacity: false)
+            d(r)
+        }
     }
 
     /// The transcripts joined as a refused polish types them (a comma where a boundary was heard); nil when a piece
@@ -412,12 +420,21 @@ final class DictationStream {
     }
 
     func cancel() {
-        cancelled = true
+        let (ps, ws) = lock.locked { () -> ([Piece], [Piece]) in
+            _cancelled = true
+            finished = nil
+            return (pieces, windows)
+        }
         cloudStream?.cancel()
         live.stop()
-        let ps = lock.locked { pieces }
+        let clearMain = {
+            self.onStage = nil
+            self.onLive = nil
+            self.audio.removeAll(keepingCapacity: false)
+        }
+        if Thread.isMainThread { clearMain() } else { DispatchQueue.main.async(execute: clearMain) }
         for p in ps { try? FileManager.default.removeItem(at: wav(p.index)) }
-        for w in lock.locked({ windows }) { try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(id)-w\(w.index).wav")) }
+        for w in ws { try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(id)-w\(w.index).wav")) }
         try? FileManager.default.removeItem(at: liveWav)
     }
 
@@ -944,6 +961,9 @@ final class DictationStream {
         // never open-ended (DictationTakeDeadline): words not in by then → "the speech model didn't answer", the
         // recording kept for Retry; what still comes later is dropped (`delivered`), the pieces not yet started skip
         let deadline = DictationTakeDeadline.seconds(audioSeconds: Double(audio.count) / NoteVoice.rate)
+        // Every piece/window/cloud slice has been copied above; drop the full PCM buffer immediately at key-up
+        // (retry reads `wholeWav` from disk).
+        audio.removeAll(keepingCapacity: false)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + deadline) { [weak self] in
             guard let self, !self.cancelled, !self.lock.locked({ self.delivered }) else { return }
             let (n, waiting) = self.lock.locked {

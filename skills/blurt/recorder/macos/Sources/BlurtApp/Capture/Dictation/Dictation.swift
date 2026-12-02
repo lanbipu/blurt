@@ -377,8 +377,8 @@ final class Dictation {
                 if DictationCloud.ready, let sec = self.localSecondModel {
                     self.warmSecondSpeech(modelID: sec)
                 }
-                // Pre-start polish-serve & warm cloud TLS at launch when cloud polish is configured (~40 MB RSS,
-                // no local Gemma weights loaded until key-down).
+                // Pre-start polish-serve & warm cloud TLS at launch when cloud polish is configured (~40 MB RSS;
+                // local Gemma weights stay unloaded unless cloud fails and falls back).
                 if DictationCloud.ready {
                     self.warmPolish(preloadLocal: false)
                 }
@@ -1011,11 +1011,14 @@ final class Dictation {
 
     /// The polish server up (or a stuck one replaced) with its model loaded — dictation's key-down, and a voice note
     /// switched to Structured (its words go through the same structuring pass). Nothing without a polish model.
-    func warmPolish(preloadLocal: Bool = true) {
+    /// When `preloadLocal` is nil, local weights are preloaded only when cloud polish is not configured (~1.8 GB saved
+    /// while cloud handles every take; local Gemma loads on demand if cloud ever falls back).
+    func warmPolish(preloadLocal: Bool? = nil) {
         // the server runs cloud polish too: with no local model it is the cloud's alone (polish.py never downloads one)
         guard polishModel != nil || DictationCloud.ready else { return }
         let cloud = DictationCloud.payload()
         let hasLocal = polishModel != nil
+        let preload = preloadLocal ?? (cloud == nil)
         if WarmServer.running("polish-serve") {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 // check health BEFORE issuing cloud_warm or load so a stuck server is replaced instead of blocked on
@@ -1029,13 +1032,13 @@ final class Dictation {
                             _ = WarmServer.call("polish-serve", ["cmd": "cloud_warm", "cloud": cloud], timeout: 4)
                         }
                     }
-                    if preloadLocal, hasLocal { _ = WarmServer.call("polish-serve", ["cmd": "load"], timeout: 30) }
+                    if preload, hasLocal { _ = WarmServer.call("polish-serve", ["cmd": "load"], timeout: 30) }
                 case .gone, .notAServer, .stuck:
-                    self?.replacePolishServer(h, pid: pid, preloadLocal: preloadLocal, cloud: cloud)
+                    self?.replacePolishServer(h, pid: pid, preloadLocal: preload, cloud: cloud)
                 }
             }
         } else if polishServer?.isRunning != true {
-            let args = preloadLocal && hasLocal ? ["serve", "--preload"] : ["serve"]
+            let args = preload && hasLocal ? ["serve", "--preload"] : ["serve"]
             polishServer = WarmSpawn.start("polish.py", args, server: "polish-serve")
             if let cloud {
                 Self.warmCloudOncePolishUp(cloud: cloud)
@@ -1043,7 +1046,7 @@ final class Dictation {
         }
     }
 
-    private static func warmCloudOncePolishUp(cloud: [String: Any]) {
+    static func warmCloudOncePolishUp(cloud: [String: Any]) {
         DispatchQueue.global(qos: .userInitiated).async {
             let until = Date().addingTimeInterval(6)
             while !WarmServer.running("polish-serve") && Date() < until { usleep(100_000) }
@@ -1054,9 +1057,9 @@ final class Dictation {
     }
 
     /// A polish server that is gone or stuck (`h`, from WarmServer.health) is replaced: a stuck one ended (its `uv` too
-    /// when it is ours), a stale file forgotten, and a fresh server preloaded. At key-down (warmPolish) and as soon as a
-    /// take's polish finds it stuck (Dictation.polishWait). Blocking (WarmServer.end): off the main thread.
-    func replacePolishServer(_ h: WarmServer.Health, pid: Int32?, preloadLocal: Bool = true, cloud: [String: Any]? = nil) {
+    /// when it is ours), a stale file forgotten, and a fresh server started (preloaded only when local polish is active).
+    /// At key-down (warmPolish) and as soon as a take's polish finds it stuck (Dictation.polishWait). Blocking (WarmServer.end): off the main thread.
+    func replacePolishServer(_ h: WarmServer.Health, pid: Int32?, preloadLocal: Bool? = nil, cloud: [String: Any]? = nil) {
         var result = "forgot"
         var oursStuck = false
         if case .stuck = h, let p = pid {
@@ -1074,9 +1077,11 @@ final class Dictation {
             // a server of ours still starting stays (it writes the run file in a moment)
             guard oursStuck || self.polishServer?.isRunning != true else { return }
             guard self.polishModel != nil || DictationCloud.ready else { return }
-            let args = preloadLocal && self.polishModel != nil ? ["serve", "--preload"] : ["serve"]
+            let c = cloud ?? DictationCloud.payload()
+            let preload = preloadLocal ?? (c == nil)
+            let args = preload && self.polishModel != nil ? ["serve", "--preload"] : ["serve"]
             self.polishServer = WarmSpawn.start("polish.py", args, server: "polish-serve")
-            if let c = cloud ?? DictationCloud.payload() {
+            if let c {
                 Self.warmCloudOncePolishUp(cloud: c)
             }
         }
@@ -1154,9 +1159,12 @@ final class Dictation {
             RemoteServer.shared.level(l)
         }
         v.onSpeech = { [weak self] in self?.heardSpeech = true }
-        v.onFirstAudio = { [weak self] in self?.micStarted(v) }
-        v.onEnd = { [weak self] e in
-            guard let self = self, self.voice === v else { return }
+        v.onFirstAudio = { [weak self, weak v] in
+            guard let v else { return }
+            self?.micStarted(v)
+        }
+        v.onEnd = { [weak self, weak v] e in
+            guard let self = self, let v = v, self.voice === v else { return }
             if !self.listening { self.trigger.reset(active: false); return self.dropPrecapture() }
             if e == .maxed {
                 // the 5-minute limit: said, and the user's next tap (meant as the stop) doesn't start a new take

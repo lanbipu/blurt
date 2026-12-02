@@ -433,4 +433,29 @@ final class DictationHistoryTests: XCTestCase {
         XCTAssertEqual(DictationEntry.preview("今天下午要做的：\n1. 把听写\n\n2.  菜单栏 "), "今天下午要做的： 1. 把听写 2. 菜单栏")
         XCTAssertEqual(DictationEntry.preview("  plain  "), "plain")
     }
+
+    /// Cached `load()` returns identical results while unchanged and invalidates on internal writes, external appends,
+    /// and clears.
+    func testLoadCacheTracksInternalAndExternalChanges() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dh-cache-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("history.jsonl")
+        let h = DictationHistory(url: file)
+        XCTAssertEqual(h.load(), [])
+        h.append(entry("d-1", "one", 1000))
+        XCTAssertEqual(h.load().map(\.id), ["d-1"])
+        XCTAssertEqual(h.load().map(\.id), ["d-1"]) // cache hit
+        h.append(entry("d-2", "two", 2000))
+        XCTAssertEqual(h.load().map(\.id), ["d-2", "d-1"])
+        // Simulate an external script appending directly to history.jsonl.
+        var ext = try JSONSerialization.data(withJSONObject: entry("d-3", "three", 3000).json, options: [.sortedKeys])
+        ext.append(0x0A)
+        let fh = try FileHandle(forWritingTo: file)
+        fh.seekToEndOfFile()
+        fh.write(ext)
+        try fh.close()
+        XCTAssertEqual(h.load().map(\.id), ["d-3", "d-2", "d-1"])
+        h.clear()
+        XCTAssertEqual(h.load(), [])
+    }
 }

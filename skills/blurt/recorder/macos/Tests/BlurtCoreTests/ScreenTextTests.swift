@@ -208,4 +208,110 @@ extension ScreenTextTests {
         let t = try S.text(in: image("en_bottom_cut")).text
         XCTAssertTrue(t.hasSuffix("- One owner for each item"), t)
     }
+
+    /// Reordering customWords (e.g. when vocabulary hit counts change) must produce the exact same sorted list so
+    /// Vision's internal VNDetectorCache doesn't allocate a fresh ~18 MB detector per ordering.
+    func testCanonicalWordsDeduplicatesSortsAndCaps() {
+        let a = S.canonicalWords(["Claude", "", "Blurt", "Claude", "DeepSeek"])
+        let b = S.canonicalWords(["DeepSeek", "Blurt", "Claude"])
+        XCTAssertEqual(a, ["Blurt", "Claude", "DeepSeek"])
+        XCTAssertEqual(a, b)
+        let many = (0..<250).map { String(format: "w%03d", 250 - $0) }
+        let capped = S.canonicalWords(many)
+        XCTAssertEqual(capped.count, 200)
+        XCTAssertEqual(capped, capped.sorted())
+        XCTAssertTrue(ScreenTextWorker.shouldRecycle(activeWords: ["A"], nextWords: ["A", "B"]))
+        XCTAssertFalse(ScreenTextWorker.shouldRecycle(activeWords: ["A", "B"], nextWords: ["A", "B"]))
+        XCTAssertFalse(ScreenTextWorker.shouldRecycle(activeWords: nil, nextWords: ["A"]))
+    }
+
+    /// ScreenTextWorker serves ping + OCR + exit over pipes and also exits automatically on idle timeout.
+    func testWorkerPipeRoundTripAndIdleExit() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("stw-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img = try image("ja_two_chars")
+        let rgbaURL = dir.appendingPathComponent("crop.rgba")
+        let dims = try ScreenTextWorker.writeRGBA(img, to: rgbaURL)
+        XCTAssertEqual(dims.width, img.width)
+        XCTAssertEqual(dims.height, img.height)
+        XCTAssertNotNil(ScreenTextWorker.readRGBA(url: rgbaURL, width: dims.width, height: dims.height, bytesPerRow: dims.bytesPerRow))
+
+        var toWorker: [Int32] = [0, 0]
+        var fromWorker: [Int32] = [0, 0]
+        XCTAssertEqual(Darwin.pipe(&toWorker), 0)
+        XCTAssertEqual(Darwin.pipe(&fromWorker), 0)
+        let done = expectation(description: "worker exits")
+        DispatchQueue.global(qos: .userInitiated).async {
+            ScreenTextWorker.serve(idleSeconds: 5, inFD: toWorker[0], outFD: fromWorker[1])
+            done.fulfill()
+        }
+        defer {
+            close(toWorker[0]); close(toWorker[1])
+            close(fromWorker[0]); close(fromWorker[1])
+        }
+
+        let enc = JSONEncoder(), dec = JSONDecoder()
+        func send(_ req: ScreenTextWorker.Request) throws -> ScreenTextWorker.Response {
+            var data = try enc.encode(req)
+            data.append(0x0A)
+            XCTAssertTrue(ScreenTextWorker.writeAll(toWorker[1], data))
+            let line = try XCTUnwrap(ScreenTextWorker.readLine(fromWorker[0], timeout: 15))
+            return try dec.decode(ScreenTextWorker.Response.self, from: line)
+        }
+
+        XCTAssertTrue(try send(.init(cmd: "ping")).ok)
+        let ocr = try send(.init(cmd: "ocr", path: rgbaURL.path, width: dims.width, height: dims.height,
+                                 bytesPerRow: dims.bytesPerRow, words: ["Blurt"]))
+        XCTAssertTrue(ocr.ok)
+        XCTAssertEqual(ocr.document?.text, "貼り")
+        XCTAssertTrue(try send(.init(cmd: "exit")).ok)
+        wait(for: [done], timeout: 5)
+
+        // Idle timeout exits without needing an exit command or EOF.
+        var idleIn: [Int32] = [0, 0]
+        var idleOut: [Int32] = [0, 0]
+        XCTAssertEqual(Darwin.pipe(&idleIn), 0)
+        XCTAssertEqual(Darwin.pipe(&idleOut), 0)
+        defer { close(idleIn[0]); close(idleIn[1]); close(idleOut[0]); close(idleOut[1]) }
+        let idleDone = expectation(description: "idle worker exits")
+        DispatchQueue.global(qos: .userInitiated).async {
+            ScreenTextWorker.serve(idleSeconds: 0.15, inFD: idleIn[0], outFD: idleOut[1])
+            idleDone.fulfill()
+        }
+        wait(for: [idleDone], timeout: 2)
+    }
+
+    /// Chunked readLine handles multi-chunk (> 16 KiB) lines, preserves back-to-back lines in its buffer, detects EOF
+    /// promptly, and readRGBA rejects overflowing dimensions.
+    func testWorkerChunkedReadLineAndGuards() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(Darwin.pipe(&fds), 0)
+        defer { close(fds[0]) }
+
+        let big = String(repeating: "a", count: 40_000)
+        let second = "{\"ok\":true}"
+        let combined = Data((big + "\n" + second + "\n").utf8)
+        let writer = DispatchQueue(label: "test.worker.writer")
+        writer.async {
+            _ = ScreenTextWorker.writeAll(fds[1], combined)
+            close(fds[1])
+        }
+
+        var buf = Data()
+        let line1 = try XCTUnwrap(ScreenTextWorker.readLine(fds[0], timeout: 5, buffer: &buf))
+        XCTAssertEqual(String(data: line1, encoding: .utf8), big)
+        let line2 = try XCTUnwrap(ScreenTextWorker.readLine(fds[0], timeout: 5, buffer: &buf))
+        XCTAssertEqual(String(data: line2, encoding: .utf8), second)
+        // Write end is closed: third read returns nil immediately (no 5 s wait).
+        let t0 = Date()
+        XCTAssertNil(ScreenTextWorker.readLine(fds[0], timeout: 5, buffer: &buf))
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 1.0)
+
+        // Overflowing dimensions must return nil safely rather than trap.
+        let dummy = FileManager.default.temporaryDirectory.appendingPathComponent("nonexistent-\(UUID().uuidString).rgba")
+        XCTAssertNil(ScreenTextWorker.readRGBA(url: dummy, width: Int.max, height: 1, bytesPerRow: 4))
+        XCTAssertNil(ScreenTextWorker.readRGBA(url: dummy, width: 1, height: Int.max, bytesPerRow: 8))
+    }
 }

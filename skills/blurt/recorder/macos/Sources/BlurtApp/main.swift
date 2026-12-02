@@ -39,16 +39,20 @@ for k in ProcessInfo.processInfo.environment.keys where k.hasPrefix("BLURT_TEST_
 // A build made for tests runs only in a home of its own: launched without BLURT_HOME (LaunchServices opening a scratch copy as the
 // blurt:// handler, a Finder double-click) it would share the user's ~/.blurt, index and hotkeys with their real Blurt (2026-11-21).
 #if BLURT_TEST_HOOKS
-if ProcessInfo.processInfo.environment["BLURT_HOME"] == nil, !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--speech") }) {
+if ProcessInfo.processInfo.environment["BLURT_HOME"] == nil,
+   !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--speech") || $0 == "--ocr-serve" }) {
     FileHandle.standardError.write(Data("blurt: a test build needs BLURT_HOME; not starting\n".utf8))
     exit(0)
 }
 #endif
 
-// macOS's speech recognition for transcribe.py's `apple` backend (Capture/AppleSpeech.swift): answers and exits.
+// Helper subprocess entry points that answer and exit without launching NSApplication:
+//  • --speech / --speech-status: macOS speech recognition for transcribe.py's `apple` backend
+//  • --ocr-serve: warm, idle-exiting Vision OCR helper so Espresso/ANE detector caches stay out of Blurt's main process
 switch CommandLine.arguments.dropFirst().first {
 case "--speech": AppleSpeech.runCLI(Array(CommandLine.arguments.dropFirst(2)))
 case "--speech-status": AppleSpeech.runCLI(["--status"] + Array(CommandLine.arguments.dropFirst(2)))
+case "--ocr-serve": ScreenTextWorker.runCLI(Array(CommandLine.arguments.dropFirst(2)))
 default: break
 }
 

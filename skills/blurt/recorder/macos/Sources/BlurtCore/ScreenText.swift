@@ -88,6 +88,23 @@ public enum ScreenText {
     /// `enlarge`: Vision reads the picture twice the size with a margin of its background (a selection of a few
     /// characters: on an 82 × 54 px crop of 「、貼り」 it read 「，貼」, enlarged 「、貼り」); boxes come back in the picture's own pixels.
     /// `languages`: the list Vision is given, the first one weighing most (the first reading's: Chinese and English).
+    /// Canonicalizes custom vocabulary terms for Vision's `customWords`: takes at most 200 unique non-empty terms and
+    /// sorts them lexicographically. Apple Vision caches a separate `VNCRImageReaderDetector` (~18 MB + Espresso nets)
+    /// per distinct `customWords` order/content; sorting stops hit-count re-ordering from leaking a new detector on
+    /// every capture.
+    public static func canonicalWords(_ words: [String]) -> [String] {
+        var seen = Set<String>()
+        var unique: [String] = []
+        unique.reserveCapacity(min(words.count, 200))
+        for w in words where !w.isEmpty {
+            if seen.insert(w).inserted {
+                unique.append(w)
+                if unique.count == 200 { break }
+            }
+        }
+        return unique.sorted()
+    }
+
     public static func read(_ image: CGImage, words: [String] = [], languages: [String] = ScreenText.firstLanguages,
                             detect: Bool = false, enlarge: Bool = false) throws -> [Piece] {
         let req = VNRecognizeTextRequest()
@@ -96,10 +113,13 @@ public enum ScreenText {
         req.automaticallyDetectsLanguage = detect
         let supported = (try? req.supportedRecognitionLanguages()) ?? []
         req.recognitionLanguages = languages.filter { supported.isEmpty || supported.contains($0) }
-        if !words.isEmpty { req.customWords = Array(words.prefix(200)) }
+        let canonical = canonicalWords(words)
+        if !canonical.isEmpty { req.customWords = canonical }
         let scale: CGFloat = enlarge ? 2 : 1, pad: CGFloat = enlarge ? 16 : 0
         let seen = enlarge ? (enlarged(image, scale: Int(scale), pad: Int(pad)) ?? image) : image
-        try VNImageRequestHandler(cgImage: seen).perform([req])
+        try autoreleasepool {
+            try VNImageRequestHandler(cgImage: seen).perform([req])
+        }
         let W = CGFloat(seen.width), H = CGFloat(seen.height)
         func px(_ r: CGRect) -> CGRect {
             CGRect(x: r.minX * W / scale - pad, y: (1 - r.maxY) * H / scale - pad, width: r.width * W / scale, height: r.height * H / scale)

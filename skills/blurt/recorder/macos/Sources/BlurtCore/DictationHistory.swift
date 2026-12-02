@@ -111,15 +111,30 @@ public struct DictationEntry: Identifiable, Hashable {
 
     public static let timingKeys = ["asr_ms", "polish_ms", "structure_ms", "translate_ms", "load_ms", "total_ms", "segments", "windows", "rehear_ms_all"]
 
-    static let iso: ISO8601DateFormatter = {
+    static func makeISOFormatter() -> ISO8601DateFormatter {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
         f.timeZone = .current
         return f
-    }()
+    }
+
+    private static let isoLock = NSLock()
+    private static let sharedISO: ISO8601DateFormatter = makeISOFormatter()
+
+    static func formatISO(_ date: Date) -> String {
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        return sharedISO.string(from: date)
+    }
+
+    static func parseISO(_ string: String) -> Date? {
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        return sharedISO.date(from: string)
+    }
 
     public var json: [String: Any] {
-        var o: [String: Any] = ["id": id, "t": DictationEntry.iso.string(from: time), "duration": (duration * 100).rounded() / 100,
+        var o: [String: Any] = ["id": id, "t": DictationEntry.formatISO(time), "duration": (duration * 100).rounded() / 100,
                                 "raw": raw, "text": text, "fell_back": fellBack, "insert": insert]
         o["app"] = app ?? NSNull()
         o["bundle"] = bundle ?? NSNull()
@@ -151,10 +166,10 @@ public struct DictationEntry: Identifiable, Hashable {
         return o
     }
 
-    init?(json o: [String: Any]) {
+    init?(json o: [String: Any], iso: ISO8601DateFormatter? = nil) {
         guard let id = o["id"] as? String, let raw = o["raw"] as? String else { return nil }
         self.id = id
-        time = (o["t"] as? String).flatMap { DictationEntry.iso.date(from: $0) } ?? Date(timeIntervalSince1970: 0)
+        time = (o["t"] as? String).flatMap { s in iso.map { $0.date(from: s) } ?? DictationEntry.parseISO(s) } ?? Date(timeIntervalSince1970: 0)
         app = o["app"] as? String
         bundle = o["bundle"] as? String
         duration = o["duration"] as? Double ?? 0
@@ -487,7 +502,25 @@ public final class DictationHistory {
 
     private let fixedURL: URL?
     private let lock = NSLock()
+    private let cacheLock = NSLock()
+    private var cache: (sig: FileSig, entries: [DictationEntry])?
     public init(url: URL? = nil) { fixedURL = url }
+
+    private struct FileSig: Equatable {
+        var path: String, inode: UInt64, size: Int64, mtime: Int64
+        init?(_ u: URL) {
+            var st = stat()
+            guard stat(u.path, &st) == 0 else { return nil }
+            path = u.path
+            inode = UInt64(st.st_ino)
+            size = Int64(st.st_size)
+            mtime = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
+        }
+    }
+
+    private func invalidateCache() {
+        cacheLock.lock(); cache = nil; cacheLock.unlock()
+    }
 
     public var url: URL { fixedURL ?? DictationHistory.dir.appendingPathComponent("history.jsonl") }
     public var audioDir: URL { url.deletingLastPathComponent().appendingPathComponent("audio") }
@@ -520,7 +553,7 @@ public final class DictationHistory {
     public func delete(_ ids: [String]) {
         guard !ids.isEmpty else { return }
         let gone = load().filter { ids.contains($0.id) }
-        appendLine(["op": "delete", "ids": ids, "t": DictationEntry.iso.string(from: Date())])
+        appendLine(["op": "delete", "ids": ids, "t": DictationEntry.formatISO(Date())])
         let fm = FileManager.default
         for e in gone {
             guard let a = e.audio else { continue }
@@ -567,14 +600,14 @@ public final class DictationHistory {
 
     public func markItem(_ id: String, item: String, uid: String) {
         if keepNothing { return }
-        appendLine(["op": "item", "id": id, "item": item, "uid": uid, "t": DictationEntry.iso.string(from: Date())])
+        appendLine(["op": "item", "id": id, "item": item, "uid": uid, "t": DictationEntry.formatISO(Date())])
     }
 
     /// The user corrected what was typed (the Dictation page): the entry keeps both, `text` and `corrected`. nil: the
     /// correction taken back (⌘Z) — the entry is as typed again.
     public func correct(_ id: String, text: String?) {
         if keepNothing { return }
-        appendLine(["op": "correct", "id": id, "text": text ?? NSNull(), "t": DictationEntry.iso.string(from: Date())])
+        appendLine(["op": "correct", "id": id, "text": text ?? NSNull(), "t": DictationEntry.formatISO(Date())])
     }
 
     /// Reformat-last (or its undo, or a list taken apart in the field): folded into the entry's `reformats`.
@@ -596,6 +629,7 @@ public final class DictationHistory {
                 try? fm.removeItem(at: audioDir.appendingPathComponent(n))
             }
             try? Data().write(to: url, options: .atomic)
+            invalidateCache()
         }
         NotificationCenter.default.post(name: DictationHistory.changed, object: self)
     }
@@ -608,6 +642,7 @@ public final class DictationHistory {
             guard fd >= 0 else { return }
             _ = d.withUnsafeBytes { write(fd, $0.baseAddress, d.count) }
             close(fd)
+            invalidateCache()
         }
     }
 
@@ -630,9 +665,23 @@ public final class DictationHistory {
 
     // MARK: reading
 
-    /// The entries, newest first, with the edits applied.
+    /// The entries, newest first, with the edits applied. Cached by file signature (one stat) so repeated reads
+    /// between writes allocate nothing and skip re-parsing `history.jsonl`.
     public func load() -> [DictationEntry] {
-        guard let d = try? Data(contentsOf: url) else { return [] }
+        let u = url
+        guard let sig = FileSig(u) else {
+            invalidateCache()
+            return []
+        }
+        cacheLock.lock()
+        if let c = cache, c.sig == sig {
+            cacheLock.unlock()
+            return c.entries
+        }
+        cacheLock.unlock()
+
+        guard let d = try? Data(contentsOf: u) else { return [] }
+        let iso = DictationEntry.makeISOFormatter()
         var order: [String] = []
         var byID: [String: DictationEntry] = [:]
         for line in d.split(separator: 0x0A) {
@@ -660,13 +709,18 @@ public final class DictationHistory {
             case "item":
                 if let i = o["id"] as? String, var e = byID[i] { e.item = o["item"] as? String; e.itemUID = o["uid"] as? String; byID[i] = e }
             default:
-                if let e = DictationEntry(json: o) {
+                if let e = DictationEntry(json: o, iso: iso) {
                     if byID[e.id] == nil { order.append(e.id) }
                     byID[e.id] = e
                 }
             }
         }
-        return order.compactMap { byID[$0] }.sorted { $0.time > $1.time }
+        let entries = order.compactMap { byID[$0] }.sorted { $0.time > $1.time }
+        cacheLock.lock()
+        // Only populate if the file did not change while we were parsing.
+        if FileSig(u) == sig { cache = (sig, entries) }
+        cacheLock.unlock()
+        return entries
     }
 
     /// Rewrites the file without entries older than `days` (and without the edit lines), removing their audio — and
@@ -709,6 +763,7 @@ public final class DictationHistory {
                 }
             }
             try? out.write(to: url, options: .atomic)
+            invalidateCache()
             return drop.count
         }
     }

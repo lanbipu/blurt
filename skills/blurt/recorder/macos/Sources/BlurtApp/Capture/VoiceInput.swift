@@ -249,8 +249,8 @@ final class VoiceInput {
         }
         v.onSpeech = { [weak self] in self?.heardSpeech = true }
         v.onFirstAudio = { [weak self, weak v] in if let v = v, self?.voice === v, DictationSound.start.play() { v.cueStarted() } }     // as dictation's
-        v.onEnd = { [weak self] e in
-            guard let self = self, self.voice === v else { return }
+        v.onEnd = { [weak self, weak v] e in
+            guard let self = self, let v = v, self.voice === v else { return }
             if e == .maxed { island.toast(Loc.t("capture.voice.maxed", table: "Capture", Island.clock(self.maxSeconds)), actionTitle: nil, action: nil) }
             self.finish(keep: e != .noSpeech, ended: true, via: e == .micLost ? "mic_lost" : "\(e)")
         }
@@ -258,8 +258,8 @@ final class VoiceInput {
         liveSession = live
         let st = streams ? VoiceNoteStream(id: "\(ShotBatch.name(k))-\(Int(Date().timeIntervalSince1970))",
                                            interim: VoiceInput.liveWords, rehear: rehears) : nil
-        st?.onLive = { [weak self] committed, pending in
-            if let self = self, self.stream === st { self.liveText = committed + pending }
+        st?.onLive = { [weak self, weak st] committed, pending in
+            if let self = self, let st = st, self.stream === st { self.liveText = committed + pending }
             LiveTranscript.shared.update(committed, pending: pending, session: live)
         }
         if let s = st { v.onSamples = { [weak s] x in s?.append(x) } }

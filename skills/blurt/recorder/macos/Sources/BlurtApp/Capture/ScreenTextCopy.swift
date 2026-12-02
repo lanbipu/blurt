@@ -87,6 +87,7 @@ final class ScreenTextCopy {
         ScreenTextCard.shared.close(why: "new_capture")
         ScreenTextOverlay.shared.close(why: "new_capture", notifyCancel: true)
         // the second pass on this Mac (or the translation's model): asked to warm up while the user drags
+        ScreenTextOCRWorker.shared.warm()
         if ScreenTextRefine.mode == .local {
             if ScreenTextRefine.installed == true { ScreenTextRefine.shared.warm() } else { ScreenTextRefine.refreshInstalled { if ScreenTextRefine.installed == true { ScreenTextRefine.shared.warm() } } }
         }
@@ -139,7 +140,7 @@ final class ScreenTextCopy {
             if inPlaceMode { island.dropToasts(key: Self.toastKey) }
             let preloadToken: Int? = inPlaceMode ? ScreenTextOverlay.shared.showLoading(frame: overlayRect, image: img) {} : nil
             DispatchQueue.global(qos: .userInitiated).async {
-                let r = try? ScreenText.document(in: img, words: words)
+                let r = try? ScreenTextOCRWorker.shared.document(in: img, words: words)
                 DispatchQueue.main.async {
                     guard self.captureSeq == seq else { return }
                     // User dismissed the loading frame during OCR (Esc / click outside / new capture): stop quietly.
@@ -345,6 +346,7 @@ final class ScreenTextCopy {
     /// so and offers Translate Again). In-place translations are closed cleanly and never written to history.
     func keepInterrupted() {
         ScreenTextOverlay.shared.close(why: "quit")
+        ScreenTextOCRWorker.shared.stop()
         inFlightTasks.values.forEach { $0.cancel() }
         inFlightTasks.removeAll()
         var keptCount = 0

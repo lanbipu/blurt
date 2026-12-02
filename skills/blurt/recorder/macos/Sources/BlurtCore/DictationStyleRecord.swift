@@ -28,7 +28,7 @@ public struct DictationReformatRecord: Hashable {
     }
 
     public var json: [String: Any] {
-        var o: [String: Any] = ["action": action, "from": from, "to": to, "replaced": replaced, "t": DictationEntry.iso.string(from: time)]
+        var o: [String: Any] = ["action": action, "from": from, "to": to, "replaced": replaced, "t": DictationEntry.formatISO(time)]
         if let t = text { o["text"] = t }
         if let b = before { o["before"] = b }
         return o
@@ -40,7 +40,7 @@ public struct DictationReformatRecord: Hashable {
         from = o["from"] as? String ?? ""
         to = o["to"] as? String ?? ""
         replaced = o["replaced"] as? Bool ?? false
-        time = (o["t"] as? String).flatMap { DictationEntry.iso.date(from: $0) } ?? Date(timeIntervalSince1970: 0)
+        time = (o["t"] as? String).flatMap { DictationEntry.parseISO($0) } ?? Date(timeIntervalSince1970: 0)
         text = o["text"] as? String
         before = o["before"] as? String
     }

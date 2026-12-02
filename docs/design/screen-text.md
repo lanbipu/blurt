@@ -240,6 +240,17 @@
   截图会发给那家服务，行下面写明。key 走 stdin，不进文件、参数和环境变量。
 - 超过 4 MP 或 3000 字（整屏）不做第二段：要几秒，不划算。
 
+### Vision 进程内存隔离（2026-12-02 实测）
+
+`blurt-recorder` 运行 19 小时后的 `heap` / `leaks` 抓取显示，主进程 568 MB 物理内存中有 **约 250–300 MB** 滞留在 `+[VNSession globalSession]` 下的 `VNDetectorCache`（13 个 `VNCRImageReaderDetector`、41 个 `Espresso::net`、41 条 `H11ANEServicesThread`）：
+
+- Apple Vision 对每次 `VNRecognizeTextRequest` 首次加载约 **+200 MB** 且没有公开 API 释放全局会话缓存；
+- `customWords` 的**顺序或内容**每变一次（听写命中次数改变 `DictationVocabulary.active()` 排序），Vision 都会新建一套检测器（实测每次 **+17–19 MB**、额外耗时 ~90 ms）。
+
+修复两层兜底：
+1. **`ScreenText.canonicalWords(_:)`**：去重并按字典序排序（上限 200 词），命中计数重排不再触发 Vision 缓存未命中（同词表连续调用耗时从 ~95 ms 降至 ~8 ms、增量 0 MB）。
+2. **隔离工作子进程（`blurt-recorder --ocr-serve`，`ScreenTextWorker` / `ScreenTextOCRWorker`）**：拖选光标出现时预拉起，原始 RGBA 经临时文件（0600）+ stdin/stdout JSON 管道交接；闲置 **5 分钟**、词表集合变更、收到 `MemoryPressure` 警告或主进程退出（stdin EOF）时子进程直接退出，将 Vision / Espresso / ANE 线程的 200–350 MB 100 % 归还系统；子进程不可用时透明回退进程内 `ScreenText.document`。
+
 ## 5. 复用与以后
 
 - 版面重建只用几何，`ScreenText.swift` 的逻辑与 Python 原型一致，Windows（`Windows.Media.Ocr`，系统自带、

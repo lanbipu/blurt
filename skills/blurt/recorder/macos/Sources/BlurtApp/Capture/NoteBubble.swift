@@ -471,8 +471,9 @@ final class NoteVoice {
 
     private func finish(_ e: End) {
         guard running else { return }
+        let end = onEnd
         stop(keep: e != .noSpeech)
-        onEnd?(e)
+        end?(e)
     }
 
     /// No buffer for `MicWatchdog.timeout` once audio had started (BlurtCore MicWatchdog): the microphone is gone.
@@ -518,6 +519,11 @@ final class NoteVoice {
             }
         }
         file = nil
+        onLevel = nil
+        onSpeech = nil
+        onEnd = nil
+        onSamples = nil
+        onFirstAudio = nil
         if !keep { try? FileManager.default.removeItem(at: url) }
     }
 }
@@ -1513,8 +1519,8 @@ final class NoteBubble: NSObject, NSTextFieldDelegate {
         // a fresh shot's words while they are said (the voice note's live text), in the field's place
         let st = mode == .listen && VoiceInput.shared.streams ? VoiceNoteStream(id: "note-\(ShotBatch.name(s.n))-\(Int(Date().timeIntervalSince1970))",
                                                    interim: VoiceInput.liveWords) : nil
-        st?.onLive = { [weak self] committed, pending in
-            guard let self = self, self.stream === st else { return }
+        st?.onLive = { [weak self, weak st] committed, pending in
+            guard let self = self, let st = st, self.stream === st else { return }
             self.heard = (committed, pending)
             self.refreshStatus()
             self.layout()
@@ -1527,8 +1533,8 @@ final class NoteBubble: NSObject, NSTextFieldDelegate {
             self?.fadePenHint(for: self?.shot, after: 0)
             self?.refreshStatus()
         }
-        v.onEnd = { [weak self] e in
-            guard let self = self, self.voice === v else { return }
+        v.onEnd = { [weak self, weak v] e in
+            guard let self = self, let v = v, self.voice === v else { return }
             self.voice = nil
             if e == .micLost && !self.speechStarted {
                 // nothing was said: the bubble stays and says so — the note can still be typed

@@ -104,13 +104,13 @@ extension Dictation {
         Loc.locale.localizedString(forIdentifier: t.rawValue) ?? t.endonym
     }
 
-    /// The polish server up for the key-up's translation: with the local model loaded when that is what translates;
-    /// without a local model it serves the cloud alone (polish.py never downloads one).
+    /// The polish server up for the key-up's translation: with the local model loaded only when the local engine is what
+    /// translates; when the cloud engine translates it starts lightweight without loading local weights.
     func warmTranslator() {
-        guard !WarmServer.running("polish-serve"), polishServer?.isRunning != true else { return }
-        if polishModel != nil { warmPolish(); return }
-        guard Dictation.translateCloud != nil else { return }
+        if translateEngine == .local, polishModel != nil { warmPolish(preloadLocal: true); return }
+        guard let cloud = Dictation.translateCloud, !WarmServer.running("polish-serve"), polishServer?.isRunning != true else { return }
         polishServer = WarmSpawn.start("polish.py", ["serve"], server: "polish-serve")
+        Self.warmCloudOncePolishUp(cloud: cloud)
     }
 
     /// What the stream needs at key-up to translate this take (nil: it isn't translated).

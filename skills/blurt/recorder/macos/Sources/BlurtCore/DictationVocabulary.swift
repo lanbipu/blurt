@@ -43,7 +43,7 @@ public struct VocabTerm: Equatable, Identifiable, Hashable {
 
     var json: [String: Any] {
         ["term": term, "sounds_like": soundsLike, "source": source.rawValue, "state": state.rawValue,
-         "added": DictationEntry.iso.string(from: added), "hits": hits, "seen": seen]
+         "added": DictationEntry.formatISO(added), "hits": hits, "seen": seen]
     }
 
     init?(json o: [String: Any]) {
@@ -52,7 +52,7 @@ public struct VocabTerm: Equatable, Identifiable, Hashable {
         soundsLike = (o["sounds_like"] as? [String]) ?? []
         source = Source(rawValue: o["source"] as? String ?? "") ?? .manual
         state = State(rawValue: o["state"] as? String ?? "") ?? .active
-        added = (o["added"] as? String).flatMap { DictationEntry.iso.date(from: $0) } ?? Date(timeIntervalSince1970: 0)
+        added = (o["added"] as? String).flatMap { DictationEntry.parseISO($0) } ?? Date(timeIntervalSince1970: 0)
         hits = o["hits"] as? Int ?? 0
         seen = o["seen"] as? Int ?? 0
     }

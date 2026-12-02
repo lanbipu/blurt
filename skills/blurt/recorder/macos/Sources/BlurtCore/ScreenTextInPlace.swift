@@ -56,7 +56,7 @@ public struct ScreenTextBilingualPair: Equatable {
 
 /// One column inside a multi-column row (a table cell, or one side of a key-value row).
 /// Coordinates are image pixels, top-left origin.
-public struct ScreenTextCell: Equatable {
+public struct ScreenTextCell: Equatable, Codable {
     public var text: String
     public var box: CGRect
 
@@ -71,7 +71,7 @@ public struct ScreenTextCell: Equatable {
 /// - list block: one list item (including its wrapped continuation rows)
 /// - table block: one table row (with per-column `cells`)
 /// - preformatted block: one visual line of code / terminal text
-public struct ScreenTextSegment: Equatable {
+public struct ScreenTextSegment: Equatable, Codable {
     public var text: String
     public var box: CGRect
     /// Typical line height of the visual rows in this segment (image pixels).
@@ -104,8 +104,8 @@ public struct ScreenTextSegment: Equatable {
 }
 
 /// One geometric block produced by `ScreenText.layoutDocument`, separated by `\n\n` in `ScreenTextDocument.text`.
-public struct ScreenTextBlock: Equatable {
-    public enum Kind: String, Equatable {
+public struct ScreenTextBlock: Equatable, Codable {
+    public enum Kind: String, Equatable, Codable {
         case paragraph
         case list
         case table
@@ -126,7 +126,7 @@ public struct ScreenTextBlock: Equatable {
 }
 
 /// Structured output of `ScreenText.layoutDocument`: its `.text` is guaranteed identical to `ScreenText.layout`.
-public struct ScreenTextDocument: Equatable {
+public struct ScreenTextDocument: Equatable, Codable {
     public var imageSize: CGSize
     public var text: String
     public var blocks: [ScreenTextBlock]

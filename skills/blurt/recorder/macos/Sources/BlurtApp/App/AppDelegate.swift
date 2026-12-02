@@ -552,6 +552,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         App.terminating = true
         guard resident else { return }
+        ScreenTextOCRWorker.shared.stop()
         stopOrganisers()
         MainActor.assumeIsolated { ModelDownloads.shared.atQuit() }   // the setup ends now; the next launch carries on
         Hotkeys.shared.unpublish()

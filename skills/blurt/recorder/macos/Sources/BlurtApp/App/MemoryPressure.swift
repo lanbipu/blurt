@@ -37,7 +37,8 @@ final class MemoryPressure {
             emit(["event": "memory_pressure", "level": critical ? "critical" : "warning", "ended": [], "kept": "take"])
             return []
         }
-        let ended = Self.servers.filter { WarmServer.running($0) && WarmServer.call($0, ["cmd": "exit"], timeout: 2) != nil }
+        var ended = Self.servers.filter { WarmServer.running($0) && WarmServer.call($0, ["cmd": "exit"], timeout: 2) != nil }
+        if ScreenTextOCRWorker.shared.stopIfIdle() { ended.append("ocr-serve") }
         emit(["event": "memory_pressure", "level": critical ? "critical" : "warning", "ended": ended])
         return ended
     }
