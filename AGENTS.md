@@ -11,3 +11,7 @@
 - **Design docs** in docs/design say why things are the way they are, with measurements. Read the one for the area you change, and update it.
 - **The phone ↔ computer wire** has three implementations kept in sync by `tests/remote-vectors/vectors.json`
   ([docs/design/remote-protocol.md](docs/design/remote-protocol.md)).
+- **Windows (`lanPC`) local build & deploy**: Sync changes via `ssh lanpc` to `C:\Users\lanPC\source\repos\blurt`, then run
+  `pnpm tauri build --no-bundle` in `apps\desktop` (never plain `cargo build --release`, which skips `custom-protocol` and leaves
+  out embedded `dist/`). Stop any running `blurt.exe`, back up the previous binary, and copy
+  `apps\desktop\src-tauri\target\release\blurt.exe` and `gen\skill\` into `C:\Users\lanPC\AppData\Local\Blurt\`.
