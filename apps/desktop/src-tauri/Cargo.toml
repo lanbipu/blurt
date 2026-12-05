@@ -49,6 +49,11 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 # Alt+Shift+T's direction (screen_text/direction.rs): the text's language identified first (a statistical model over
 # trigrams and scripts, not word lists), so the model is asked for one language
 whatlang = "0.18"
+# Native streaming/concurrent cloud translator for Alt+Shift+T (screen_text/fast_translate.rs); already in Cargo.lock
+# Uses rustls-no-provider + ring (no aws-lc-rs/cmake) and system-proxy for WinINET/Clash/HTTP(S)_PROXY compatibility.
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 # Dictation (src/dictation): the low-level keyboard hook, SendInput, the clipboard, PlaySound; the mic through WASAPI
@@ -85,7 +90,6 @@ drag = "2.1.1"
 # Dictation and capture (docs/design/linux-port.md): RemoteDesktop presses paste, ScreenCast records,
 # Screenshot snaps; the host app registers its id first so the dialogs say "Blurt".
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "global_shortcuts", "remote_desktop", "screencast", "screenshot"] }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # AT-SPI (which app and field a take goes into) over its own bus; already in the tree through ashpd
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }

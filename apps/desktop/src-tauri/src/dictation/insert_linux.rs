@@ -530,6 +530,7 @@ pub struct Field {
     pub sel_start: usize,
     pub sel_len: usize,
     pub cursor_known: bool,
+    pub truncated_tail: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -581,6 +582,11 @@ async fn read_field(f: Focus) -> Option<Field> {
     let t = "org.a11y.atspi.Text";
     let count = prop_i32(&conn, &f.bus, &f.path, t, "CharacterCount").await?;
     if count > FIELD_MAX {
+        if f.role == ROLE_TERMINAL {
+            let start = (count - 6000).max(0);
+            let text: String = call(&conn, &f.bus, &f.path, t, "GetText", &(start, count)).await?;
+            return Some(Field { sel_start: u16_of(&text, usize::MAX), text, sel_len: 0, cursor_known: false, truncated_tail: true });
+        }
         return None;
     }
     let caret = prop_i32(&conn, &f.bus, &f.path, t, "CaretOffset").await.unwrap_or(-1);
@@ -592,12 +598,12 @@ async fn read_field(f: Focus) -> Option<Field> {
         (caret, caret)
     };
     if s < 0 {
-        return Some(Field { sel_start: u16_of(&text, usize::MAX), text, sel_len: 0, cursor_known: false });
+        return Some(Field { sel_start: u16_of(&text, usize::MAX), text, sel_len: 0, cursor_known: false, truncated_tail: false });
     }
     let (a, b) = (s.min(e).max(0) as usize, s.max(e).max(0) as usize);
     let start = u16_of(&text, a);
     let len = u16_of(&text, b) - start;
-    Some(Field { text, sel_start: start, sel_len: len, cursor_known: true })
+    Some(Field { text, sel_start: start, sel_len: len, cursor_known: true, truncated_tail: false })
 }
 
 /// Selects `len` UTF-16 units at `start` in the focused field, if they read `expect`.
@@ -607,6 +613,9 @@ pub fn select_range(start: usize, len: usize, expect: &str) -> bool {
     block(Duration::from_millis(900), async move {
         let conn = A11Y.get()?.clone();
         let fd = read_field(f.clone()).await?;
+        if fd.truncated_tail {
+            return Some(false);
+        }
         let a = chars_of(&fd.text, start);
         let b = chars_of(&fd.text, start + len);
         let have: String = fd.text.chars().skip(a).take(b - a).collect();
@@ -624,7 +633,7 @@ pub fn select_range(start: usize, len: usize, expect: &str) -> bool {
 }
 
 pub fn field_text() -> Option<String> {
-    focus_read(true)?.field.map(|f| f.text)
+    focus_read(true)?.field.filter(|f| !f.truncated_tail).map(|f| f.text)
 }
 
 /// The title of the window holding the focus: the nearest frame / dialog above the focused object.

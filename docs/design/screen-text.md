@@ -258,8 +258,13 @@
   （云端不需要 MLX；本机模型换 ONNX / llama.cpp 版即可）。
 - 和其他模型的关系：常驻、退出、下载、镜像都走润色模型那一套（`WarmSpawn`、`serve_exit_reason`、`ModelDownloads`）；
   云端用的是同一份配置。Gemma 4 E2B 虽然已在本机但不适合 OCR（见上表），没有强行复用。
-- 待做：Windows / Linux 第一段；在 8 GB / 16 GB 的 M1、M2 上实测第二段；`○` 空心圆项目符号的嵌套层级；
-  终端里恰好写满一行的软换行（`....F.` 被并到上一行）。
+- **Windows / Linux 原位覆盖翻译与原生流式云翻译（2026-12-04 移植自 Mac）**：
+  - 设置：`record.screen_text.translate.display`（缺省 `"copy"`，可选 `"in_place"`），在「设置 → 取字与翻译」显示「翻译后」（复制到剪贴板 / 在原文上显示），修改目标语言时保留 sibling 键。
+  - 结构化几何与 4 级对齐：`screen_text/rules.rs` 提供 `layout_document` / `compose_document`（`ScreenTextDocument` → 块 / 段 / 表格单元格，`.text` 与原 `layout()` 完全一致）；`screen_text/in_place.rs` 实现 4 级对齐、`compute_available_boxes`、表格竖/横分割线像素扫描、BGRA8 直接取色 + 彩色按钮白字保极性 + WCAG 2.1 ≥ 4.5 对比度二分、以及按行/按句交错双语对照 `bilingual_pairs` 与 `dominant_surface`。
+  - 原生 Rust 流式并发翻译：`screen_text/fast_translate.rs` 通过共享 `reqwest`（rustls）连接池直连 OpenAI 兼容与 Anthropic SSE 接口，拖选开始即预热 TLS，按 provider 关思考（含 HTTP 400 自动回退无思考参数并缓存）、剥离 `<think>`、多块最多 4 路并发流式更新；复制模式同样优先走原生直连。
+  - 无闪烁交接与隔离契约：`crates/blurt-capture/src/overlay.rs` 新增 `Kind::Translate`（监控器级非激活点击穿透浮层，`HIT_RECTS` 60 Hz 命中检测 + 500 ms 显示器变化监测）；拖选 `hold: true` 保持选框直到 `translate.html` 载入裁剪 BMP 并发出 `blurt://ready` 后销毁 picker（1.5 s 安全兜底）。严格隔离：不自动写剪贴板、不自动粘贴、不写历史、不自动消失；仅在点「复制译文」时复制且不关闭浮层。
+  - 交互与热键协调：`web/apps/overlays/translate.html` + `translate.ts` + `translatecore.ts` 实现两遍渲染（Pass 1 安全擦除矩形 + Pass 2 四阶段字号排版拟合）、`StripDock` 五候选定位浮动操作栏（译文 / 原文 / 对比 / 复制译文 / 关闭）、逐行/逐句对照滚动与底部淡出。Windows 下 `keys_win.rs` 吞掉普通 `Esc` 关闭浮层（听写/语音备注进行中让位于听写取消）、单按左右 `Alt` 临时查看原文（不触发听写、有组合键如 `Alt+Tab` 立刻取消、松开加 `VK_MASK` 防菜单栏），并配 `WH_MOUSE_LL` 外部点击关闭（不吞点击）；Linux `evdev` 模式只读监听 `Esc`（仍会透传给前台应用）和单按 `Alt` 临时查看（暂不支持外部点击关闭），`portal` 模式（无 `evdev`）退回临时 `Escape` 快捷键并在加载提示胶囊上显示可点取消按钮、隐藏按住 Alt 查看提示。
+  - 内存：`flow.rs` 取消选区时立即释放 `STILL` 位图；`screen_ocr.py` 传入 `--idle 300`（5 分钟闲置退出）；退出应用时先关闭翻译浮层并调用 `dictation::server::stop_all()`。
 
 ## 6. 测试
 

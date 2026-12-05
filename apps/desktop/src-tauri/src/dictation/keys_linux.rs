@@ -41,6 +41,52 @@ static MODE: Mutex<&'static str> = Mutex::new("portal");
 static HELD: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static PORTAL_DOWN: AtomicBool = AtomicBool::new(false);
 
+/// Key events routed to the in-place translation overlay (Esc dismiss, bare Alt hold-to-peek).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayKey {
+    Peek(bool),
+    Escape,
+}
+
+pub static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub static OVERLAY_PEEK_READY: AtomicBool = AtomicBool::new(false);
+
+static OVERLAY_TX: Mutex<Option<Sender<OverlayKey>>> = Mutex::new(None);
+#[derive(Default)]
+struct OverlayPeekState {
+    alt_vk: Option<u32>,
+    peeking: bool,
+    suppress_until_all_up: bool,
+}
+static OVERLAY_PEEK: Mutex<OverlayPeekState> = Mutex::new(OverlayPeekState {
+    alt_vk: None,
+    peeking: false,
+    suppress_until_all_up: false,
+});
+
+pub fn set_overlay_tx(tx: Option<Sender<OverlayKey>>) {
+    if let Ok(mut g) = OVERLAY_TX.lock() {
+        *g = tx;
+    }
+    if let Ok(mut st) = OVERLAY_PEEK.lock() {
+        st.peeking = false;
+        if !held(VK_LMENU as i32) && !held(VK_RMENU as i32) {
+            st.alt_vk = None;
+            st.suppress_until_all_up = false;
+        }
+    }
+}
+
+fn emit_overlay(ev: OverlayKey) {
+    if let Ok(g) = OVERLAY_TX.lock() {
+        if let Some(tx) = g.as_ref() {
+            let _ = tx.send(ev);
+        }
+    }
+}
+
+const VK_ESC: u32 = 0x1B;
+const VK_LMENU: u32 = 0xA4;
 const VK_RMENU: u32 = 0xA5;
 
 fn base() -> Instant {
@@ -219,12 +265,91 @@ fn read_device(mut f: File) {
                 continue; // EV_KEY only, no auto-repeat
             }
             let down = value == 1;
+            let vk = to_vk(code);
+            let is_alt = vk == VK_LMENU || vk == VK_RMENU;
+            let other_alt_held = is_alt && held(if vk == VK_LMENU { VK_RMENU } else { VK_LMENU } as i32);
             set_held(code, down);
+            let dictation_active = ESC_DICTATION.load(SeqCst) || ESC_TAKEN.load(SeqCst);
+            let overlay_active = OVERLAY_ACTIVE.load(SeqCst);
+            if !dictation_active
+                && overlay_active
+                && vk == VK_ESC
+                && down
+                && !held(0x11)
+                && !held(0x10)
+                && !held(0x12)
+                && !held(0x5B)
+                && !held(0x5C)
+            {
+                emit_overlay(OverlayKey::Escape);
+                continue;
+            }
+            let peek_live = overlay_active && OVERLAY_PEEK_READY.load(SeqCst);
+            let mut suppress_dictation = false;
+            let mut send_peek: Option<bool> = None;
+            if let Ok(mut st) = OVERLAY_PEEK.lock() {
+                let tracking = st.alt_vk.is_some() || st.suppress_until_all_up;
+                if tracking || (!dictation_active && peek_live) {
+                    if is_alt && down {
+                        if st.alt_vk == Some(vk) || st.suppress_until_all_up {
+                            suppress_dictation = true;
+                        } else if st.alt_vk.is_some() {
+                            st.suppress_until_all_up = true;
+                            if st.peeking {
+                                st.peeking = false;
+                                send_peek = Some(false);
+                            }
+                            suppress_dictation = true;
+                        } else if !other_alt_held
+                            && !dictation_active
+                            && peek_live
+                            && !held(0x11)
+                            && !held(0x10)
+                            && !held(0x5B)
+                            && !held(0x5C)
+                        {
+                            st.alt_vk = Some(vk);
+                            st.peeking = true;
+                            send_peek = Some(true);
+                            suppress_dictation = true;
+                        }
+                    } else if is_alt && !down {
+                        if st.alt_vk == Some(vk) {
+                            let was = st.peeking;
+                            st.alt_vk = None;
+                            st.peeking = false;
+                            if was {
+                                send_peek = Some(false);
+                            }
+                            suppress_dictation = true;
+                        } else if st.suppress_until_all_up {
+                            suppress_dictation = true;
+                        }
+                        if !held(VK_LMENU as i32) && !held(VK_RMENU as i32) {
+                            st.suppress_until_all_up = false;
+                        }
+                    } else if !is_alt && down && st.alt_vk.is_some() {
+                        if st.peeking {
+                            st.peeking = false;
+                            send_peek = Some(false);
+                        }
+                    }
+                }
+            }
+            if let Some(on) = send_peek {
+                emit_overlay(OverlayKey::Peek(on));
+                if on {
+                    super::insert_linux::mask_alt();
+                }
+            }
+            if suppress_dictation {
+                continue;
+            }
             // right Alt, and left Alt (56) when either one is the dictation key
             if down && (code == 100 || (code == 56 && EITHER_ALT.load(SeqCst))) {
                 super::insert_linux::mask_alt();
             }
-            send(to_vk(code), down);
+            send(vk, down);
         }
     }
 }

@@ -541,10 +541,10 @@
 "settings.screen_text.section.copy" = "Copy (⌥C)";
 "settings.screen_text.section.translate" = "Translate (⌥T)";
 "settings.screen_text.translate" = "⌥T translates into";
-"settings.screen_text.display" = "Show translation";
-"settings.screen_text.display.detail" = "In place shows the translation over the selected area without changing the clipboard or saving history.";
-"settings.screen_text.display.copy" = "Copy translation";
-"settings.screen_text.display.in_place" = "In place";
+"settings.screen_text.display" = "After translating";
+"settings.screen_text.display.detail" = "“Show over original” doesn’t change the clipboard or add the translation to history.";
+"settings.screen_text.display.copy" = "Copy to clipboard";
+"settings.screen_text.display.in_place" = "Show over original";
 "settings.screen_text.engine" = "Translation engine";
 "settings.screen_text.engine.model" = "Model";
 "settings.screen_text.engine.apple" = "Apple Translation";
@@ -556,7 +556,7 @@
 "settings.screen_text.engine.download" = "Download Pack";
 "settings.kw.screentext.refine" = "OCR, accuracy, recognition, PaddleOCR, misread, symbols";
 "settings.kw.screentext.translate" = "translate, translation, language, target, auto, screen, option T";
-"settings.kw.screentext.translate_display" = "in place, overlay, replace, clipboard, copy translation, esc, translate, option T";
+"settings.kw.screentext.translate_display" = "after translating, show over original, copy to clipboard, in place, overlay, replace, clipboard, copy translation, esc, translate, option T";
 "settings.kw.screentext.translate_engine" = "engine, speed, fast, apple, system, offline, streaming, model, translate";
 
 /* Start now: macOS's own speech recognition, the one cloud key, local models as an upgrade (docs/design/first-minute-speech.md) */

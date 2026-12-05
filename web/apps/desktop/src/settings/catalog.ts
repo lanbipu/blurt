@@ -204,6 +204,7 @@ export const ENTRIES: Entry[] = (() => {
     row('screentext.allow', 'screentext.copy', 'screentext.allow', { detail: 'screentext.allow.detail' }),
     row('screentext.precise', 'screentext.copy', 'screentext.precise', { detail: 'screentext.precise.detail' }),
     row('screentext.translate', 'screentext.translation', 'settings.screen_text.translate'),
+    row('screentext.display', 'screentext.translation', 'settings.screen_text.display', { detail: 'settings.screen_text.display.detail' }),
     row('screentext.translate_model', 'screentext.translation', 'models.uses.translate'),
     // how long the history keeps what was read (record.screen_text.history_days) in a popup in sight; then what is
     // kept, Open History…, Clear History…

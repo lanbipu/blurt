@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ScreenTextEntry } from './api';
-import { byDay, click, copied, keepLine, matches, NONE, step } from './screentext';
+import { byDay, click, copied, keepLine, matches, nextScreenTextTranslate, NONE, step } from './screentext';
 
 const e = (id: string, time: number, text: string, more: Partial<ScreenTextEntry> = {}): ScreenTextEntry => ({ id, time, translated: false, text, ...more });
 
@@ -59,5 +59,16 @@ describe('the Text & Translation page', () => {
     expect(keepLine(0, 5, t)).toBe('home.screen_text.summary.off');
     expect(keepLine(-1, 5, t)).toBe('home.screen_text.summary.forever{"n":5}');
     expect(keepLine(7, 5, t)).toBe('home.screen_text.summary{"n":5,"a":"home.screen_text.days{\\"n\\":7}"}');
+  });
+
+  it('display mode setting preserves target and omits default copy mode', () => {
+    const step1 = nextScreenTextTranslate(undefined, { display: 'in_place' });
+    expect(step1).toEqual({ cloud: true, display: 'in_place' });
+    const step2 = nextScreenTextTranslate(step1, { target: 'en' });
+    expect(step2).toEqual({ cloud: true, display: 'in_place', target: 'en' });
+    const step3 = nextScreenTextTranslate(step2, { target: 'auto' });
+    expect(step3).toEqual({ cloud: true, display: 'in_place' });
+    const step4 = nextScreenTextTranslate(step3, { display: 'copy' });
+    expect(step4).toEqual({ cloud: true });
   });
 });

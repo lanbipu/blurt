@@ -28,6 +28,7 @@ const asked = params.get('purpose');
 const purpose = asked === 'screenshot' || asked === 'text' || asked === 'translate' ? asked : 'record';
 const textMode = purpose === 'text' || purpose === 'translate';
 const snapMode = purpose !== 'record';
+const holdOnPick = params.get('hold') === '1';
 const last = parseRect(params.get('last'));
 /** the visible windows under this one, top first (Windows: Rust lists them); absent: no window picking (Linux) */
 const wins: CssRect[] | null = (() => {
@@ -204,9 +205,10 @@ function render() {
 function finish(r: CssRect | null) {
   if (done) return;
   done = true;
-  // a snap is being taken: only the dim (and the line) until the stage takes over
-  if (r && snapMode && !textMode) {
+  // a snap or in-place translation is being taken: keep the frame visible until the next overlay takes over
+  if (r && (holdOnPick || (snapMode && !textMode))) {
     frozen = true;
+    loupe.hidden = true;
     render();
   }
   void host.emit(EV.picked, { rect: r });

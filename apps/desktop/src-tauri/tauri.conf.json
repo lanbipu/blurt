@@ -28,7 +28,8 @@
         "minWidth": 960,
         "minHeight": 520,
         "center": true,
-        "dragDropEnabled": false
+        "dragDropEnabled": false,
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --no-proxy-server"
       }
     ],
     "security": {

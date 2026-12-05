@@ -77,3 +77,20 @@ export function keepLine(days: number, count: number, t: (k: string, p?: Record<
   if (days < 0) return t('home.screen_text.summary.forever', { n: count });
   return t('home.screen_text.summary', { n: count, a: t('home.screen_text.days', { n: days }) });
 }
+
+/** Builds the next `record.screen_text.translate` object without clobbering sibling keys (`target`, `display`, etc.). */
+export function nextScreenTextTranslate(
+  cur: Record<string, unknown> | undefined,
+  patch: { target?: string; display?: 'copy' | 'in_place' },
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...(cur ?? {}), cloud: (cur?.cloud as boolean | undefined) ?? true };
+  if ('target' in patch) {
+    if (!patch.target || patch.target === 'auto') delete next.target;
+    else next.target = patch.target;
+  }
+  if ('display' in patch) {
+    if (patch.display === 'in_place') next.display = 'in_place';
+    else delete next.display;
+  }
+  return next;
+}

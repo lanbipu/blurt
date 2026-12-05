@@ -15,7 +15,8 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
@@ -26,6 +27,43 @@ type R<T> = Result<T, String>;
 
 /// the history was pruned in this run
 static PRUNED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileSig {
+    len: u64,
+    mtime: Option<SystemTime>,
+    inode: Option<u64>,
+}
+
+impl FileSig {
+    fn of(path: &std::path::Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            Some(meta.ino())
+        };
+        #[cfg(not(unix))]
+        let inode = None;
+        Some(Self { len: meta.len(), mtime: meta.modified().ok(), inode })
+    }
+}
+
+struct EntriesCache {
+    path: PathBuf,
+    sig: FileSig,
+    entries: Vec<Value>,
+}
+
+/// File-signature cache for `history.jsonl` (the Mac's DictationHistory.load cache, edb8d542): avoids re-reading and
+/// JSON-parsing the entire file on every tray hover / app event.
+static ENTRIES_CACHE: Mutex<Option<EntriesCache>> = Mutex::new(None);
+
+pub fn invalidate_cache() {
+    if let Ok(mut g) = ENTRIES_CACHE.lock() {
+        *g = None;
+    }
+}
 
 fn dir() -> PathBuf {
     paths::blurt_home().join("dictation")
@@ -48,6 +86,7 @@ pub fn append_line(row: &Value) {
     {
         let _ = writeln!(f, "{row}");
     }
+    invalidate_cache();
 }
 
 /// The reason a take the user cancelled (Esc) is kept under (engine.rs `cancel`): meant, so it is offered only on the
@@ -94,7 +133,61 @@ pub fn entries_in(raw: &str) -> Vec<Value> {
 }
 
 fn entries() -> Vec<Value> {
-    std::fs::read_to_string(dir().join("history.jsonl")).map(|r| entries_in(&r)).unwrap_or_default()
+    let path = dir().join("history.jsonl");
+    let Some(sig) = FileSig::of(&path) else {
+        invalidate_cache();
+        return vec![];
+    };
+    if let Ok(g) = ENTRIES_CACHE.lock() {
+        if let Some(c) = g.as_ref() {
+            if c.path == path && c.sig == sig {
+                return c.entries.clone();
+            }
+        }
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        // Never pin a transient read/sharing violation as an empty cached history.
+        return vec![];
+    };
+    let parsed = entries_in(&raw);
+    if let Ok(mut g) = ENTRIES_CACHE.lock() {
+        // Only populate cache if the file did not change while we were reading/parsing (matches Mac edb8d542).
+        if FileSig::of(&path) == Some(sig) {
+            *g = Some(EntriesCache { path, sig, entries: parsed.clone() });
+        }
+    }
+    parsed
+}
+
+/// The last few dictations typed into the same app in the last half hour (the Mac's DictationCloud.recent), oldest
+/// first: gives cloud polish topic/pronoun/terminology continuity.
+pub fn recent(exe: &str, now: chrono::DateTime<chrono::Local>) -> Vec<String> {
+    if exe.is_empty() {
+        return vec![];
+    }
+    let stem = super::apps::stem(exe).to_ascii_lowercase();
+    let since = now - chrono::Duration::minutes(30);
+    let mut mine: Vec<(chrono::DateTime<chrono::FixedOffset>, String)> = entries()
+        .into_iter()
+        .filter_map(|e| {
+            let app_match = e["bundle"]
+                .as_str()
+                .or(e["app"].as_str())
+                .is_some_and(|a| super::apps::stem(a).eq_ignore_ascii_case(&stem));
+            if !app_match {
+                return None;
+            }
+            let ts = e["t"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())?;
+            if ts < since || ts >= now {
+                return None;
+            }
+            let txt = final_text(&e)?;
+            Some((ts, txt))
+        })
+        .collect();
+    mine.sort_by_key(|(ts, _)| *ts);
+    let keep = mine.len().saturating_sub(3);
+    mine.into_iter().skip(keep).map(|(_, t)| t).collect()
 }
 
 /// The text as it went out: the user's correction, else the text typed (polished, heard).
@@ -210,6 +303,7 @@ pub fn dictation_history(app: AppHandle) -> R<Value> {
     let runner = app.state::<AppState>().runner();
     if !PRUNED.swap(true, Ordering::SeqCst) {
         let _ = run(&runner, &["prune"], None);
+        invalidate_cache();
     }
     let v = run(&runner, &["list"], None)?;
     let _ = app
@@ -235,7 +329,7 @@ pub fn dictation_history(app: AppHandle) -> R<Value> {
 #[tauri::command(async)]
 pub fn dictation_history_edit(app: AppHandle, edit: Value) -> R<Value> {
     let runner = app.state::<AppState>().runner();
-    match edit["op"].as_str() {
+    let res = match edit["op"].as_str() {
         Some("delete") => {
             let ids: Vec<&str> = edit["ids"]
                 .as_array()
@@ -267,7 +361,9 @@ pub fn dictation_history_edit(app: AppHandle, edit: Value) -> R<Value> {
         }
         Some("clear") => run(&runner, &["clear"], None),
         other => Err(format!("unknown history edit {other:?}")),
-    }
+    };
+    invalidate_cache();
+    res
 }
 
 /// Turn into Item: `dictation.py item ID --project <the current project, else Unassigned> --lang`.
@@ -287,7 +383,9 @@ pub fn dictation_history_item(
     if let Some(l) = &lang {
         args.extend(["--lang", l.as_str()]);
     }
-    run(&runner, &args, None)
+    let res = run(&runner, &args, None);
+    invalidate_cache();
+    res
 }
 
 /// The take as it should read after Retry (`heard`: raw, text, polished, model, fell_back, reason, timings): heard
@@ -297,6 +395,9 @@ fn retried(old: &Value, heard: &Value) -> Value {
     let mut e = as_stored(old.clone());
     if let (Some(o), Some(h)) = (e.as_object_mut(), heard.as_object()) {
         o.remove("corrected"); // a correction of the text that was there before
+        for stale in ["terms_applied", "repaired", "unspoken", "structure_ms", "cloud", "polish_path", "cloud_error"] {
+            o.remove(stale);
+        }
         for (k, v) in h {
             o.insert(k.clone(), v.clone());
         }
@@ -336,12 +437,29 @@ fn retry(app: &AppHandle, id: &str) -> R<Value> {
     let asr_ms = t0.elapsed().as_millis() as u64;
     let structured = old["style"].as_str() == Some("structured");
     let p = super::engine::polish_text(&runner, &raw, old["app"].as_str().map(String::from), structured, false);
-    let e = retried(
-        &old,
-        &json!({"raw": raw, "text": p.text, "polished": p.polished, "model": p.model, "fell_back": p.fell_back,
-                "reason": p.reason, "asr_ms": asr_ms, "polish_ms": p.ms}),
-    );
+    let mut heard = json!({
+        "raw": raw, "text": p.text, "polished": p.polished, "model": p.model, "fell_back": p.fell_back,
+        "reason": p.reason, "asr_ms": asr_ms, "polish_ms": p.ms, "polish_path": p.polish_path,
+        "cloud_error": p.cloud_error,
+    });
+    if !p.terms_applied.is_empty() {
+        heard["terms_applied"] = json!(p.terms_applied);
+    }
+    if !p.repaired.is_empty() {
+        heard["repaired"] = json!(p.repaired);
+    }
+    if !p.unspoken.is_empty() {
+        heard["unspoken"] = json!(p.unspoken);
+    }
+    if let Some(sms) = p.structure_ms {
+        heard["structure_ms"] = json!(sms);
+    }
+    if let Some(ct) = p.cloud_json() {
+        heard["cloud"] = ct;
+    }
+    let e = retried(&old, &heard);
     run(&runner, &["restore"], Some(&json!({ "entries": [e.clone()] })))?;
+    invalidate_cache();
     let _ = app.clipboard().write_text(e["text"].as_str().unwrap_or("").to_string());
     changed(app); // the tray's Retry row, Home's row
     Ok(json!({"ok": true, "entry": with_audio_path(e)}))

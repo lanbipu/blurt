@@ -24,10 +24,11 @@
 //!
 //! The one call the app makes: [`compose`].
 
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 /// A box in pixels, top-left origin (Vision's normalized bottom-left boxes are converted before they get here).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -103,6 +104,69 @@ pub struct Piece {
 pub struct Composed {
     pub text: String,
     pub line_count: usize,
+}
+
+/// One column inside a multi-column row (a table cell or one side of a key-value row), in image pixels (top-left origin).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScreenTextCell {
+    pub text: String,
+    pub r#box: Rect,
+}
+
+/// One logical line inside a `ScreenTextBlock`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScreenTextSegment {
+    pub text: String,
+    pub r#box: Rect,
+    pub line_height: f64,
+    pub first_line_indent: f64,
+    pub hanging_indent: f64,
+    pub synthetic_indent_spaces: usize,
+    pub monospaced: bool,
+    pub cells: Vec<ScreenTextCell>,
+    pub row_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockKind {
+    Paragraph,
+    List,
+    Table,
+    Preformatted,
+}
+
+/// One geometric block produced by `layout_document`, separated by `\n\n` in `ScreenTextDocument.text`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScreenTextBlock {
+    pub kind: BlockKind,
+    pub r#box: Rect,
+    pub segments: Vec<ScreenTextSegment>,
+}
+
+impl ScreenTextBlock {
+    pub fn text(&self) -> String {
+        self.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// Structured output of `layout_document`: its `.text` is guaranteed identical to `compose(...).text`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScreenTextDocument {
+    pub image_w: f64,
+    pub image_h: f64,
+    pub text: String,
+    pub blocks: Vec<ScreenTextBlock>,
+}
+
+impl ScreenTextDocument {
+    pub fn union_box(&self) -> Rect {
+        self.blocks
+            .iter()
+            .map(|b| b.r#box)
+            .reduce(|a, b| a.union(&b))
+            .unwrap_or_default()
+    }
 }
 
 /// The picture's pixels as grey levels, for the edge tests (which pixels are ink, which are the background). The
@@ -197,10 +261,16 @@ fn over_white(v: u8, a: u8) -> u8 {
 /// The text in the area the user drew: `lines` as `Windows.Media.Ocr` read them (pixels of `ink`, top-left origin),
 /// `ink` the captured picture of that area.
 pub fn compose(lines: &[Line], ink: &Gray) -> Composed {
+    let doc = compose_document(lines, ink);
+    let line_count = doc.text.split('\n').filter(|l| !l.is_empty()).count();
+    Composed { text: doc.text, line_count }
+}
+
+/// Structured document variant of [`compose`]: guarantees `doc.text == compose(lines, ink).text` while retaining block,
+/// segment, and table-cell bounding boxes for in-place translation rendering.
+pub fn compose_document(lines: &[Line], ink: &Gray) -> ScreenTextDocument {
     let ps: Vec<Piece> = lines.iter().flat_map(pieces).collect();
-    let text = layout(&ps, ink);
-    let line_count = text.split('\n').filter(|l| !l.is_empty()).count();
-    Composed { text, line_count }
+    layout_document(&ps, ink)
 }
 
 // MARK: - Windows words → the Mac's pieces
@@ -317,7 +387,7 @@ pub fn pieces(line: &Line) -> Vec<Piece> {
 
 // MARK: - Layout (ScreenText.swift)
 
-fn is_cjk(c: char) -> bool {
+pub(crate) fn is_cjk(c: char) -> bool {
     let v = c as u32;
     (0x2E80..=0x9FFF).contains(&v)
         || (0xFF00..=0xFFEF).contains(&v)
@@ -385,7 +455,7 @@ const BULLET_MARKS: &str = "•◦○◎。·▪■●◆◇►▸✓✔☐☑*�
 
 /// "- rest" for a lone symbol and a space at the start, "N. rest" for a number or letter with . ) 、 (its space put
 /// back); None when the row starts with neither. The bool is true for a bullet.
-fn marker(s: &str) -> Option<(String, bool)> {
+pub(crate) fn marker(s: &str) -> Option<(String, bool)> {
     let a: Vec<char> = s.chars().collect();
     if a.len() >= 3 && BULLET_MARKS.contains(a[0]) && a[1] == ' ' {
         return Some((format!("- {}", trim_hspace(&a[2..])), true));
@@ -429,11 +499,15 @@ struct Row {
     h: f64,
     bullet: bool,
     numbered: bool,
+    cells: Vec<ScreenTextCell>,
 }
 
 impl Row {
     fn center(&self) -> f64 {
         (self.top + self.bottom) / 2.0
+    }
+    fn rect(&self) -> Rect {
+        Rect::new(self.x, self.top, (self.right - self.x).max(0.0), (self.bottom - self.top).max(0.0))
     }
 }
 
@@ -480,9 +554,15 @@ fn sorted(mut v: Vec<f64>) -> Vec<f64> {
 
 /// The Mac's layout: pieces (pixels of `ink`) → the text.
 pub fn layout(input: &[Piece], ink: &Gray) -> String {
+    layout_document(input, ink).text
+}
+
+/// Structured port of the Mac's `ScreenText.layoutDocument(_:_:)`: produces both the exact copied text and the
+/// geometric blocks/segments/cells for in-place translation rendering.
+pub fn layout_document(input: &[Piece], ink: &Gray) -> ScreenTextDocument {
     let (w_px, h_px) = (ink.width as f64, ink.height as f64);
     if input.is_empty() {
-        return String::new();
+        return ScreenTextDocument { image_w: w_px, image_h: h_px, text: String::new(), blocks: vec![] };
     }
     // a line's height: the median over characters of the lines the edges don't touch (short labels count less)
     let inner: Vec<&Piece> = input
@@ -608,7 +688,7 @@ pub fn layout(input: &[Piece], ink: &Gray) -> String {
         });
     }
     if kept.is_empty() {
-        return String::new();
+        return ScreenTextDocument { image_w: w_px, image_h: h_px, text: String::new(), blocks: vec![] };
     }
 
     // 3. CJK ↔ Latin spacing as the capture itself writes it
@@ -664,6 +744,7 @@ pub fn layout(input: &[Piece], ink: &Gray) -> String {
             h: r.h,
             bullet: false,
             numbered: false,
+            cells: vec![],
         });
     }
     for r in rows.iter_mut() {
@@ -689,17 +770,27 @@ pub fn layout(input: &[Piece], ink: &Gray) -> String {
             .map(|p| p.rect.h)
             .fold(f64::NEG_INFINITY, f64::max);
         let mut s = r.pieces[0].text.clone();
+        let mut col_text = r.pieces[0].text.clone();
+        let mut col_box = r.pieces[0].rect;
+        let mut cells: Vec<ScreenTextCell> = Vec::new();
         for (a, b) in r.pieces.iter().zip(r.pieces.iter().skip(1)) {
             if b.rect.min_x() - a.rect.max_x() > 0.9 * r.h {
+                cells.push(ScreenTextCell { text: col_text, r#box: col_box });
                 s.push('\t');
                 s.push_str(&b.text);
                 r.cols += 1;
+                col_text = b.text.clone();
+                col_box = b.rect;
             } else {
                 let j = joiner(&s, &b.text, cjk_space);
                 s.push_str(j);
                 s.push_str(&b.text);
+                col_text.push_str(j);
+                col_text.push_str(&b.text);
+                col_box = col_box.union(&b.rect);
             }
         }
+        cells.push(ScreenTextCell { text: col_text, r#box: col_box });
         r.x = r.pieces[0].rect.min_x();
         r.right = r.pieces.last().unwrap().rect.max_x();
         if r.cols == 1 {
@@ -710,6 +801,7 @@ pub fn layout(input: &[Piece], ink: &Gray) -> String {
             }
         }
         r.text = s;
+        r.cells = if r.cols > 1 { cells } else { vec![] };
     }
 
     // 5. blocks
@@ -722,12 +814,32 @@ pub fn layout(input: &[Piece], ink: &Gray) -> String {
             blocks.last_mut().unwrap().push(r.clone());
         }
     }
+    let union_rows = |rs: &[Row]| -> Rect {
+        rs.iter().map(Row::rect).reduce(|a, b| a.union(&b)).unwrap_or_default()
+    };
+    let punctuated_cells = |row: &Row, line_text: &str| -> Vec<ScreenTextCell> {
+        if row.cells.len() <= 1 {
+            return vec![];
+        }
+        let parts: Vec<&str> = line_text.split('\t').collect();
+        if parts.len() != row.cells.len() {
+            return row.cells.clone();
+        }
+        parts
+            .into_iter()
+            .zip(&row.cells)
+            .map(|(p, c)| ScreenTextCell { text: p.to_string(), r#box: c.r#box })
+            .collect()
+    };
+
     let right = rows
         .iter()
         .map(|r| r.right)
         .fold(f64::NEG_INFINITY, f64::max);
     let mut out: Vec<String> = Vec::new();
+    let mut doc_blocks: Vec<ScreenTextBlock> = Vec::new();
     for b in &blocks {
+        let block_box = union_rows(b);
         if b.iter().filter(|r| r.cols > 1).count() >= 2 {
             out.push(
                 b.iter()
@@ -735,6 +847,25 @@ pub fn layout(input: &[Piece], ink: &Gray) -> String {
                     .collect::<Vec<_>>()
                     .join("\n"),
             );
+            let segs = b
+                .iter()
+                .map(|r| {
+                    let t = ascii_punctuation(&r.text);
+                    let cells = punctuated_cells(r, &t);
+                    ScreenTextSegment {
+                        text: t,
+                        r#box: r.rect(),
+                        line_height: r.h,
+                        first_line_indent: 0.0,
+                        hanging_indent: 0.0,
+                        synthetic_indent_spaces: 0,
+                        monospaced: false,
+                        cells,
+                        row_count: 1,
+                    }
+                })
+                .collect();
+            doc_blocks.push(ScreenTextBlock { kind: BlockKind::Table, r#box: block_box, segments: segs });
             continue;
         }
         let wrapped: Vec<bool> = b
@@ -755,23 +886,48 @@ pub fn layout(input: &[Piece], ink: &Gray) -> String {
         if pre {
             let widths = sorted(b.iter().map(|r| r.right - r.x).collect());
             let counts = sorted(b.iter().map(|r| r.text.chars().count() as f64).collect());
-            let pitch = median(&widths) / median(&counts).max(1.0);
-            let ls: Vec<String> = b
+            let pitch = (median(&widths) / median(&counts).max(1.0)).max(1.0);
+            let raw_lines: Vec<(usize, String, &Row)> = b
                 .iter()
                 .map(|r| {
-                    " ".repeat((((r.x - min_x) / pitch).round() as i64).max(0) as usize) + &r.text
+                    let sp = (((r.x - min_x) / pitch).round() as i64).max(0) as usize;
+                    (sp, format!("{}{}", " ".repeat(sp), r.text), r)
                 })
                 .collect();
-            out.push(ls.join("\n"));
+            out.push(raw_lines.iter().map(|(_, t, _)| t.as_str()).collect::<Vec<_>>().join("\n"));
+            let segs = raw_lines
+                .into_iter()
+                .map(|(sp, line_text, r)| {
+                    let t = ascii_punctuation(&line_text);
+                    let cell_line = ascii_punctuation(&r.text);
+                    let cells = punctuated_cells(r, &cell_line);
+                    ScreenTextSegment {
+                        text: t,
+                        r#box: r.rect(),
+                        line_height: r.h,
+                        first_line_indent: 0.0,
+                        hanging_indent: 0.0,
+                        synthetic_indent_spaces: sp,
+                        monospaced: true,
+                        cells,
+                        row_count: 1,
+                    }
+                })
+                .collect();
+            doc_blocks.push(ScreenTextBlock { kind: BlockKind::Preformatted, r#box: block_box, segments: segs });
             continue;
         }
         let bullet_x = b.iter().filter(|r| r.bullet).map(|r| r.x).reduce(f64::min);
         let mut lines: Vec<String> = Vec::new();
+        let mut seg_rows: Vec<Vec<Row>> = Vec::new();
+        let mut seg_syn_indent: Vec<usize> = Vec::new();
         for (i, r) in b.iter().enumerate() {
             let mut t = r.text.clone();
+            let mut syn = 0usize;
             if let Some(bx) = bullet_x {
                 if r.bullet && r.x > bx + 0.8 * r.h {
                     t = format!("  {t}");
+                    syn = 2;
                 }
             }
             match lines.last_mut() {
@@ -781,13 +937,61 @@ pub fn layout(input: &[Piece], ink: &Gray) -> String {
                     let j = joiner(last, &t, cjk_space);
                     last.push_str(j);
                     last.push_str(&t);
+                    seg_rows.last_mut().unwrap().push(r.clone());
                 }
-                _ => lines.push(t),
+                _ => {
+                    lines.push(t);
+                    seg_rows.push(vec![r.clone()]);
+                    seg_syn_indent.push(syn);
+                }
             }
         }
-        out.push(fill_missing_numbers(&lines).join("\n"));
+        let numbered = fill_missing_numbers(&lines);
+        out.push(numbered.join("\n"));
+        let segs = numbered
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| {
+                let rs = &seg_rows[idx];
+                let box_r = union_rows(rs);
+                let hs = sorted(rs.iter().map(|r| r.h).collect());
+                let seg_line_h = median(&hs);
+                let (first_indent, hang_indent) = if rs.len() >= 2 {
+                    let fx = rs[0].x;
+                    let cx = rs[1..].iter().map(|r| r.x).fold(f64::INFINITY, f64::min);
+                    let fi = if fx - box_r.min_x() > 0.4 * seg_line_h { fx - box_r.min_x() } else { 0.0 };
+                    let hi = if cx - box_r.min_x() > 0.4 * seg_line_h { cx - box_r.min_x() } else { 0.0 };
+                    (fi, hi)
+                } else {
+                    (0.0, 0.0)
+                };
+                let t = ascii_punctuation(line);
+                let cells = if rs.len() == 1 { punctuated_cells(&rs[0], &t) } else { vec![] };
+                ScreenTextSegment {
+                    text: t,
+                    r#box: box_r,
+                    line_height: seg_line_h,
+                    first_line_indent: first_indent,
+                    hanging_indent: hang_indent,
+                    synthetic_indent_spaces: seg_syn_indent[idx],
+                    monospaced: false,
+                    cells,
+                    row_count: rs.len().max(1),
+                }
+            })
+            .collect();
+        doc_blocks.push(ScreenTextBlock {
+            kind: if list { BlockKind::List } else { BlockKind::Paragraph },
+            r#box: block_box,
+            segments: segs,
+        });
     }
-    ascii_punctuation(&out.join("\n\n"))
+    ScreenTextDocument {
+        image_w: w_px,
+        image_h: h_px,
+        text: ascii_punctuation(&out.join("\n\n")),
+        blocks: doc_blocks,
+    }
 }
 
 /// An item between "1." and "3." with no number of its own: Vision missed its "2." (a small marker in a low-resolution

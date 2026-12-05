@@ -82,9 +82,10 @@ fn overlays(app: AppHandle<Wry>) {
             .skip_taskbar(true)
             .background_color(tauri::webview::Color(232, 64, 12, 255))
             .position(b.x as f64 / s, b.y as f64 / s)
-            .inner_size(b.w as f64 / s, b.h as f64 / s)
-            .build()
-            .expect("backdrop");
+            .inner_size(b.w as f64 / s, b.h as f64 / s);
+        #[cfg(windows)]
+        let w = w.additional_browser_args(overlay::WEBVIEW2_ARGS);
+        let w = w.build().expect("backdrop");
         let _ = w.set_position(tauri::PhysicalPosition::new(b.x, b.y));
         thread::sleep(Duration::from_millis(500));
     }

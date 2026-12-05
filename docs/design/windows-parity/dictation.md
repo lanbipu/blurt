@@ -252,3 +252,15 @@ dogfood 的发现在 `promo/cases/dogfood-win-2026-11-02/dictation/`（修复前
   宽度跟字）；⋯ 菜单对齐按钮右边、不再同时出浏览器的「更多」提示、带 F2 / Del；详情去掉了给段落留的空白、「听写里用到 2 次」、
   项目词显示「项目」和「缩写」两行；「发现于」用相对时间。没有词时：列表里一句「还没有词」+ 怎么加，详情空着。
 - 仍不同：内置词表里只有 Blurt（没有中文名「口喷鸡」，词表来自 Python 的默认词）；词库的「加入词库」提示和 Mac 一样只说一次。
+
+## 2026-12-04 移植 Mac `feat/dictation-quality` 与内存优化
+
+把 Mac 分支（`832c0098..edb8d542`）的听写质量、速度、遥测与内存优化完整移植到 Windows / Linux（`apps/desktop/src-tauri/src/`）：
+
+- **结构化 / 自动风格补齐润色能力（P0）**：`engine.rs` 发 `cmd: "structure"` 时补传 `"light": true` 和 `"variant"`（终端 / 聊天变体），使 `Structured` / `Auto` 与 Mac 一样经过书面化、词表、上下文和 `LIGHT` 规则。
+- **云端连接预热与故障回退**：`engine.rs` 新增 `warm_cloud_job`（启动预拉 `polish-serve`，按下 `0.6` 预热、抬键 `1.0` 预热）；`cloud.rs` 的 `payload("polish")` 通过 `fallback_payloads()` 附加最多 2 个备用云服务，并给 Light +3.5 s / Structure +6.0 s 超时余量；读取 `record.dictation.structure_timeout_ms`（默认 10 s）。
+- **并发 `Style::Auto` 与短句跳过**：`Auto` 风格用 `std::thread::scope` 并发调用 Structure 与 Light（走 `polish-serve` 6 线程池）；润色前先查 `stitch::nothing_to_polish(raw)` 跳过无需润色的短句；上下文附加同 App 30 分钟内最近 3 条听写（`history::recent`）。
+- **抬键重听上限与单尾片抢救**：抬键后重听窗口超时封顶 `(audio_s * 0.25 + 1.5).clamp(2.5, 5.0)` 秒，超时软回退分段结果并标记 `rehear_timeout`；重听覆盖失败时仅对未覆盖尾片单独抢救（`covered_tail_audio`），不再整段重跑 `Slot::Whole`；引入 `stitch::rehear_loss` 防重听吞字。
+- **终端上下文隔离与 TUI 净化**：`context.rs` 移植 `sanitize_context`（清理 ANSI 转义、制表符/方块/盲文框线、零宽字符）与 `terminal_tail(6000, 500)`；`insert_win.rs`（UIA `MoveEndpointByUnit(-6000)`）和 `insert_linux.rs`（`ROLE_TERMINAL` 读末尾 6000 字）避免超大终端整屏读取；终端屏幕内容仅存 `Context.screen`（只当 `keep_audio` 开启时记入 `history.jsonl` 调试，从不送入 ASR 或润色）。
+- **遥测与 `dictation_lab.py` 兼容**：`history.jsonl` 对齐写入 `pieces[]`、`windows[]` 数组（修复 `dictation_lab.py stats` 对整数 `windows` 崩溃，并在 `dictation_lab.py` 同步加防御检查）、`asr_req`（仅 `keep_audio` 开启）、`polish_path`、`cloud_error`、`terms_applied`、`repaired`、`unspoken`、`structure_ms`、`cloud`；`history::retry` 同样补写这些字段。
+- **缓存与内存修复**：`cloud.rs` 内存缓存凭据（写入/删除失效）；`history.rs` 按文件 `(path, len, mtime)` 缓存条目列表；`engine.rs` 与 `voice.rs` 写完 WAV / 切完最后一片后立刻释放 `audio` 缓冲，并在 `drop_take` / `recognition_failed` 清理 `LOOPED`；`capture/snap.rs` 取消选区时清空 `STILL` 位图；`server.rs` 新增 `stop_all()`（退出清理 `POLISH` / `ASR` / `SCREEN_OCR`）及 Windows 低内存监听（`CreateMemoryResourceNotification`）。

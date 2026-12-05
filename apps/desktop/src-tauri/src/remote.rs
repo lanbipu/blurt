@@ -711,6 +711,8 @@ fn banner(app: &AppHandle, who: Option<String>) {
         // Linux: the page draws the bar's rounded corners itself; Windows 11 rounds an undecorated window with a shadow
         #[cfg(target_os = "linux")]
         let b = b.transparent(true);
+        #[cfg(windows)]
+        let b = b.additional_browser_args(blurt_capture::overlay::WEBVIEW2_ARGS);
         let _ = b.build();
     });
 }

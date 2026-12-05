@@ -479,6 +479,10 @@
   "Models downloaded from Hugging Face",
   "从 Hugging Face 下载的模型"
  ],
+ "settings.kw.screentext.display": [
+  "after translating, show over original, copy to clipboard, in place, overlay, display, copy, compare, original, peek",
+  "翻译后, 在原文上显示, 复制到剪贴板, 原位显示, 原位翻译, 浮层, 覆盖, 显示方式, 复制译文, 对比, 原文"
+ ],
  "models.custom.lead": [
   "Enter any model your service offers. Blurt hasn’t tested these models, so each one is tried once before it’s saved.",
   "可以填写服务提供的任意模型。口喷鸡没有测试过这些模型，保存前会先试用一次。"

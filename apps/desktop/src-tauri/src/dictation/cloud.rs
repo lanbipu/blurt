@@ -8,9 +8,45 @@
 //! (CloudCurated.measuredDefault): DeepSeek V4.1 Flash — `deepseek-flash` on deepseek.com, `deepseek-v4.1-flash` on
 //! Model Studio — and Model Studio's `qwen3.6-flash` for reading screens.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use serde_json::{json, Value};
 
 use crate::settings;
+
+/// In-memory cache of OS credential lookups (the Mac's CloudStore.Key.cache): avoids synchronous CredReadW / D-Bus
+/// Secret Service roundtrips on every take, modifier tap, and prewarm. Invalidated on store_key / delete_key.
+struct KeyCache {
+    gen: u64,
+    map: HashMap<String, Option<String>>,
+}
+
+static KEY_CACHE: Mutex<Option<KeyCache>> = Mutex::new(None);
+
+pub fn invalidate_keys() {
+    if let Ok(mut g) = KEY_CACHE.lock() {
+        let next = g.as_ref().map_or(1, |c| c.gen.wrapping_add(1));
+        *g = Some(KeyCache { gen: next, map: HashMap::new() });
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn cache_lookup(id: &str) -> (u64, Option<Option<String>>) {
+    let Ok(g) = KEY_CACHE.lock() else { return (0, None) };
+    let Some(c) = g.as_ref() else { return (0, None) };
+    (c.gen, c.map.get(id).cloned())
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn cache_store(gen: u64, id: &str, val: Option<String>) {
+    if let Ok(mut g) = KEY_CACHE.lock() {
+        let c = g.get_or_insert_with(|| KeyCache { gen: 0, map: HashMap::new() });
+        if c.gen == gen {
+            c.map.insert(id.to_string(), val);
+        }
+    }
+}
 
 pub const JOBS: [&str; 3] = ["polish", "translate", "vision"];
 
@@ -236,8 +272,8 @@ fn save(cloud: Value) -> Result<(), String> {
     .map(|_| ())
 }
 
-/// The service and model a job runs on, or None (local / nothing connected).
-pub fn route(job: &str) -> Option<(Value, String)> {
+/// The service, model, and API key a job runs on, or None (local / nothing connected).
+fn route_with_key(job: &str) -> Option<(Value, String, String)> {
     let s = setup();
     let services: Vec<Value> = s["services"].as_array().cloned().unwrap_or_default();
     let find = |id: &str| services.iter().find(|x| x["id"] == json!(id)).cloned();
@@ -253,20 +289,67 @@ pub fn route(job: &str) -> Option<(Value, String)> {
                 .or_else(|| {
                     measured_default(svc["preset"].as_str().unwrap_or(""), job).map(String::from)
                 })?;
-            key(svc["id"].as_str()?).map(|_| (svc, model))
+            let k = key(svc["id"].as_str()?)?;
+            Some((svc, model, k))
         }
         _ => services.into_iter().find_map(|svc| {
             let m = measured_default(svc["preset"].as_str().unwrap_or(""), job)?;
-            key(svc["id"].as_str()?).map(|_| (svc.clone(), m.to_string()))
+            let k = key(svc["id"].as_str()?)?;
+            Some((svc, m.to_string(), k))
         }),
     }
 }
 
-/// The request's `cloud` object for polish.py (polish_cloud.settings), with the key; None: the job stays local.
+/// The service and model a job runs on, or None (local / nothing connected).
+pub fn route(job: &str) -> Option<(Value, String)> {
+    let (svc, model, _) = route_with_key(job)?;
+    Some((svc, model))
+}
+
+/// Secondary cloud services with keys for `job` (the Mac's CloudStore.fallbackPayloads, Stage 5d): up to 2 backup
+/// endpoints whose (base_url, model) differs from the primary, in curated/connected order, so polish.py can fall back
+/// on network/timeout/5xx/rate-limit errors or run opt-in cloud hedging.
+fn fallback_payloads(job: &str, primary_id: &str, primary_base: &str, primary_model: &str) -> Vec<Value> {
+    let s = setup();
+    let services: Vec<Value> = s["services"].as_array().cloned().unwrap_or_default();
+    let mut seen: Vec<(String, String)> = vec![(primary_base.to_string(), primary_model.to_string())];
+    let mut out: Vec<Value> = vec![];
+    for svc in &services {
+        let Some(id) = svc["id"].as_str() else { continue };
+        if id == primary_id {
+            continue;
+        }
+        let preset_id = svc["preset"].as_str().unwrap_or("");
+        let Some(model) = measured_default(preset_id, job) else { continue };
+        let (base, _) = address(svc);
+        if base.is_empty() || seen.iter().any(|(b, m)| b == &base && m == model) {
+            continue;
+        }
+        let Some(k) = key(id) else { continue };
+        seen.push((base, model.to_string()));
+        out.push(request(svc, model, &k));
+        if out.len() >= 2 {
+            break;
+        }
+    }
+    out
+}
+
+/// The request's `cloud` object for polish.py (polish_cloud.settings), with the key (and secondary `fallbacks` for
+/// polish); None: the job stays local.
 pub fn payload(job: &str) -> Option<Value> {
-    let (svc, model) = route(job)?;
-    let k = key(svc["id"].as_str()?)?;
-    Some(request(&svc, &model, &k))
+    let (svc, model, k) = route_with_key(job)?;
+    let mut p = request(&svc, &model, &k);
+    if job == "polish" {
+        if let Some(id) = svc["id"].as_str() {
+            let (base, _) = address(&svc);
+            let fbs = fallback_payloads(job, id, &base, &model);
+            if !fbs.is_empty() {
+                p["fallbacks"] = Value::Array(fbs);
+            }
+        }
+    }
+    Some(p)
 }
 
 /// The cloud speech keys for the speech server (transcribe.py reads them from its environment, as the Mac's app sets
@@ -427,29 +510,49 @@ fn test_key() -> Option<String> {
 }
 
 #[cfg(windows)]
-pub fn key(id: &str) -> Option<String> {
-    if let Some(k) = test_key() {
-        return Some(k);
-    }
+fn read_os_key(id: &str) -> (Option<String>, bool) {
+    use windows::Win32::Foundation::ERROR_NOT_FOUND;
     use windows::Win32::Security::Credentials::{
         CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
     };
     let t = target(id);
     unsafe {
         let mut p: *mut CREDENTIALW = std::ptr::null_mut();
-        CredReadW(
+        match CredReadW(
             windows::core::PCWSTR(t.as_ptr()),
             CRED_TYPE_GENERIC,
             None,
             &mut p,
-        )
-        .ok()?;
-        let c = &*p;
-        let bytes =
-            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
-        CredFree(p as *const _);
-        String::from_utf8(bytes).ok().filter(|k| !k.is_empty())
+        ) {
+            Ok(()) => {
+                let c = &*p;
+                let bytes = if !c.CredentialBlob.is_null() && c.CredentialBlobSize > 0 {
+                    std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+                } else {
+                    Vec::new()
+                };
+                CredFree(p as *const _);
+                (String::from_utf8(bytes).ok().filter(|k| !k.is_empty()), true)
+            }
+            Err(e) => (None, e.code() == ERROR_NOT_FOUND.to_hresult()),
+        }
     }
+}
+
+#[cfg(windows)]
+pub fn key(id: &str) -> Option<String> {
+    if let Some(k) = test_key() {
+        return Some(k);
+    }
+    let (gen, hit) = cache_lookup(id);
+    if let Some(val) = hit {
+        return val;
+    }
+    let (val, cacheable) = read_os_key(id);
+    if cacheable {
+        cache_store(gen, id, val.clone());
+    }
+    val
 }
 
 #[cfg(windows)]
@@ -470,7 +573,11 @@ fn store_key(id: &str, k: &str) -> Result<(), String> {
         UserName: windows::core::PWSTR(user.as_mut_ptr()),
         ..Default::default()
     };
-    unsafe { CredWriteW(&c, 0) }.map_err(|e| e.to_string())
+    let r = unsafe { CredWriteW(&c, 0) }.map_err(|e| e.to_string());
+    if r.is_ok() {
+        invalidate_keys();
+    }
+    r
 }
 
 #[cfg(windows)]
@@ -480,22 +587,39 @@ fn delete_key(id: &str) {
     unsafe {
         let _ = CredDeleteW(windows::core::PCWSTR(t.as_ptr()), CRED_TYPE_GENERIC, None);
     }
+    invalidate_keys();
 }
 
 // Linux: the Secret Service (dictation/secret_linux.rs)
 #[cfg(target_os = "linux")]
 pub fn key(id: &str) -> Option<String> {
-    test_key().or_else(|| super::secret_linux::key(id))
+    if let Some(k) = test_key() {
+        return Some(k);
+    }
+    let (gen, hit) = cache_lookup(id);
+    if let Some(val) = hit {
+        return val;
+    }
+    let (val, cacheable) = super::secret_linux::key_checked(id);
+    if cacheable {
+        cache_store(gen, id, val.clone());
+    }
+    val
 }
 
 #[cfg(target_os = "linux")]
 fn store_key(id: &str, k: &str) -> Result<(), String> {
-    super::secret_linux::store_key(id, k)
+    let r = super::secret_linux::store_key(id, k);
+    if r.is_ok() {
+        invalidate_keys();
+    }
+    r
 }
 
 #[cfg(target_os = "linux")]
 fn delete_key(id: &str) {
-    super::secret_linux::delete_key(id)
+    super::secret_linux::delete_key(id);
+    invalidate_keys();
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

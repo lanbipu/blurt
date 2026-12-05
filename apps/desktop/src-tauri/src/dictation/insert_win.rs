@@ -505,6 +505,9 @@ pub struct Field {
     pub sel_start: usize,
     pub sel_len: usize,
     pub cursor_known: bool,
+    /// True when the document exceeded FIELD_MAX and only the trailing ~6000 chars were read (used for terminal
+    /// screen-tail recording; ignored for non-terminal before/after slicing).
+    pub truncated_tail: bool,
 }
 
 /// What the focused element is.
@@ -593,7 +596,7 @@ pub fn focus_read(read_text: bool) -> Option<FocusRead> {
                 .or_else(|| {
                     let v = value.as_ref()?.CurrentValue().ok()?.to_string();
                     let n = v.encode_utf16().count();
-                    (n as i32 <= FIELD_MAX).then_some(Field { text: v, sel_start: n, sel_len: 0, cursor_known: false })
+                    (n as i32 <= FIELD_MAX).then_some(Field { text: v, sel_start: n, sel_len: 0, cursor_known: false, truncated_tail: false })
                 });
             // no cursor through UI Automation: a classic Win32 Edit (Notepad) answers its own messages
             if out.field.as_ref().is_none_or(|f| !f.cursor_known) {
@@ -674,7 +677,7 @@ fn edit_read(h: HWND) -> Option<Field> {
     let sel = send_msg(h, EM_GETSEL, 0, 0)?;
     let (start, end) = (sel & 0xFFFF, (sel >> 16) & 0xFFFF);
     let n = text.encode_utf16().count();
-    (start <= end && end <= n).then_some(Field { text, sel_start: start, sel_len: end - start, cursor_known: true })
+    (start <= end && end <= n).then_some(Field { text, sel_start: start, sel_len: end - start, cursor_known: true, truncated_tail: false })
 }
 
 /// A TextPattern's text and selection: the text before the selection's start is its offset.
@@ -684,18 +687,28 @@ unsafe fn read_text_pattern(tp: &windows::Win32::UI::Accessibility::IUIAutomatio
     let text = doc.GetText(FIELD_MAX + 1).ok()?.to_string();
     let n = text.encode_utf16().count();
     if n as i32 > FIELD_MAX {
-        return None;
+        // Document exceeds FIELD_MAX (common for terminal scrollback): read only the last ~6000 UIA chars via range
+        // endpoints (GetText(-1) returns the full 6000-char range without chopping newest lines).
+        let tail_range = doc.Clone().ok()?;
+        tail_range.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &doc, TextPatternRangeEndpoint_End).ok()?;
+        let moved = tail_range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -6000).ok()?;
+        if moved >= 0 {
+            return None;
+        }
+        let tail_text = tail_range.GetText(-1).ok()?.to_string();
+        let tn = tail_text.encode_utf16().count();
+        return Some(Field { text: tail_text, sel_start: tn, sel_len: 0, cursor_known: false, truncated_tail: true });
     }
     let sels = tp.GetSelection().ok()?;
     if sels.Length().ok()? < 1 {
-        return Some(Field { text, sel_start: n, sel_len: 0, cursor_known: false });
+        return Some(Field { text, sel_start: n, sel_len: 0, cursor_known: false, truncated_tail: false });
     }
     let sel = sels.GetElement(0).ok()?;
     let pre = doc.Clone().ok()?;
     pre.MoveEndpointByRange(TextPatternRangeEndpoint_End, &sel, TextPatternRangeEndpoint_Start).ok()?;
     let start = pre.GetText(FIELD_MAX + 1).ok()?.to_string().encode_utf16().count();
     let len = sel.GetText(FIELD_MAX + 1).ok()?.to_string().encode_utf16().count();
-    Some(Field { text, sel_start: start.min(n), sel_len: len, cursor_known: true })
+    Some(Field { text, sel_start: start.min(n), sel_len: len, cursor_known: true, truncated_tail: false })
 }
 
 /// Select `len` UTF-16 units from `start` in the focused field (reformat-last replaces the last take there): through its
@@ -738,9 +751,9 @@ pub fn select_range(start: usize, len: usize, expect: &str) -> bool {
     send_msg(h, EM_SETSEL, start, (start + len) as isize).is_some()
 }
 
-/// The focused field's text now (the paste's landing check): None when it can't be read.
+/// The focused field's text now (the paste's landing check): None when it can't be read or is a truncated tail.
 pub fn field_text() -> Option<String> {
-    focus_read(true)?.field.map(|f| f.text)
+    focus_read(true)?.field.filter(|f| !f.truncated_tail).map(|f| f.text)
 }
 
 /// The window's title (the field context's `title`).

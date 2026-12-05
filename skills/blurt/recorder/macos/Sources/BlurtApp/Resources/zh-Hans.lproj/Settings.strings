@@ -538,10 +538,10 @@
 "settings.screen_text.section.copy" = "取字（⌥C）";
 "settings.screen_text.section.translate" = "翻译（⌥T）";
 "settings.screen_text.translate" = "⌥T 翻译成";
-"settings.screen_text.display" = "翻译显示方式";
-"settings.screen_text.display.detail" = "原位显示会在选区原位置覆盖译文，不改动剪贴板，也不保存历史。";
-"settings.screen_text.display.copy" = "复制译文";
-"settings.screen_text.display.in_place" = "原位显示";
+"settings.screen_text.display" = "翻译后";
+"settings.screen_text.display.detail" = "选择「在原文上显示」时，不改动剪贴板，也不存入历史。";
+"settings.screen_text.display.copy" = "复制到剪贴板";
+"settings.screen_text.display.in_place" = "在原文上显示";
 "settings.screen_text.engine" = "翻译引擎";
 "settings.screen_text.engine.model" = "翻译模型";
 "settings.screen_text.engine.apple" = "系统翻译（极速）";
@@ -553,7 +553,7 @@
 "settings.screen_text.engine.download" = "下载语言包";
 "settings.kw.screentext.refine" = "OCR, 精确识别, 识别, 认错, 符号, PaddleOCR";
 "settings.kw.screentext.translate" = "翻译, 译文, 语言, 目标语言, 自动, 截图翻译";
-"settings.kw.screentext.translate_display" = "原位显示, 覆盖, 浮层, 译文, 剪贴板, 复制译文, Esc, 截图翻译";
+"settings.kw.screentext.translate_display" = "翻译后, 在原文上显示, 复制到剪贴板, 原位显示, 覆盖, 浮层, 译文, 剪贴板, 复制译文, Esc, 截图翻译";
 "settings.kw.screentext.translate_engine" = "翻译引擎, 速度, 极速, 系统翻译, 苹果翻译, 离线, 流式, 模型";
 
 /* Start now: macOS's own speech recognition, the one cloud key, local models as an upgrade (docs/design/first-minute-speech.md) */

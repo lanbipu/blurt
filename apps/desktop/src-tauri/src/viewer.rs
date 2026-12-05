@@ -717,13 +717,14 @@ fn open_window(app: &AppHandle, id: &str) -> Result<(), String> {
         },
     );
     let url = format!("index.html?viewer={}", urlencode(&c.host_id));
-    WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
+    let b = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
         .title(c.shown())
         .inner_size(1280.0, 840.0)
         .min_inner_size(480.0, 320.0)
-        .disable_drag_drop_handler()
-        .build()
-        .map_err(|e| e.to_string())?;
+        .disable_drag_drop_handler();
+    #[cfg(windows)]
+    let b = b.additional_browser_args(blurt_capture::overlay::WEBVIEW2_ARGS);
+    b.build().map_err(|e| e.to_string())?;
     emit();
     Ok(())
 }

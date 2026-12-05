@@ -115,6 +115,7 @@ fn flow(app: &AppHandle, take: Option<TakeSnap>) {
     let (region, picker) = match overlay::pick_region_with(app, &cfg, last_snap_region(), overlay::Purpose::Screenshot, true) {
         Ok(Some(p)) => p,
         _ => {
+            let _ = crate::screen_text::grab::take_still();
             cap.release();
             island::busy(app, false);
             return;

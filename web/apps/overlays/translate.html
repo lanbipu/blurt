@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Blurt in-place translation</title>
+    <link rel="stylesheet" href="./src/theme.css" />
+    <link rel="stylesheet" href="./src/translate.css" />
+  </head>
+  <body>
+    <div class="stage" role="region">
+      <img class="crop" alt="" draggable="false" />
+      <div class="patches" hidden>
+        <div class="patches-bg"></div>
+        <div class="patches-fg"></div>
+      </div>
+      <div class="compare" hidden>
+        <div class="compare-scroll"></div>
+        <div class="compare-fade" hidden></div>
+      </div>
+      <div class="wash"></div>
+      <div class="loader" aria-live="polite">
+        <span class="spin" aria-hidden="true"></span>
+        <span class="loader-label"></span>
+        <button type="button" class="loader-close" hidden></button>
+      </div>
+    </div>
+    <div class="border" aria-hidden="true"></div>
+    <div class="toolbar" role="toolbar" hidden>
+      <button type="button" class="tbtn" data-mode="translated"></button>
+      <button type="button" class="tbtn" data-mode="original"></button>
+      <button type="button" class="tbtn" data-mode="compare"></button>
+      <span class="tdiv" aria-hidden="true"></span>
+      <button type="button" class="tbtn tcopy" data-act="copy"></button>
+      <button type="button" class="tbtn tclose" data-act="close"></button>
+    </div>
+    <div class="measure" aria-hidden="true"></div>
+    <script type="module" src="./src/translate.ts"></script>
+  </body>
+</html>

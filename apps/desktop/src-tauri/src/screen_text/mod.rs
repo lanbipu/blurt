@@ -4,12 +4,16 @@
 //! translates; `history` what was read (the Text & Translation page).
 
 pub mod direction;
+pub mod fast_translate;
 pub mod grab;
 pub mod history;
+pub mod in_place;
 pub mod rules;
 
 #[cfg(any(windows, target_os = "linux"))]
 pub mod flow;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod overlay;
 #[cfg(target_os = "linux")]
 pub mod grab_linux;
 #[cfg(windows)]
@@ -46,6 +50,13 @@ pub fn line_from_text(text: &str, r: rules::Rect) -> rules::Line {
 /// Windows' OCR words → the rules' lines → text (the grab gives the ink the edge rules look at).
 #[cfg(windows)]
 pub fn compose(lines: &[Vec<ocr_win::Word>], grab: &ocr_win::Grab) -> String {
+    compose_document(lines, grab).text
+}
+
+/// Windows' OCR words → structured [`rules::ScreenTextDocument`] (exact same `.text` as [`compose`], plus block/cell
+/// boxes for in-place translation).
+#[cfg(windows)]
+pub fn compose_document(lines: &[Vec<ocr_win::Word>], grab: &ocr_win::Grab) -> rules::ScreenTextDocument {
     let ls: Vec<rules::Line> = lines
         .iter()
         .map(|ws| {
@@ -59,7 +70,7 @@ pub fn compose(lines: &[Vec<ocr_win::Word>], grab: &ocr_win::Grab) -> String {
             )
         })
         .collect();
-    compose_lines(ls, grab)
+    compose_document_lines(ls, grab)
 }
 
 #[cfg(test)]
@@ -128,18 +139,45 @@ mod tests {
 }
 
 pub fn compose_lines(ls: Vec<rules::Line>, grab: &grab::Grab) -> String {
+    compose_document_lines(ls, grab).text
+}
+
+pub fn compose_document_lines(ls: Vec<rules::Line>, grab: &grab::Grab) -> rules::ScreenTextDocument {
     match rules::Gray::from_bgra8(
         grab.w as usize,
         grab.h as usize,
         grab.w as usize * 4,
         &grab.bgra,
     ) {
-        Some(g) => rules::compose(&ls, &g).text,
-        None => ls
-            .iter()
-            .map(rules::join_words)
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Some(g) => rules::compose_document(&ls, &g),
+        None => {
+            let text = ls.iter().map(rules::join_words).collect::<Vec<_>>().join("\n");
+            let segs: Vec<rules::ScreenTextSegment> = ls
+                .iter()
+                .map(|l| rules::ScreenTextSegment {
+                    text: rules::join_words(l),
+                    r#box: l.rect,
+                    line_height: l.rect.h.max(16.0),
+                    first_line_indent: 0.0,
+                    hanging_indent: 0.0,
+                    synthetic_indent_spaces: 0,
+                    monospaced: false,
+                    cells: vec![],
+                    row_count: 1,
+                })
+                .collect();
+            let block_box = segs.iter().map(|s| s.r#box).reduce(|a, b| a.union(&b)).unwrap_or_default();
+            let blocks = if segs.is_empty() {
+                vec![]
+            } else {
+                vec![rules::ScreenTextBlock { kind: rules::BlockKind::Paragraph, r#box: block_box, segments: segs }]
+            };
+            rules::ScreenTextDocument {
+                image_w: grab.w as f64,
+                image_h: grab.h as f64,
+                text,
+                blocks,
+            }
+        }
     }
-
 }

@@ -2091,7 +2091,8 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
             unspoken_takes += 1
             unspoken_total += len(unsp)
 
-        for w in e.get("windows") or []:
+        wins = e.get("windows")
+        for w in (wins if isinstance(wins, list) else []):
             if isinstance(w, dict):
                 win_total += 1
                 if (w.get("second") or "").strip():

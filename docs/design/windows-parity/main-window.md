@@ -342,3 +342,11 @@ Mac 的详情是同一个审核组件（web/packages/review，`mode=item`、`pla
 
 要在 Windows 实机看：没有 Agent 时录一段（未完成那一行、播放视频打开系统播放器、在文件夹中显示选中 recording.mp4）；装好
 Agent 后点「重试」（需要 `session_process`）；忽略后回到「未整理」（需要 `job_dismiss` 和 `jobs_list` 留下失败任务）。
+
+## 16. WebView2 加载失败与导航隔离（2026-12-05）
+
+- **问题**：Windows 端所有窗口基于 Tauri + Microsoft Edge WebView2 渲染。此前未关闭 WebView2 内置错误页（`IsBuiltInErrorPageEnabled` 默认为 `true`）、未隔离系统代理对内部 `http://tauri.localhost` 的劫持，且缺少导航白名单与渲染崩溃接管——一旦页面加载失败、代理拦截或误拖链接触发导航，窗口内直接显示带「Microsoft Edge」落款的 Edge 错误页。
+- **处理**（`webview_guard.rs`、`blurt-capture/src/overlay.rs`、`tauri.conf.json`）：
+  1. **防加载失败源头**：全部 WebView2 窗口（`main`、所有浮层、录屏辅助窗、远控横幅、`viewer-*`）统一传入一致的 `WEBVIEW2_ARGS`（保留 `wry` 默认参数并附加 `--no-proxy-server`，WebView2 仅加载本地静态资源与 IPC，不影响 Rust/Python 网络代理；单测校验 `tauri.conf.json` 与常量一致，防环境参数冲突）；`webview_guard::plugin()` 的 `on_navigation` 将所有窗口导航限制在应用自身源（`tauri://`、`tauri.localhost`、`about:blank` 及开发态 `localhost`/`127.0.0.1`），非 `main` 窗口一律关闭 WebView2 外部拖放与默认右键菜单。
+  2. **彻底关闭 Edge 内置错误页与落款**：在 `setup()`（`main` 同步抢先安装）、`on_webview_ready` 与 `on_page_load` 中调用 `SetIsBuiltInErrorPageEnabled(false)`（同时关闭浏览器快捷键、自动填充与密码保存弹窗），并在检测到已落盘的 `chrome-error://` / `edge://` 时立即重导航。
+  3. **分级恢复**：拦截 `NavigationCompleted`（忽略 `OPERATION_CANCELED`）与 `ProcessFailed`——主窗口与 `viewer-*` 先静默自动重试一次，仍失败时用 `NavigateToString` 渲染自包含的 Blurt 风格错误页（跟随浅/深色主题与中英本地化，通过 `WebMessageReceived` 的 `blurt-error-retry` 重载原应用地址，无任何 Edge 痕迹）；常驻透明浮层 `blurt-island` 静默退避重试而不画不透明错误页遮屏；临时浮层（选区、备注、译文等）记录日志后干净销毁并释放热键状态。

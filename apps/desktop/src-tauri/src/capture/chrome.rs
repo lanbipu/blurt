@@ -106,8 +106,10 @@ fn open_as(app: &AppHandle, label: &str, at: Region, params: BTreeMap<&str, Stri
         .focused(false)
         .position(at.x as f64 / scale, at.y as f64 / scale)
         .inner_size(at.w as f64 / scale, at.h as f64 / scale)
-        .visible(false)
-        .build()?;
+        .visible(false);
+    #[cfg(windows)]
+    let w = w.additional_browser_args(blurt_capture::overlay::WEBVIEW2_ARGS);
+    let w = w.build()?;
     w.set_position(PhysicalPosition::new(at.x, at.y))?;
     w.set_size(PhysicalSize::new(at.w, at.h))?;
     // Linux: tao makes it click-through on the GDK window, which exists only once shown (before, it panics)

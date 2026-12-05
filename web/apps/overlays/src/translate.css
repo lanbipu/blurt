@@ -1,0 +1,347 @@
+/* In-place screen translation overlay (port of Mac ScreenTextOverlay.swift):
+   exact frozen selection crop + 2 px outer brand rim + loading wash & centered pill -> seamless in-place
+   translated patches or interleaved Compare view + compact docked CaptureGlass toolbar. */
+[hidden] {
+  display: none !important;
+}
+
+.stage {
+  position: fixed;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.crop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  display: block;
+  pointer-events: none;
+}
+
+.border {
+  position: fixed;
+  box-sizing: border-box;
+  border: 2px solid var(--selection);
+  pointer-events: none;
+}
+
+/* Loading phase: exact same 10 % selection tint as picker.css so mouse-up handoff has zero color jump */
+.wash {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--selection) 10%, transparent);
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 0.14s ease-out;
+}
+.wash.gone {
+  opacity: 0;
+}
+
+.loader {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px 0 11px;
+  box-sizing: border-box;
+  border-radius: 14px;
+  background: rgb(24 24 26 / 0.86);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.14),
+    0 3px 10px rgb(0 0 0 / 0.28);
+  color: rgb(255 255 255 / 0.94);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 0.14s ease-out;
+}
+.loader.gone {
+  opacity: 0;
+}
+.loader.cancellable {
+  pointer-events: auto;
+  padding-right: 5px;
+}
+.loader-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  margin-left: 2px;
+  border-radius: 50%;
+  background: transparent;
+  color: rgb(255 255 255 / 0.72);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.1s ease, color 0.1s ease;
+}
+.loader-close:hover {
+  background: rgb(255 255 255 / 0.16);
+  color: #fff;
+}
+.loader.compact {
+  padding: 0;
+  gap: 0;
+}
+.loader.compact.cancellable {
+  cursor: pointer;
+}
+.loader.compact .loader-label,
+.loader.compact .loader-close {
+  display: none;
+}
+:lang(zh-Hans) .loader {
+  font-weight: 400;
+}
+
+.spin {
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: 1.75px solid rgb(255 255 255 / 0.24);
+  border-top-color: rgb(255 255 255 / 0.92);
+  animation: blurt-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes blurt-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* In-place patches: Pass 1 (.patches-bg) erases original text, Pass 2 (.patches-fg) renders clipped translated glyphs */
+.patches {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity 0.14s ease-out;
+}
+.patches.fade-in {
+  opacity: 0;
+}
+.patches-bg,
+.patches-fg {
+  position: absolute;
+  inset: 0;
+}
+.patch-bg {
+  position: absolute;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.patch-clip {
+  position: absolute;
+  overflow: hidden;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.patch-text {
+  position: absolute;
+  box-sizing: border-box;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  font-family: var(--font);
+  font-weight: 400;
+}
+.patch-text.mono {
+  font-family: 'Cascadia Mono', 'Consolas', ui-monospace, 'SFMono-Regular', monospace;
+}
+.patch-text.clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Hold-Alt peek hides patches and Compare instantly via visibility so Compare scrollTop stays intact */
+.stage.peeking .patches,
+.stage.peeking .compare {
+  visibility: hidden;
+}
+
+/* Interleaved Compare view inside the exact selection frame */
+.compare {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.compare-scroll {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.compare-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+.compare-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.compare-scroll::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: rgb(0 0 0 / 0.24);
+}
+.compare.dark .compare-scroll::-webkit-scrollbar-thumb {
+  background: rgb(255 255 255 / 0.28);
+}
+
+.cmp-item {
+  position: relative;
+}
+.cmp-orig {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+.cmp-trans-row {
+  position: relative;
+}
+.cmp-trans-row.accent {
+  padding-left: 8px;
+}
+.cmp-accent {
+  position: absolute;
+  left: 0;
+  top: 1.5px;
+  bottom: 1.5px;
+  width: 2px;
+  border-radius: 1px;
+}
+.cmp-trans {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+.cmp-mono {
+  font-family: 'Cascadia Mono', 'Consolas', ui-monospace, 'SFMono-Regular', monospace;
+}
+.cmp-div {
+  height: 0.5px;
+  width: 100%;
+}
+
+.compare-fade {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+
+/* Floating CaptureGlass toolbar outside the selection (StripDock) */
+.toolbar {
+  position: fixed;
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 0 5px;
+  gap: 2px;
+  box-sizing: border-box;
+  border-radius: 17px;
+  background: rgb(28 28 30 / 0.92);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.14),
+    0 6px 18px rgb(0 0 0 / 0.34);
+  color: rgb(255 255 255 / 0.8);
+  opacity: 0;
+  transition: opacity 0.14s ease-out;
+  white-space: nowrap;
+}
+.toolbar.shown {
+  opacity: 1;
+}
+
+.tdiv {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: rgb(255 255 255 / 0.16);
+  flex-shrink: 0;
+}
+
+.tbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border-radius: 13px;
+  background: transparent;
+  color: rgb(255 255 255 / 0.8);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  transition: background-color 0.1s ease, color 0.1s ease;
+}
+:lang(zh-Hans) .tbtn {
+  font-weight: 400;
+}
+.tbtn:hover {
+  background: rgb(255 255 255 / 0.12);
+  color: #fff;
+}
+.tbtn:active {
+  background: rgb(255 255 255 / 0.18);
+}
+.tbtn.active {
+  background: rgb(255 255 255 / 0.22);
+  color: #fff;
+}
+.tbtn .ic {
+  flex-shrink: 0;
+  display: inline-flex;
+}
+.tcopy.copied {
+  color: #fff;
+}
+.tcopy.copied .ic {
+  color: var(--ok);
+}
+.tclose {
+  width: 26px;
+  padding: 0;
+  color: rgb(255 255 255 / 0.72);
+}
+.tclose:hover {
+  color: #fff;
+}
+
+/* Reusable offscreen text measurer for the 4-phase typography fitter */
+.measure {
+  position: fixed;
+  left: -99999px;
+  top: 0;
+  visibility: hidden;
+  pointer-events: none;
+  contain: layout style;
+  box-sizing: border-box;
+  font-family: var(--font);
+  font-weight: 400;
+}

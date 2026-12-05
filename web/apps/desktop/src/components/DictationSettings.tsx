@@ -14,6 +14,7 @@ import { useEffect, useRef, useState } from 'react';
 import { api, builds, listen, type AgentSetupState, type AgentSetupStep, type AppStatus, type AsrModel, type CloudSummary, type CuratedOption, type DictationHistory, type VoiceprintEvent, type VoiceprintStatus } from '../api';
 import { plural, t } from '../i18n';
 import { wouldPrune } from '../dictation';
+import { nextScreenTextTranslate } from '../screentext';
 import { Icon } from '@blurt/icons';
 import { Group, lang, Line, Page, Popup, Row, S, Switch, TextLink, Toggle } from '../settings/kit';
 import { Confirm } from '../settings/PhonePane';
@@ -570,7 +571,18 @@ export function ScreenTextPane({ cfg, save, goTranslate, openHistory, linux = fa
         <Row id="screentext.translate" detail={autoNote(normTarget(tr.target), pair) ?? autoOthers(normTarget(tr.target), pair)}>
           {/* the same 240 px as dictation's target (the Mac's TranslateTargets.popupWidth): "Auto: 简体中文 ↔ English" whole */}
           <Popup label={S('settings.screen_text.translate', '')} value={normTarget(tr.target)} wide dividers={[1]} choices={targetChoices(pair)}
-            onChange={(v) => save({ record: { screen_text: { ...st, translate: { cloud: tr.cloud ?? true, ...(v === 'auto' ? {} : { target: v }) } } } })} />
+            onChange={(v) => save({ record: { screen_text: { ...st, translate: nextScreenTextTranslate(tr, { target: v }) } } })} />
+        </Row>
+        <Row id="screentext.display">
+          <Popup
+            label={S('settings.screen_text.display')}
+            value={tr.display === 'in_place' ? 'in_place' : 'copy'}
+            choices={[
+              ['copy', S('settings.screen_text.display.copy')],
+              ['in_place', S('settings.screen_text.display.in_place')],
+            ]}
+            onChange={(v) => save({ record: { screen_text: { ...st, translate: nextScreenTextTranslate(tr, { display: v as 'copy' | 'in_place' }) } } })}
+          />
         </Row>
         <Row id="screentext.translate_model" detail={uses(sum, 'translate', curated)}>
           <button onClick={goTranslate}>{S('models.uses.change')}</button>

@@ -686,6 +686,11 @@ pub fn on_action(app: &AppHandle, v: &Value) {
         // a failed translation's Try Again (Copy Text from Screen)
         #[cfg(any(windows, target_os = "linux"))]
         "text.retry" => crate::screen_text::flow::retry(app),
+        // in-place translation missing cloud model → open Settings → Models
+        "text.settings" => {
+            crate::show_main(app);
+            let _ = app.emit("nav", json!({"view": "settings", "pane": "speech"}));
+        }
         // Linux: GNOME asks about screenshots only with Blurt in front — Settings → Copy Text from Screen asks
         "text.allow" => {
             crate::show_main(app);

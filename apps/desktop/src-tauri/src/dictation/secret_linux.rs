@@ -92,12 +92,21 @@ fn file(id: &str) -> std::path::PathBuf {
     crate::paths::blurt_home().join("secrets").join(id.replace(['/', '\\'], "_"))
 }
 
-pub fn key(id: &str) -> Option<String> {
+/// Returns `(key, cacheable)`: `cacheable == true` on a hit or a definitive miss (Secret Service answered `Ok(None)`
+/// and no fallback file exists), `false` on a transient D-Bus / timeout failure so we don't pin an unlock glitch.
+pub fn key_checked(id: &str) -> (Option<String>, bool) {
     match super::insert_linux::block(Duration::from_secs(5), get(id.to_string())) {
-        Some(Ok(Some(k))) => Some(k),
-        // not in the Secret Service: perhaps it had no default keyring when the key was stored (an auto-login session), and
-        // the key went in the file
-        _ => std::fs::read_to_string(file(id)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        Some(Ok(Some(k))) => (Some(k), true),
+        Some(Ok(None)) => {
+            let from_file = std::fs::read_to_string(file(id)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            (from_file, true)
+        }
+        // D-Bus error or timeout: fall back to private file; cache only if found in the file.
+        _ => {
+            let from_file = std::fs::read_to_string(file(id)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let hit = from_file.is_some();
+            (from_file, hit)
+        }
     }
 }
 

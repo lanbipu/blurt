@@ -80,8 +80,8 @@ enum Msg {
     /// the dictation key as Blurt's own window saw it (`forward_key`)
     Forwarded(u32, bool),
     Frame(Vec<f32>),
-    /// a job came back from the speech server: (take, slot, text or error code, ms)
-    Heard(u64, Slot, Result<String, String>, u64),
+    /// a job came back from the speech server: (take, slot, (text, asr_req) or error code, ms)
+    Heard(u64, Slot, Result<(String, Option<Value>), String>, u64),
     /// the field around the cursor, read at the take's start
     Context(u64, Option<Context>),
     /// the other dictation apps running now (Typeless, Wispr Flow)
@@ -195,6 +195,14 @@ fn line() -> &'static Mutex<Line> {
     L.get_or_init(Default::default)
 }
 
+/// True while dictation is listening, transcribing, polishing, or loading a speech model (used by OS low-memory
+/// watcher so warm servers are never killed mid-take).
+pub fn is_busy() -> bool {
+    keys_win::ESC_DICTATION.load(SeqCst)
+        || ASR_LOADING.load(SeqCst)
+        || line().lock().map(|l| l.busy()).unwrap_or(false)
+}
+
 fn dropped(n: u64) -> bool {
     DROPPED.lock().unwrap().contains(&n)
 }
@@ -204,6 +212,9 @@ fn drop_take(n: u64) {
     d.push(n);
     let over = d.len().saturating_sub(64);
     d.drain(..over);
+    if let Some(l) = LOOPED.lock().unwrap().as_mut() {
+        l.remove(&n);
+    }
 }
 
 /// The dictation key went down / up while one of Blurt's own windows had the focus. The hook doesn't hear keys sent
@@ -259,10 +270,18 @@ struct Take {
     next_start: usize,
     /// the pieces' transcripts (None: not back yet — or the covered last piece, which only its window hears)
     texts: Vec<Option<String>>,
+    /// per-piece ASR elapsed ms and request metadata (for history / Dictation Lab)
+    piece_ms: Vec<u64>,
+    piece_asr_req: Vec<Option<Value>>,
     covered_last: bool,
+    /// tail piece PCM retained solely until a covered final window completes (allows single-piece rescue on timeout
+    /// without pinning the entire take's audio in RAM)
+    covered_tail_audio: Option<Vec<f32>>,
     planner: Planner,
     /// the windows heard again: None not back, Some(None) failed or empty, Some(Some(text))
     windows: Vec<(Window, Option<Option<String>>)>,
+    window_ms: Vec<u64>,
+    window_asr_req: Vec<Option<Value>>,
     /// the whole recording heard: None not asked, Some(None) on its way
     whole: Option<Option<Result<String, String>>>,
     asr_ms: u64,
@@ -365,7 +384,8 @@ struct Done {
     cancel_label: &'static str,
     stopped_at: Instant,
     pieces: usize,
-    windows: usize,
+    piece_rows: Vec<Value>,
+    window_rows: Vec<Value>,
     wav: PathBuf,
     context: Option<Context>,
     style_toggles: u32,
@@ -843,11 +863,47 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Warm the polish server's HTTP/HTTPS keep-alive connection for `job` (`"polish"` or `"translate"`), matching macOS
+/// Stage 6c (`cloud_warm`, max_age_frac 0.6 on key-down, 1.0 on key-up). Runs entirely on a detached thread (including
+/// OS credential lookup) so D-Bus / CredReadW never blocks the dictation Engine loop.
+pub(crate) fn warm_cloud_job(runner: &crate::scripts::Runner, job: &str, max_age_frac: f64) {
+    let runner = runner.clone();
+    let job = job.to_string();
+    std::thread::spawn(move || {
+        let payload = super::cloud::payload(&job)
+            .or_else(|| (job == "translate").then(|| super::cloud::payload("polish")).flatten());
+        let Some(c) = payload else { return };
+        if server::ensure(&runner, server::POLISH, "polish.py", &[]).is_err() {
+            return;
+        }
+        if !server::wait_ready(server::POLISH, Duration::from_secs(8)) {
+            return;
+        }
+        let _ = server::call(
+            server::POLISH,
+            &json!({"cmd": "cloud_warm", "cloud": c, "max_age_frac": max_age_frac, "timeout": 4.0}),
+            Duration::from_secs(5),
+            None,
+        );
+    });
+}
+
 /// The speech model loaded at launch (the Mac warms its model at launch too): on the CPU a cold load is ~17 s, and the
-/// first take after starting Blurt waited ~20 s for it (dogfood 11-02). Only when dictation is on, a local model is
-/// here (ready) and chosen — a cloud model has nothing to load.
+/// first take after starting Blurt waited ~20 s for it (dogfood 11-02). Also pre-starts `polish-serve` (without local
+/// weights) when a cloud polish service is connected so the first dictation doesn't pay a 1–3 s cold `uv run`.
 fn prewarm(runner: &crate::scripts::Runner) {
-    if !enabled() || *super::commands::READY.lock().unwrap() != Some(true) || server::running(server::ASR) {
+    if !enabled() || server::under_memory_pressure() {
+        return;
+    }
+    if !server::running(server::POLISH) && cfg().get("polish").and_then(Value::as_str) != Some("off") {
+        let r = runner.clone();
+        std::thread::spawn(move || {
+            if super::cloud::payload("polish").is_some() {
+                let _ = server::ensure(&r, server::POLISH, "polish.py", &[]);
+            }
+        });
+    }
+    if *super::commands::READY.lock().unwrap() != Some(true) || server::running(server::ASR) {
         return;
     }
     let cloud = super::commands::MODELS.lock().unwrap().as_ref().is_some_and(super::flow::speech_models::selected_cloud);
@@ -1316,6 +1372,9 @@ impl Engine {
         self.open_mic();
         let st = self.app.state::<AppState>();
         let runner = st.runner();
+        if cfg().get("polish").and_then(Value::as_str) != Some("off") {
+            warm_cloud_job(&runner, "polish", 0.6);
+        }
         std::thread::spawn(move || {
             let _ = server::ensure(&runner, server::ASR, "transcribe.py", &ASR_ARGS);
         });
@@ -1389,9 +1448,14 @@ impl Engine {
             hard: vec![],
             next_start: 0,
             texts: vec![],
+            piece_ms: vec![],
+            piece_asr_req: vec![],
             covered_last: false,
+            covered_tail_audio: None,
             planner: Planner::new(self.prefs.rehear_window, SR as f64),
             windows: vec![],
+            window_ms: vec![],
+            window_asr_req: vec![],
             whole: None,
             asr_ms: 0,
             failed: None,
@@ -1413,8 +1477,9 @@ impl Engine {
             duration: 0.0,
             cue: start_clip(&self.app).map(|c| CueEraser::new(c.to_vec(), SR as f64)),
         });
-        // Esc is Blurt's while the take listens
+        // Esc is Blurt's while the take listens (dismiss any open in-place translation overlay so it never contends)
         keys_win::ESC_DICTATION.store(true, SeqCst);
+        crate::screen_text::overlay::close(&self.app);
         // what the island said about the last take (nothing heard, copied, its tip, "still listening", "still
         // recognizing") is over — not a failed take's Retry or "Cancelled · Undo"
         drop_toasts(&self.app, &keys::DROPPED_AT_START);
@@ -1520,6 +1585,8 @@ impl Engine {
             t.pieces.push((start, c.end));
             t.hard.push(c.hard);
             t.texts.push(None);
+            t.piece_ms.push(0);
+            t.piece_asr_req.push(None);
             let i = t.pieces.len() - 1;
             jobs.push((Slot::Piece(i), start, c.end, i));
             if rehear {
@@ -1527,6 +1594,8 @@ impl Engine {
                     if w.len() > 1 {
                         let (s, e, first) = (w.start, w.end, w.first);
                         t.windows.push((w, None));
+                        t.window_ms.push(0);
+                        t.window_asr_req.push(None);
                         jobs.push((Slot::Window(t.windows.len() - 1), s, e, first));
                     }
                 }
@@ -1534,7 +1603,7 @@ impl Engine {
         }
         let n = t.n;
         for (slot, s, e, first) in jobs {
-            self.queue_job(n, slot, s, e, first);
+            self.queue_job(n, slot, s, e, first, None);
         }
     }
 
@@ -1554,8 +1623,8 @@ impl Engine {
     }
 
     /// A piece's or a window's audio to the speech worker. `first`: the first piece it covers (its context is the
-    /// text before it).
-    fn queue_job(&self, n: u64, slot: Slot, s: usize, e: usize, first: usize) {
+    /// text before it). `max_s`: optional deadline for bounded key-up rehear (Stage 2g).
+    fn queue_job(&self, n: u64, slot: Slot, s: usize, e: usize, first: usize, max_s: Option<f64>) {
         let t = self
             .take
             .as_ref()
@@ -1579,6 +1648,8 @@ impl Engine {
                 prior: t.prior(first),
                 before: t.before(),
                 temp: true,
+                max_s,
+                record_meta: self.prefs.keep_audio,
             });
         }
     }
@@ -1610,32 +1681,58 @@ impl Engine {
             t.pieces.push((start, end));
             t.hard.push(false);
             t.texts.push(None);
+            t.piece_ms.push(0);
+            t.piece_asr_req.push(None);
         }
-        let mut jobs: Vec<(Slot, usize, usize, usize)> = vec![];
+        // Key-up cloud warm (Stage 6c + 3cd3767d): reuses any live pooled socket (max_age_frac=1.0) or opens one
+        // while final ASR runs so cloud polish/translate doesn't pay TCP+TLS handshake after ASR finishes.
+        let polish_on = cfg().get("polish").and_then(Value::as_str) != Some("off");
+        if (polish_on && t.style.polishes()) || t.translate {
+            let runner = self.app.state::<AppState>().runner();
+            if polish_on && t.style.polishes() {
+                warm_cloud_job(&runner, "polish", 1.0);
+            }
+            if t.translate {
+                warm_cloud_job(&runner, "translate", 1.0);
+            }
+        }
+        let mut jobs: Vec<(Slot, usize, usize, usize, Option<f64>)> = vec![];
         let np = t.pieces.len();
         if self.prefs.rehear && np > 0 {
-            // the open window (the pieces since the last one) is what is left: heard once, the last piece only there
+            // the open window (the pieces since the last one) is what is left: heard once, bounded by keyUpCap
+            // (Stage 2g: max(2.5, min(5.0, audio_s * 0.25 + 1.5)) so a slow rehear never stalls paste)
             let (s, e) = t.pieces[np - 1];
             let w = t.planner.finish(np - 1, s, e);
             if w.len() > 1 {
                 let (ws, we, first) = (w.start, w.end, w.first);
+                let audio_s = we.saturating_sub(ws) as f64 / SR as f64;
+                let cap = (audio_s * 0.25 + 1.5).clamp(2.5, 5.0);
                 t.windows.push((w, None));
-                jobs.push((Slot::Window(t.windows.len() - 1), ws, we, first));
+                t.window_ms.push(0);
+                t.window_asr_req.push(None);
+                jobs.push((Slot::Window(t.windows.len() - 1), ws, we, first, Some(cap)));
                 t.covered_last = last_piece;
+                if last_piece {
+                    t.covered_tail_audio = Some(t.audio[start.min(t.audio.len())..end.min(t.audio.len())].to_vec());
+                }
             }
         }
         if last_piece && !t.covered_last {
-            jobs.push((Slot::Piece(np - 1), start, end, np - 1));
+            jobs.push((Slot::Piece(np - 1), start, end, np - 1, None));
         }
         let n = t.n;
         let _ = std::fs::create_dir_all(audio_dir());
         let _ = mic::write_wav(&t.wav(), &t.audio);
         if whole && !streamed {
-            let _ = self.asr.send(Job { n, slot: Slot::Whole, wav: t.wav(), prior: String::new(), before: t.before(), temp: false });
+            let _ = self.asr.send(Job { n, slot: Slot::Whole, wav: t.wav(), prior: String::new(), before: t.before(), temp: false, max_s: None, record_meta: false });
         }
         self.flight.push_back(t);
-        for (slot, s, e, first) in jobs {
-            self.queue_job(n, slot, s, e, first);
+        for (slot, s, e, first, max_s) in jobs {
+            self.queue_job(n, slot, s, e, first, max_s);
+        }
+        // Release full take PCM (up to ~19.2 MB) immediately after writing WAV & slicing piece jobs (edb8d542).
+        if let Some(t) = self.flight.back_mut() {
+            t.audio = Vec::new();
         }
         self.close_mic();
         sound(&self.app, "stop", self.prefs.stop_sound);
@@ -1783,7 +1880,7 @@ impl Engine {
         }
     }
 
-    fn heard(&mut self, n: u64, slot: Slot, r: Result<String, String>, ms: u64) {
+    fn heard(&mut self, n: u64, slot: Slot, r: Result<(String, Option<Value>), String>, ms: u64) {
         if dropped(n) {
             return;
         }
@@ -1795,12 +1892,19 @@ impl Engine {
         };
         let Some(t) = t else { return };
         t.asr_ms += ms;
+        let mut rescue_tail: Option<(usize, Vec<f32>, String, AsrCtx, String)> = None;
         match slot {
             Slot::Piece(i) => match r {
-                Ok(s) => {
+                Ok((s, req)) => {
                     let s = after_hard_cut(&t.hard, &t.texts, i, s);
                     if let Some(x) = t.texts.get_mut(i) {
                         *x = Some(s);
+                    }
+                    if let Some(m) = t.piece_ms.get_mut(i) {
+                        *m = ms;
+                    }
+                    if let Some(ar) = t.piece_asr_req.get_mut(i) {
+                        *ar = req;
                     }
                 }
                 Err(code) => {
@@ -1812,18 +1916,48 @@ impl Engine {
             },
             Slot::Window(k) => {
                 let covers_last = t.covered_last && t.windows.get(k).is_some_and(|(w, _)| w.last + 1 == t.texts.len());
+                if let Some(m) = t.window_ms.get_mut(k) {
+                    *m = ms;
+                }
                 let answer = match r {
-                    Ok(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-                    Ok(_) => {
-                        // nothing for heard speech: the pieces' transcripts stay (a covered piece: the safety path)
-                        if covers_last {
-                            t.failed.get_or_insert("empty_window".into());
+                    Ok((s, req)) if !s.trim().is_empty() => {
+                        if let Some(ar) = t.window_asr_req.get_mut(k) {
+                            *ar = req;
+                        }
+                        let trimmed = s.trim().to_string();
+                        // Guard against rehear truncation (stitch::rehear_loss, matching Mac DictationStream):
+                        // join already-heard pieces with stitch::join_pieces so English word spacing is preserved.
+                        let pauses = t.pauses();
+                        let heard_pieces: String = t.windows.get(k).map(|(w, _)| {
+                            let s = w.first.min(t.texts.len());
+                            let e = (if covers_last { w.last } else { w.last + 1 }).min(t.texts.len());
+                            let mut parts: Vec<&str> = Vec::new();
+                            let mut ps: Vec<Option<f64>> = Vec::new();
+                            for idx in s..e {
+                                if let Some(txt) = t.texts[idx].as_deref() {
+                                    parts.push(txt);
+                                    ps.push(pauses.get(idx).copied().flatten());
+                                }
+                            }
+                            stitch::join_pieces(&parts, &ps)
+                        }).unwrap_or_default();
+                        if !heard_pieces.is_empty() && stitch::rehear_loss(&heard_pieces, &trimmed).is_some() {
+                            None
+                        } else {
+                            Some(trimmed)
+                        }
+                    }
+                    Ok((_, req)) => {
+                        if let Some(ar) = t.window_asr_req.get_mut(k) {
+                            *ar = req;
                         }
                         None
                     }
                     Err(code) => {
-                        if covers_last {
-                            t.failed.get_or_insert(code);
+                        // rehear_timeout or transient window error: soft fallback to pieces (Stage 2g); never trigger
+                        // whole-take re-transcription when only the covered tail piece needs rescuing.
+                        if code != "rehear_timeout" && !covers_last {
+                            eprintln!("dictation: window {k} rehear skipped ({code})");
                         }
                         None
                     }
@@ -1831,25 +1965,50 @@ impl Engine {
                 if let Some(w) = t.windows.get_mut(k) {
                     w.1 = Some(answer);
                 }
-                if covers_last && t.windows[k].1 == Some(None) {
-                    // the covered piece has no transcript of its own: the whole recording decides
-                    t.covered_last = false;
-                    if let Some(x) = t.texts.last_mut() {
-                        x.get_or_insert_with(String::new);
+                if covers_last {
+                    let tail_pcm = t.covered_tail_audio.take();
+                    if t.windows[k].1 == Some(None) {
+                        // Soft fallback (Stage 2g): rescue ONLY the covered tail piece instead of re-transcribing the
+                        // entire recording via Slot::Whole.
+                        t.covered_last = false;
+                        let last_idx = t.texts.len().saturating_sub(1);
+                        if let Some(pcm) = tail_pcm {
+                            rescue_tail = Some((last_idx, pcm, t.prior(last_idx), t.before(), t.id.clone()));
+                        } else {
+                            t.failed.get_or_insert("empty_window".into());
+                            if let Some(x) = t.texts.last_mut() {
+                                x.get_or_insert_with(String::new);
+                            }
+                        }
                     }
                 }
             }
             // the stream couldn't be opened (no server yet, a dropped connection): the whole recording, sent once
             Slot::Whole if r.as_ref().err().is_some_and(|c| c == "stream_failed") => {
-                let job = Job { n, slot: Slot::Whole, wav: t.wav(), prior: String::new(), before: t.before(), temp: false };
+                let job = Job { n, slot: Slot::Whole, wav: t.wav(), prior: String::new(), before: t.before(), temp: false, max_s: None, record_meta: false };
                 let _ = self.asr.send(job);
             }
-            Slot::Whole => t.whole = Some(Some(r)),
+            Slot::Whole => t.whole = Some(Some(r.map(|(s, _)| s))),
+        }
+        if let Some((last_idx, pcm, prior, before, id)) = rescue_tail {
+            let dir = audio_dir().join("pieces");
+            let _ = std::fs::create_dir_all(&dir);
+            let wav = dir.join(format!("{id}-{last_idx}.wav"));
+            if mic::write_wav(&wav, &pcm).is_ok() {
+                let _ = self.asr.send(Job { n, slot: Slot::Piece(last_idx), wav, prior, before, temp: true, max_s: None, record_meta: self.prefs.keep_audio });
+            } else if let Some(t) = self.flight.iter_mut().find(|t| t.n == n) {
+                t.failed.get_or_insert("empty_window".into());
+                if let Some(x) = t.texts.last_mut() {
+                    x.get_or_insert_with(String::new);
+                }
+            }
         }
         if listening {
-            let live = t.live();
-            crate::remote::live(&live); // Blurt on the phone: the words so far
-            island::send(&self.app, json!({"op": "live", "text": live}));
+            if let Some(t) = self.take.as_ref() {
+                let live = t.live();
+                crate::remote::live(&live); // Blurt on the phone: the words so far
+                island::send(&self.app, json!({"op": "live", "text": live}));
+            }
         }
         self.finish_ready();
     }
@@ -1870,6 +2029,8 @@ impl Engine {
                     prior: String::new(),
                     before: t.before(),
                     temp: false,
+                    max_s: None,
+                    record_meta: false,
                 };
                 let _ = self.asr.send(job);
                 break;
@@ -1891,6 +2052,9 @@ impl Engine {
             match outcome {
                 Err(code) => self.recognition_failed(&t, &code),
                 Ok(raw) if raw.trim().is_empty() => {
+                    if let Some(l) = LOOPED.lock().unwrap().as_mut() {
+                        l.remove(&t.n);
+                    }
                     if self.reformat_after.as_deref() == Some(t.id.as_str()) {
                         self.reformat_after = None;
                     }
@@ -1915,6 +2079,64 @@ impl Engine {
                         self.handed.pop_front();
                     }
                     line().lock().unwrap().queued.push_back(t.id.clone());
+                    let keep_audio = self.prefs.keep_audio;
+                    let pauses = t.pauses();
+                    let piece_rows: Vec<Value> = t.pieces.iter().enumerate().map(|(i, &(s, e))| {
+                        let txt = t.texts.get(i).and_then(|x| x.as_deref()).unwrap_or("");
+                        let covered = t.covered_last && i + 1 == t.pieces.len();
+                        let mut o = json!({
+                            "index": i,
+                            "start": ((s as f64 / SR as f64) * 100.0).round() / 100.0,
+                            "end": ((e as f64 / SR as f64) * 100.0).round() / 100.0,
+                            "hard": t.hard.get(i).copied().unwrap_or(false),
+                            "raw": txt,
+                            "asr_text": txt,
+                            "asr_ms": t.piece_ms.get(i).copied().unwrap_or(0),
+                            "pause_after": pauses.get(i).copied().flatten().map(|g| (g * 100.0).round() / 100.0),
+                        });
+                        if covered {
+                            o["covered"] = json!(true);
+                        }
+                        if keep_audio {
+                            if let Some(Some(req)) = t.piece_asr_req.get(i) {
+                                o["asr_req"] = req.clone();
+                            }
+                        }
+                        o
+                    }).collect();
+                    let window_rows: Vec<Value> = t.windows.iter().enumerate().map(|(k, (w, res))| {
+                        let ans_opt = res.as_ref().and_then(|x| x.as_deref());
+                        let ans = ans_opt.unwrap_or("");
+                        let s = w.first.min(t.texts.len());
+                        let e = (w.last + 1).min(t.texts.len());
+                        let mut parts: Vec<&str> = Vec::new();
+                        let mut ps: Vec<Option<f64>> = Vec::new();
+                        for idx in s..e {
+                            if let Some(txt) = t.texts[idx].as_deref() {
+                                parts.push(txt);
+                                ps.push(pauses.get(idx).copied().flatten());
+                            }
+                        }
+                        let p_text = stitch::join_pieces(&parts, &ps);
+                        let ms = t.window_ms.get(k).copied().unwrap_or(0);
+                        let members: Vec<usize> = (w.first..=w.last).collect();
+                        let mut o = json!({
+                            "index": k,
+                            "pieces": members,
+                            "start": ((w.start as f64 / SR as f64) * 100.0).round() / 100.0,
+                            "end": ((w.end as f64 / SR as f64) * 100.0).round() / 100.0,
+                            "pieces_text": p_text,
+                            "raw": ans,
+                            "asr_ms": ms,
+                            "heard_again": ans_opt.is_some(),
+                        });
+                        if keep_audio {
+                            if let Some(Some(req)) = t.window_asr_req.get(k) {
+                                o["asr_req"] = req.clone();
+                            }
+                        }
+                        o
+                    }).collect();
                     let _ = self.paste.send(Done {
                         id: t.id.clone(),
                         wall: t.wall,
@@ -1924,13 +2146,14 @@ impl Engine {
                         style: t.style,
                         translate: t.translate,
                         duration: t.duration,
-                        keep_audio: self.prefs.keep_audio,
+                        keep_audio,
                         keep_history: self.prefs.keep_history,
                         cancel_label: self.prefs.cancel_key.label(),
                         asr_ms: t.asr_ms,
                         stopped_at: t.stopped_at.unwrap_or_else(Instant::now),
                         pieces: t.texts.len(),
-                        windows: t.windows.iter().filter(|(_, r)| matches!(r, Some(Some(_)))).count(),
+                        piece_rows,
+                        window_rows,
                         wav: t.wav(),
                         context: t.context.clone(),
                         style_toggles: t.style_toggles,
@@ -1950,6 +2173,9 @@ impl Engine {
     /// The speech model couldn't recognise the take: its recording stays, a history row says so, the island says
     /// what failed — with Retry (or Download… when there is no model).
     fn recognition_failed(&mut self, t: &Take, code: &str) {
+        if let Some(l) = LOOPED.lock().unwrap().as_mut() {
+            l.remove(&t.n);
+        }
         if self.reformat_after.as_deref() == Some(t.id.as_str()) {
             self.reformat_after = None;
         }
@@ -2001,9 +2227,14 @@ impl Engine {
             hard: vec![],
             next_start: 0,
             texts: vec![],
+            piece_ms: vec![],
+            piece_asr_req: vec![],
             covered_last: false,
+            covered_tail_audio: None,
             planner: Planner::new(self.prefs.rehear_window, SR as f64),
             windows: vec![],
+            window_ms: vec![],
+            window_asr_req: vec![],
             whole: Some(None),
             asr_ms: 0,
             failed: None,
@@ -2025,7 +2256,7 @@ impl Engine {
             duration: m.duration,
             cue: None,
         };
-        let _ = self.asr.send(Job { n, slot: Slot::Whole, wav, prior: String::new(), before: AsrCtx::default(), temp: false });
+        let _ = self.asr.send(Job { n, slot: Slot::Whole, wav, prior: String::new(), before: AsrCtx::default(), temp: false, max_s: None, record_meta: false });
         self.flight.push_back(t);
         self.sync_pending();
         self.show();
@@ -2422,6 +2653,8 @@ impl Engine {
 }
 
 /// The field around the cursor in the app in front (never a password field), and the window's title.
+/// For terminals (`apps::is_terminal`), the cleaned screen tail goes only into `c.screen` (Stage 4a: never sent to ASR
+/// or polish, recorded in history only when keep_audio is on, stripped from feedback bundles).
 fn read_context(front: Option<&Front>) -> Option<Context> {
     let me = std::process::id();
     let f = front.filter(|f| f.pid != me)?;
@@ -2429,15 +2662,25 @@ fn read_context(front: Option<&Front>) -> Option<Context> {
     if focus.password || (focus.pid != 0 && focus.pid != f.pid) {
         return None;
     }
-    let mut c = match focus.field {
-        Some(fd) if fd.cursor_known => Context::around(&fd.text, fd.sel_start, fd.sel_len),
-        // a value without a cursor to read: the text is taken as what comes before it
-        Some(fd) => Context::around(&fd.text, usize::MAX, 0),
-        None => Context::default(),
+    let is_term = apps::is_terminal(Some(&f.exe));
+    let mut c = if is_term {
+        let mut ctx = Context::default();
+        if let Some(fd) = focus.field {
+            ctx.screen = super::context::terminal_tail(&fd.text, 6000, 500);
+        }
+        ctx
+    } else {
+        match focus.field {
+            Some(fd) if fd.truncated_tail => Context::default(),
+            Some(fd) if fd.cursor_known => Context::around(&fd.text, fd.sel_start, fd.sel_len),
+            // a value without a cursor to read: the text is taken as what comes before it
+            Some(fd) => Context::around(&fd.text, usize::MAX, 0),
+            None => Context::default(),
+        }
     };
     c.title = ins::window_title(f.hwnd);
     c.app = Some(apps::stem(&f.exe));
-    (!c.is_empty()).then_some(c)
+    (!c.is_empty() || !c.screen.is_empty()).then_some(c)
 }
 
 /// The microphone wouldn't open: "Microphone access not allowed · Open settings" when Windows' privacy switches say
@@ -2546,7 +2789,7 @@ fn stream_take(app: AppHandle, back: Sender<Msg>, n: u64, rx: Receiver<StreamMsg
         // the service's own wait after key-up (10 s + its backlog), a little more for the answer to come back
         let wait = Duration::from_secs_f64(15.0 + 0.4 * seconds);
         let r = match st.finish(wait, &|| dropped(n)) {
-            Some(v) if v["ok"] == json!(true) => Ok(v["text"].as_str().unwrap_or("").trim().to_string()),
+            Some(v) if v["ok"] == json!(true) => Ok((v["text"].as_str().unwrap_or("").trim().to_string(), None)),
             Some(v) => Err(v["code"].as_str().unwrap_or("error").to_string()),
             None if dropped(n) => Err("cancelled".into()),
             None => Err("timeout".into()),
@@ -2581,6 +2824,10 @@ struct Job {
     before: AsrCtx,
     /// a piece's or a window's own file: removed once heard (the whole recording stays)
     temp: bool,
+    /// bounded key-up rehear deadline (seconds, Stage 2g)
+    max_s: Option<f64>,
+    /// collect `asr_req` telemetry (only logged when `keep_audio` is enabled; skips vocab.json reads otherwise)
+    record_meta: bool,
 }
 
 /// One worker: pieces and windows are recognised in the order they were said (one warm server, one at a time). A
@@ -2600,7 +2847,7 @@ fn asr_worker(app: AppHandle, back: Sender<Msg>) -> Sender<Job> {
             let runner = app.state::<AppState>().runner();
             let give_up = move || dropped(n);
             LOOPED_NOW.with(|c| c.set(Some(n)));
-            let r = recognise_with(&runner, &j.wav, &j.prior, Some("dictation"), &j.before, Some(&give_up));
+            let r = recognise_with_meta(&runner, &j.wav, &j.prior, Some("dictation"), &j.before, j.max_s, j.record_meta, Some(&give_up));
             LOOPED_NOW.with(|c| c.set(None));
             if j.temp {
                 let _ = std::fs::remove_file(&j.wav);
@@ -2626,19 +2873,21 @@ pub(super) fn recognise(
     prior: &str,
     purpose: Option<&str>,
 ) -> Result<String, String> {
-    recognise_with(runner, wav, prior, purpose, &AsrCtx::default(), None)
+    recognise_with_meta(runner, wav, prior, purpose, &AsrCtx::default(), None, false, None).map(|(s, _)| s)
 }
 
-/// `recognise` with the field's text before the cursor (`before`: a model with `field_context_chars` hears it; the
-/// server neither logs it nor answers it back) and a way to give up while the answer is out (Esc).
-pub(super) fn recognise_with(
+/// `recognise` with field context, optional bounded deadline (`max_s`, Stage 2g), and `asr_req` telemetry (Stage 2e).
+#[allow(clippy::too_many_arguments)]
+fn recognise_with_meta(
     runner: &crate::scripts::Runner,
     wav: &std::path::Path,
     prior: &str,
     purpose: Option<&str>,
     field: &AsrCtx,
+    max_s: Option<f64>,
+    record_meta: bool,
     give_up: Option<&dyn Fn() -> bool>,
-) -> Result<String, String> {
+) -> Result<(String, Option<Value>), String> {
     if !server::running(server::ASR) {
         // started for this take: its model loads first (a take waiting now says "Loading the speech model")
         ASR_LOADING.store(true, SeqCst);
@@ -2664,26 +2913,66 @@ pub(super) fn recognise_with(
     if let Some(p) = purpose {
         req["purpose"] = json!(p);
     }
+    if let Some(m) = max_s {
+        req["max_s"] = json!(m);
+    }
     for (k, v) in [("before", &field.before), ("hint", &field.hint), ("app", &field.app)] {
         if !v.is_empty() {
             req[k] = json!(v);
         }
     }
-    // a model load plus 1.5× the audio at most; a hung server is told well before (server.rs `hung`)
-    let timeout = Duration::from_secs_f64(AsrFailure::server_timeout(wav_seconds(wav)));
+    // a model load plus 1.5× the audio at most; bounded rehear caps the socket wait too
+    let base_timeout = AsrFailure::server_timeout(wav_seconds(wav));
+    let timeout = Duration::from_secs_f64(match max_s {
+        Some(m) => base_timeout.min(m + 2.0),
+        None => base_timeout,
+    });
     match server::call(server::ASR, &req, timeout, give_up) {
         Some(v) if v["ok"] == json!(true) => {
             // the speech model looped and the server cut it (transcribe.py FunAsrOnnx): words may be missing — the
             // take is typed, but a double tap never sends it
             if v["looped"] == json!(true) {
                 if let Some(n) = LOOPED_NOW.with(|c| c.get()) {
-                    LOOPED.lock().unwrap().get_or_insert_with(HashSet::new).insert(n);
+                    if !dropped(n) {
+                        LOOPED.lock().unwrap().get_or_insert_with(HashSet::new).insert(n);
+                    }
                 }
             }
-            Ok(v["text"].as_str().unwrap_or("").trim().to_string())
+            let asr_req = if record_meta {
+                let tag = v.get("tag");
+                let active_terms: Vec<String> = vocab()
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| t.get("term").and_then(Value::as_str).map(String::from))
+                    .collect();
+                let vocab_head: Vec<&str> = active_terms.iter().take(12).map(String::as_str).collect();
+                let mut m = json!({
+                    "model": v["model"],
+                    "language": language,
+                    "prior_len": prior.chars().count(),
+                    "before_len": field.before.chars().count(),
+                    "hint_len": field.hint.chars().count(),
+                    "vocab_count": active_terms.len(),
+                    "vocab_head": vocab_head,
+                    "echo": tag.and_then(|t| t["echo"].as_bool()).or(v["echo"].as_bool()).unwrap_or(false),
+                    "context_dump": tag.and_then(|t| t["context_dump"].as_bool()).or(v["context_dump"].as_bool()).unwrap_or(false),
+                });
+                if !field.app.is_empty() {
+                    m["app"] = json!(field.app);
+                }
+                if let Some(ts) = v.get("terms").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                    m["terms"] = json!(ts);
+                }
+                Some(m)
+            } else {
+                None
+            };
+            Ok((v["text"].as_str().unwrap_or("").trim().to_string(), asr_req))
         }
         Some(v) => Err(v["code"].as_str().unwrap_or("error").to_string()),
         None if give_up.is_some_and(|g| g()) => Err("cancelled".into()),
+        None if max_s.is_some() => Err("rehear_timeout".into()),
         None => Err("asr_slow".into()),
     }
 }
@@ -2876,7 +3165,11 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
                     send_policy::Decision::Skip { reason } => skip_why.set(Some(reason)),
                 }
             };
-            let seen = paste_and_land(&text, focus.as_ref().and_then(|f| f.field.as_ref()), &mut on_return);
+            let seen = paste_and_land(
+                &text,
+                focus.as_ref().and_then(|f| f.field.as_ref()).filter(|f| !f.truncated_tail),
+                &mut on_return,
+            );
             // the field showing the text confirms it, whatever its role
             confirmed = c || seen.is_some();
             "pasted"
@@ -3339,7 +3632,7 @@ fn replace_last(lp: &mut LastPaste, text: &str) -> Replace {
         return Replace::Copy;
     }
     let Some(f) = ins::focus_read(true).filter(|f| f.pid == lp.pid && !f.password) else { return Replace::Copy };
-    let Some(field) = f.field else { return Replace::Copy };
+    let Some(field) = f.field.filter(|f| !f.truncated_tail) else { return Replace::Copy };
     let Some((start, len)) = super::learn::span(&field.text, &lp.typed, &lp.prefix, &lp.suffix, lp.location) else {
         // the user changed it: never overwritten — what they see now is what gets re-styled and copied (v0.9 dogfood:
         // their 方案→计划 fix was missing from the copy)
@@ -3358,7 +3651,7 @@ fn replace_last(lp: &mut LastPaste, text: &str) -> Replace {
     // the watch of the old text ends without learning: the text is being replaced
     WATCH_SKIP.store(WATCH_GEN.load(SeqCst), SeqCst);
     WATCH_GEN.fetch_add(1, SeqCst);
-    let before = ins::Field { text: field.text.clone(), sel_start: start, sel_len: len, cursor_known: true };
+    let before = ins::Field { text: field.text.clone(), sel_start: start, sel_len: len, cursor_known: true, truncated_tail: false };
     paste_and_land(&fitted, Some(&before), &mut || {});
     lp.typed = fitted;
     lp.location = start;
@@ -3380,7 +3673,14 @@ fn start_watch(app: &AppHandle, pid: u32, typed: &str, location: usize) {
     let (app, typed) = (app.clone(), typed.to_string());
     std::thread::spawn(move || {
         use super::learn;
-        let Some(text) = ins::focus_read(true).filter(|f| f.pid == pid).and_then(|f| f.field).map(|f| f.text) else { return };
+        let Some(text) = ins::focus_read(true)
+            .filter(|f| f.pid == pid)
+            .and_then(|f| f.field)
+            .filter(|f| !f.truncated_tail)
+            .map(|f| f.text)
+        else {
+            return;
+        };
         let Some((prefix, suffix, near)) = learn::anchors(&text, &typed, location) else { return };
         let mut w = learn::EditWatch::new(&typed);
         let max = typed.encode_utf16().count() * 3 + 200;
@@ -3396,7 +3696,14 @@ fn start_watch(app: &AppHandle, pid: u32, typed: &str, location: usize) {
             if t0.elapsed().as_secs_f64() >= learn::SECONDS {
                 break;
             }
-            let Some(now) = ins::focus_read(true).filter(|f| f.pid == pid).and_then(|f| f.field).map(|f| f.text) else { break };
+            let Some(now) = ins::focus_read(true)
+                .filter(|f| f.pid == pid)
+                .and_then(|f| f.field)
+                .filter(|f| !f.truncated_tail)
+                .map(|f| f.text)
+            else {
+                break;
+            };
             match learn::locate(&now, &prefix, &suffix, near, max) {
                 Some(span) => w.saw(&span),
                 None => break,
@@ -3462,6 +3769,25 @@ pub(super) struct Polished {
     pub(super) cloud_error: Option<String>,
     /// a translation asked for and not made: why ("unavailable": no service; the cloud's code; "refused_…")
     pub(super) translate_error: Option<String>,
+    /// Stage 1-6 telemetry (matches Mac DictationHistory): path, applied vocab terms, repairs, stripped unspoken
+    /// terms, structuring elapsed ms, and per-call cloud timing records.
+    pub(super) polish_path: Option<String>,
+    pub(super) terms_applied: Vec<String>,
+    pub(super) repaired: Vec<String>,
+    pub(super) unspoken: Vec<String>,
+    pub(super) structure_ms: Option<u64>,
+    pub(super) cloud_timings: Vec<Value>,
+}
+
+impl Polished {
+    /// Serialized `cloud` history field: a single object when 1 call ran, array when >1, None when empty.
+    pub(super) fn cloud_json(&self) -> Option<Value> {
+        match self.cloud_timings.len() {
+            0 => None,
+            1 => Some(self.cloud_timings[0].clone()),
+            _ => Some(Value::Array(self.cloud_timings.clone())),
+        }
+    }
 }
 
 fn vocab() -> Value {
@@ -3472,6 +3798,22 @@ fn vocab() -> Value {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(json!({}));
     json!(super::words::active(&v))
+}
+
+fn active_vocab_term_set() -> HashSet<String> {
+    vocab()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.get("term").and_then(Value::as_str).map(|s| s.to_ascii_lowercase()))
+        .collect()
+}
+
+fn str_vec(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        .unwrap_or_default()
 }
 
 /// `polish` of a text heard (also the Dictation page's Retry, history.rs): `app` the exe it goes into, without ".exe".
@@ -3486,10 +3828,9 @@ pub(super) fn polish_text(
     polish_full(runner, raw, app.as_deref(), None, style, translate, None)
 }
 
-/// Cloud polish (Light), the Structured pass and translation, through the warm polish server — only with a cloud
-/// service connected: Windows has no local polish model (docs/design/windows-models.md). Polish gets the app's variant
-/// (terminal, chat) and the field around the cursor. `give_up`: Esc while it polishes — the text goes in as heard.
-/// Any failure types the recogniser's text.
+/// Cloud polish (Light), the Structured pass (with `light: true` + `variant` — Stage 2-6 parity) and translation,
+/// through the warm polish server. Style::Auto runs Structure and Light concurrently against polish-serve's
+/// 6-thread pool (Stage 6d) so non-list takes pay max() instead of sum() RTT.
 fn polish_full(
     runner: &crate::scripts::Runner,
     raw: &str,
@@ -3497,7 +3838,7 @@ fn polish_full(
     context: Option<&Context>,
     style: Style,
     translate: bool,
-    give_up: Option<&dyn Fn() -> bool>,
+    give_up: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Polished {
     let variant = apps::polish_variant(app);
     let plain = Polished {
@@ -3513,9 +3854,18 @@ fn polish_full(
         translated: false,
         cloud_error: None,
         translate_error: None,
+        polish_path: Some("none".into()),
+        terms_applied: vec![],
+        repaired: vec![],
+        unspoken: vec![],
+        structure_ms: None,
+        cloud_timings: vec![],
     };
     // Verbatim types what the speech model wrote (record.dictation.polish off is Verbatim everywhere)
-    let polish_on = cfg().get("polish").and_then(Value::as_str) != Some("off") && style.polishes();
+    let mut polish_on = cfg().get("polish").and_then(Value::as_str) != Some("off") && style.polishes();
+    if polish_on && stitch::nothing_to_polish(raw) {
+        polish_on = false;
+    }
     let cloud = super::cloud::payload("polish");
     let tcloud = super::cloud::payload("translate").or_else(|| cloud.clone());
     if (cloud.is_none() || !polish_on) && !(translate && tcloud.is_some()) {
@@ -3535,10 +3885,13 @@ fn polish_full(
     }
     let skipped = || give_up.is_some_and(|g| g());
     let t0 = Instant::now();
-    // Settings → Dictation's Polish time limit (record.dictation.polish_timeout_ms, the Mac's key) replaces the 4 s base
+    // Settings → Dictation's Polish time limit (record.dictation.polish_timeout_ms) & structure_timeout_ms (6cefbf68)
     let base = cfg().get("polish_timeout_ms").and_then(Value::as_f64).map_or(4.0, |ms| (ms / 1000.0).max(0.5));
-    let budget = base + 0.006 * raw.chars().count() as f64;
-    let ctx = match context {
+    let char_pad = 0.006 * raw.chars().count() as f64;
+    let light_budget = base + char_pad;
+    let struct_base = cfg().get("structure_timeout_ms").and_then(Value::as_f64).map_or(10.0, |ms| (ms / 1000.0).max(1.0));
+    let struct_budget = struct_base.max(base) + char_pad;
+    let mut ctx = match context {
         Some(c) => {
             let mut j = c.polish_json();
             j["app"] = json!(app.map(apps::stem));
@@ -3546,74 +3899,186 @@ fn polish_full(
         }
         None => json!({ "app": app.map(apps::stem) }),
     };
+    if let Some(a) = app {
+        let recent = super::history::recent(a, chrono::Local::now());
+        if !recent.is_empty() {
+            ctx["recent"] = json!(recent);
+        }
+    }
+    let vocab_val = vocab();
     let mut text = raw.to_string();
     let mut out = Polished {
         context_used: context.is_some_and(|c| !c.is_empty()),
         ..plain
     };
     if let (Some(c), true) = (&cloud, polish_on) {
-        let ask = |structure: bool| -> Result<Value, String> {
+        let has_fb = c.get("fallbacks").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+        let ask = |structure: bool| -> (Result<Value, String>, u64) {
+            let call_t0 = Instant::now();
+            let (budget, fb_pad) = if structure {
+                (struct_budget, if has_fb { 6.0 } else { 0.0 })
+            } else {
+                (light_budget, if has_fb { 3.5 } else { 0.0 })
+            };
             let mut req = if structure {
-                json!({"cmd": "structure", "text": raw, "timeout": budget * 2.0, "vocab": vocab(), "context": ctx, "cloud": c, "local_fallback": false})
+                // Stage 2b-6: send light=true + variant on structure so polish.py runs structure_light_system
+                // (with WRITTEN_FORMS, LIGHT rules, vocab, context, variant, and STRUCTURE_LIGHT_EXAMPLES).
+                json!({"cmd": "structure", "text": raw, "light": true, "timeout": budget, "vocab": vocab_val, "context": ctx, "cloud": c, "local_fallback": false})
             } else {
                 // no local model to fall back on (Windows): the cloud's failure is the reason (polish.py `local_fallback`)
-                json!({"cmd": "polish", "text": raw, "timeout": budget, "vocab": vocab(), "context": ctx, "cloud": c, "local_fallback": false})
+                json!({"cmd": "polish", "text": raw, "timeout": budget, "vocab": vocab_val, "context": ctx, "cloud": c, "local_fallback": false})
             };
-            if let (Some(v), false) = (variant, structure) {
+            if let Some(v) = variant {
                 req["variant"] = json!(v);
             }
-            let wait = if structure { budget * 2.0 } else { budget } + 3.0;
-            match server::call(server::POLISH, &req, Duration::from_secs_f64(wait), give_up) {
+            let wait = budget + fb_pad + 3.0;
+            let give_up_dyn = give_up.map(|g| g as &dyn Fn() -> bool);
+            let res = match server::call(server::POLISH, &req, Duration::from_secs_f64(wait), give_up_dyn) {
                 Some(v) if v["ok"] == json!(true) && !v["text"].as_str().unwrap_or("").trim().is_empty() => Ok(v),
                 Some(v) => Err(v["code"].as_str().or(v["reason"].as_str()).unwrap_or("error").to_string()),
                 None => Err(if skipped() { "skipped" } else { "timeout" }.into()),
+            };
+            (res, call_t0.elapsed().as_millis() as u64)
+        };
+        let record_timing = |timings: &mut Vec<Value>, v: &Value, call_ms: u64| {
+            if let Some(mut ct) = v.get("cloud_timing").cloned().filter(Value::is_object) {
+                let total = ct.get("total_ms").and_then(Value::as_u64).unwrap_or(0);
+                ct["wait_ms"] = json!(call_ms.saturating_sub(total));
+                if total > 2000 || call_ms > 2000 {
+                    eprintln!("dictation_cloud_slow: {ct}");
+                }
+                timings.push(ct);
             }
         };
-        let take = |out: &mut Polished, v: &Value| {
+        let record_timeout = |timings: &mut Vec<Value>, call_ms: u64, why: &str| {
+            if why == "timeout" {
+                let ct = json!({"outcome": "timeout", "total_ms": call_ms, "wait_ms": 0});
+                eprintln!("dictation_cloud_slow: {ct}");
+                timings.push(ct);
+            }
+        };
+        let apply_meta = |out: &mut Polished, v: &Value, path_name: &str| {
             out.fell_back = v["fell_back"] == json!(true);
             out.reason = v["reason"].as_str().map(String::from);
-            // the cloud's own failure ("cloud_network" as the reason of a pass that fell back)
             out.cloud_error = v["cloud_error"]
                 .as_str()
                 .or(out.reason.as_deref().filter(|r| out.fell_back && r.starts_with("cloud_")))
                 .map(|e| e.trim_start_matches("cloud_").to_string());
             out.model = v["model"].as_str().map(String::from);
+            out.polish_path = Some(if out.fell_back { "none" } else { path_name }.into());
+            out.terms_applied = str_vec(v, "terms");
+            out.repaired = str_vec(v, "repaired");
+            out.unspoken = str_vec(v, "unspoken");
         };
-        // Structured / Auto: one structuring pass over the whole take; Auto types it only when it made a list
-        let mut structured: Option<String> = None;
-        if style.structures() {
-            match ask(true) {
-                Ok(v) => {
-                    take(&mut out, &v);
-                    structured = v["text"].as_str().map(String::from);
+
+        if skipped() {
+            out.fell_back = true;
+            out.reason = Some("skipped".into());
+            out.polish_path = Some("none".into());
+        } else if style == Style::Auto {
+            // Stage 6d: run Structure (light=true) and Light concurrently against polish-serve's 6-thread pool so
+            // Auto pays max(RTT_light, RTT_structure) instead of sum().
+            let ((struct_res, struct_ms), (light_res, light_ms)) = std::thread::scope(|s| {
+                let h_struct = s.spawn(|| ask(true));
+                let h_light = s.spawn(|| ask(false));
+                (
+                    h_struct.join().unwrap_or((Err("error".into()), 0)),
+                    h_light.join().unwrap_or((Err("error".into()), 0)),
+                )
+            });
+            out.structure_ms = Some(struct_ms);
+            match &struct_res {
+                Ok(sv) => record_timing(&mut out.cloud_timings, sv, struct_ms),
+                Err(w) => record_timeout(&mut out.cloud_timings, struct_ms, w),
+            }
+            match &light_res {
+                Ok(lv) => record_timing(&mut out.cloud_timings, lv, light_ms),
+                Err(w) => record_timeout(&mut out.cloud_timings, light_ms, w),
+            }
+            let struct_ok = struct_res.as_ref().ok().filter(|v| v["fell_back"] != json!(true));
+            let struct_text = struct_ok.and_then(|v| v["text"].as_str());
+            let (picked, list) = style.pick(raw, struct_text);
+            out.list = list;
+            if list {
+                if let Some(sv) = struct_ok {
+                    apply_meta(&mut out, sv, "cloud_structure_light");
+                    text = picked;
+                    out.polished = Some(text.clone());
                 }
-                Err(why) => {
-                    out.fell_back = style == Style::Structured;
-                    out.reason = Some(why);
+            } else {
+                let light_healthy = light_res.as_ref().ok().filter(|v| v["fell_back"] != json!(true));
+                if let Some(lv) = light_healthy {
+                    apply_meta(&mut out, lv, "cloud_light");
+                    text = lv["text"].as_str().unwrap_or("").to_string();
+                    out.polished = Some(text.clone());
+                } else if let Some(sv) = struct_ok {
+                    // Light failed or fell back; Structure succeeded with polished prose, so use it rather than raw.
+                    apply_meta(&mut out, sv, "cloud_structure_light");
+                    text = sv["text"].as_str().unwrap_or("").to_string();
+                    out.polished = Some(text.clone());
+                } else {
+                    match light_res {
+                        Ok(lv) => {
+                            apply_meta(&mut out, &lv, "cloud_light");
+                            text = lv["text"].as_str().unwrap_or("").to_string();
+                        }
+                        Err(why) => {
+                            out.fell_back = true;
+                            let code = why.trim_start_matches("cloud_").to_string();
+                            if code != "skipped" {
+                                out.cloud_error = Some(code);
+                            }
+                            out.reason = Some(why);
+                            out.polish_path = Some("none".into());
+                        }
+                    }
                 }
             }
-        }
-        let (picked, list) = style.pick(raw, structured.as_deref());
-        out.list = list;
-        if structured.is_some() && (style == Style::Structured || list) {
-            text = picked;
-            out.polished = Some(text.clone());
-        } else if !skipped() {
-            match ask(false) {
+        } else if style == Style::Structured {
+            let (struct_res, struct_ms) = ask(true);
+            out.structure_ms = Some(struct_ms);
+            match struct_res {
                 Ok(v) => {
-                    take(&mut out, &v);
-                    text = v["text"].as_str().unwrap_or("").to_string();
+                    record_timing(&mut out.cloud_timings, &v, struct_ms);
+                    apply_meta(&mut out, &v, "cloud_structure_light");
+                    let (picked, list) = style.pick(raw, (!out.fell_back).then(|| v["text"].as_str()).flatten());
+                    out.list = list;
+                    text = picked;
                     if !out.fell_back {
                         out.polished = Some(text.clone());
                     }
                 }
                 Err(why) => {
+                    record_timeout(&mut out.cloud_timings, struct_ms, &why);
                     out.fell_back = true;
                     let code = why.trim_start_matches("cloud_").to_string();
                     if code != "skipped" {
                         out.cloud_error = Some(code);
                     }
                     out.reason = Some(why);
+                    out.polish_path = Some("none".into());
+                }
+            }
+        } else {
+            let (light_res, light_ms) = ask(false);
+            match light_res {
+                Ok(v) => {
+                    record_timing(&mut out.cloud_timings, &v, light_ms);
+                    apply_meta(&mut out, &v, "cloud_light");
+                    text = v["text"].as_str().unwrap_or("").to_string();
+                    if !out.fell_back {
+                        out.polished = Some(text.clone());
+                    }
+                }
+                Err(why) => {
+                    record_timeout(&mut out.cloud_timings, light_ms, &why);
+                    out.fell_back = true;
+                    let code = why.trim_start_matches("cloud_").to_string();
+                    if code != "skipped" {
+                        out.cloud_error = Some(code);
+                    }
+                    out.reason = Some(why);
+                    out.polish_path = Some("none".into());
                 }
             }
         }
@@ -3631,8 +4096,9 @@ fn polish_full(
                 direction::Plan::Already(_) => None,
             };
             // `check`: polish.py's guard looks at the answer and says why it fell back (the Mac's request)
-            let req = json!({"cmd": "translate", "text": text, "target": target, "cloud": c, "spoken": true, "vocab": vocab(), "check": true});
-            match target.and_then(|_| server::call(server::POLISH, &req, Duration::from_secs(20), give_up)) {
+            let req = json!({"cmd": "translate", "text": text, "target": target, "cloud": c, "spoken": true, "vocab": vocab_val, "check": true});
+            let give_up_dyn = give_up.map(|g| g as &dyn Fn() -> bool);
+            match target.and_then(|_| server::call(server::POLISH, &req, Duration::from_secs(20), give_up_dyn)) {
                 Some(v) if v["ok"] == json!(true) && v["fell_back"] != json!(true) => {
                     if let Some(t) = v["text"].as_str().filter(|t| !t.trim().is_empty()) {
                         if t != text {
@@ -3671,7 +4137,7 @@ fn history(d: &Done, p: &Polished, text: &str, app: Option<&Front>, insert: &str
         None,
     )
     .and_then(|v| v.get("model").and_then(Value::as_str).map(String::from));
-    let row = json!({
+    let mut row = json!({
         "id": d.id, "t": d.wall.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
         "app": app.map(|f| f.exe.trim_end_matches(".exe").to_string()), "bundle": app.map(|f| f.exe.clone()),
         "app_name": app.and_then(ins::app_name), "exe_path": app.and_then(ins::exe_full_path),
@@ -3679,11 +4145,49 @@ fn history(d: &Done, p: &Polished, text: &str, app: Option<&Front>, insert: &str
         "model": p.model, "fell_back": p.fell_back, "reason": p.reason, "insert": insert,
         "audio": if d.keep_audio { json!(format!("audio/{}", d.wav.file_name().and_then(|n| n.to_str()).unwrap_or(""))) } else { Value::Null },
         "asr_model": model, "asr_ms": d.asr_ms, "polish_ms": polish_ms, "total_ms": total_ms, "segments": d.pieces,
-        "windows": d.windows, "style": d.style.as_str(), "send": d.send,
+        "language": cfg().get("language").and_then(Value::as_str).unwrap_or("auto"),
+        "style": d.style.as_str(), "send": d.send,
         "variant": p.variant, "context_used": p.context_used,
+        "polish_path": p.polish_path,
+        "cloud_error": p.cloud_error,
         "fitted": if fitted.is_empty() { Value::Null } else { json!(fitted) },
     });
-    let mut row = row;
+    if !d.piece_rows.is_empty() {
+        row["pieces"] = Value::Array(d.piece_rows.clone());
+    }
+    if !d.window_rows.is_empty() {
+        row["windows"] = Value::Array(d.window_rows.clone());
+    }
+    if !p.terms_applied.is_empty() {
+        row["terms_applied"] = json!(p.terms_applied);
+    }
+    if !p.repaired.is_empty() {
+        row["repaired"] = json!(p.repaired);
+    }
+    if !p.unspoken.is_empty() {
+        // Privacy rule (fc2c1d79): when keep_audio is off, only log active vocab terms in `unspoken` so window-title
+        // tokens never leak into history.jsonl.
+        let filtered: Vec<String> = if d.keep_audio {
+            p.unspoken.clone()
+        } else {
+            let active = active_vocab_term_set();
+            p.unspoken.iter().filter(|u| active.contains(&u.to_ascii_lowercase())).cloned().collect()
+        };
+        if !filtered.is_empty() {
+            row["unspoken"] = json!(filtered);
+        }
+    }
+    if let Some(sms) = p.structure_ms {
+        row["structure_ms"] = json!(sms);
+    }
+    if let Some(ct) = p.cloud_json() {
+        row["cloud"] = ct;
+    }
+    if d.keep_audio {
+        if let Some(sc) = d.context.as_ref().map(|c| c.screen.as_str()).filter(|s| !s.is_empty()) {
+            row["screen"] = json!(sc);
+        }
+    }
     if d.looped {
         row["looped"] = json!(true); // a repetition loop was cut out of it (the Dictation Lab, feedback reports)
     }

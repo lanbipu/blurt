@@ -52,6 +52,8 @@ describe('settings search', () => {
     expect(results('language', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('general.language');
     expect(results('language', 'zh-Hans').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('general.language');
     expect(panes('翻译', 'zh-Hans')).toEqual(expect.arrayContaining(['dictation', 'screentext']));
+    expect(results('原位', 'zh-Hans').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('screentext.display');
+    expect(results('in place', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('screentext.display');
     expect(results('voice', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('cards.voice_end_on_pause');
   });
   it('Restore Defaults only by its own words', () => {

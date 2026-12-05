@@ -65,6 +65,80 @@ pub static ESC_DICTATION: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// kept from the app while a dictation listens.
 pub static CANCEL_MODS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Key events routed to the in-place translation overlay (Esc dismiss, bare Alt hold-to-peek) without a second hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayKey {
+    Peek(bool),
+    Escape,
+}
+
+/// True while an in-place translation overlay is open (loading or showing results): plain Esc dismisses it.
+pub static OVERLAY_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// True once an in-place translation overlay has results: bare Alt temporarily reveals the original screenshot without
+/// starting dictation or opening the foreground app's menu bar.
+pub static OVERLAY_PEEK_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static OVERLAY_TX: std::sync::Mutex<Option<Sender<OverlayKey>>> = std::sync::Mutex::new(None);
+#[derive(Default)]
+struct OverlayPeekState {
+    alt_vk: Option<u32>,
+    alone: bool,
+    peeking: bool,
+    /// Suppress forwarding Alt events to dictation until both Alts are physically released (e.g. second Alt pressed
+    /// during peek, or overlay closed while Alt was held).
+    suppress_until_all_up: bool,
+    /// Physically held [Left Alt, Right Alt] as observed by hook_proc so an Alt held BEFORE OVERLAY_PEEK_READY flips
+    /// true never gets hijacked mid-hold by auto-repeat (breaking push-to-talk dictation).
+    alt_held: [bool; 2],
+    /// True if Esc DOWN was swallowed for overlay dismiss so matching Esc UP is swallowed too.
+    esc_swallowed: bool,
+}
+static OVERLAY_PEEK: std::sync::Mutex<OverlayPeekState> = std::sync::Mutex::new(OverlayPeekState {
+    alt_vk: None,
+    alone: false,
+    peeking: false,
+    suppress_until_all_up: false,
+    alt_held: [false, false],
+    esc_swallowed: false,
+});
+
+pub fn is_running() -> bool {
+    HOOK.get().is_some()
+}
+
+pub fn set_overlay_tx(tx: Option<Sender<OverlayKey>>) {
+    let clearing = tx.is_none();
+    if let Ok(mut g) = OVERLAY_TX.lock() {
+        *g = tx;
+    }
+    if let Ok(mut st) = OVERLAY_PEEK.lock() {
+        // Keep alt_vk / alone / alt_held intact if an Alt is physically still held while the overlay closes, so
+        // subsequent auto-repeats and Alt UP still mask lone release and never spontaneously start dictation.
+        // Reconcile against live OS state on clear so a missed WM_SYSKEYUP (UAC/RDP) can never wedge alt_held.
+        st.peeking = false;
+        if clearing {
+            st.alt_held[0] &= held(VK_LMENU_CODE as i32);
+            st.alt_held[1] &= held(VK_RMENU_CODE as i32);
+        }
+        if !st.alt_held[0] && !st.alt_held[1] {
+            st.alt_vk = None;
+            st.alone = false;
+            st.suppress_until_all_up = false;
+        }
+    }
+}
+
+fn emit_overlay(ev: OverlayKey) {
+    if let Ok(g) = OVERLAY_TX.lock() {
+        if let Some(tx) = g.as_ref() {
+            let _ = tx.send(ev);
+        }
+    }
+}
+
+const VK_LMENU_CODE: u32 = 0xA4;
+const VK_RMENU_CODE: u32 = 0xA5;
+
 /// The key is down now, as the system says (GetAsyncKeyState; VK_CONTROL 0x11 / VK_SHIFT 0x10 for either side).
 pub fn held(vk: i32) -> bool {
     unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
@@ -121,6 +195,126 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if down || up {
                 use std::sync::atomic::Ordering::SeqCst;
+                let dictation_active = ESC_DICTATION.load(SeqCst) || ESC_TAKEN.load(SeqCst);
+                let overlay_active = OVERLAY_ACTIVE.load(SeqCst);
+                // In-place translation overlay coordination (zero second hook):
+                // 1. Plain Esc while overlay is active (and dictation/voice-note isn't) dismisses it cleanly and
+                //    swallows both Esc DOWN and matching UP.
+                if k.vkCode == VK_ESC {
+                    if down
+                        && !dictation_active
+                        && overlay_active
+                        && !held(0x11)
+                        && !held(0x10)
+                        && !held(0x12)
+                        && !held(0x5B)
+                        && !held(0x5C)
+                    {
+                        if let Ok(mut st) = OVERLAY_PEEK.lock() {
+                            st.esc_swallowed = true;
+                        }
+                        emit_overlay(OverlayKey::Escape);
+                        return LRESULT(1);
+                    }
+                    if up {
+                        let swallow_up = OVERLAY_PEEK
+                            .lock()
+                            .map(|mut st| std::mem::take(&mut st.esc_swallowed))
+                            .unwrap_or(false);
+                        if swallow_up {
+                            return LRESULT(1);
+                        }
+                    }
+                }
+                // 2. Bare Left/Right Alt hold-to-peek while overlay is active with results (never interrupts dictation):
+                let is_alt = k.vkCode == VK_LMENU_CODE || k.vkCode == VK_RMENU_CODE;
+                let alt_idx = if k.vkCode == VK_LMENU_CODE { 0 } else { 1 };
+                let peek_live = overlay_active && OVERLAY_PEEK_READY.load(SeqCst);
+                let mut swallow_for_peek = false;
+                let mut mask_release = false;
+                let mut send_peek: Option<bool> = None;
+                if let Ok(mut st) = OVERLAY_PEEK.lock() {
+                    let was_this_alt_held = is_alt && st.alt_held[alt_idx];
+                    let other_alt_held = is_alt && st.alt_held[1 - alt_idx];
+                    if is_alt {
+                        st.alt_held[alt_idx] = down;
+                    }
+                    let tracking = st.alt_vk.is_some() || st.suppress_until_all_up;
+                    if tracking || (!dictation_active && peek_live) {
+                        if is_alt && down {
+                            if st.alt_vk == Some(k.vkCode) || st.suppress_until_all_up {
+                                // Auto-repeat of the peeking Alt or suppressed second Alt: never forward to dictation.
+                                swallow_for_peek = true;
+                            } else if st.alt_vk.is_some() {
+                                // Opposite Alt pressed while peeking: cancel peek and suppress dictation until both up.
+                                st.alone = false;
+                                st.suppress_until_all_up = true;
+                                if st.peeking {
+                                    st.peeking = false;
+                                    send_peek = Some(false);
+                                }
+                                swallow_for_peek = true;
+                            } else if !was_this_alt_held
+                                && !other_alt_held
+                                && !dictation_active
+                                && peek_live
+                                && !held(0x11)
+                                && !held(0x10)
+                                && !held(0x5B)
+                                && !held(0x5C)
+                            {
+                                st.alt_vk = Some(k.vkCode);
+                                st.alone = true;
+                                st.peeking = true;
+                                send_peek = Some(true);
+                                swallow_for_peek = true;
+                            }
+                        } else if is_alt && up {
+                            if st.alt_vk == Some(k.vkCode) {
+                                let was_alone = st.alone;
+                                let was_peeking = st.peeking;
+                                st.alt_vk = None;
+                                st.alone = false;
+                                st.peeking = false;
+                                if was_peeking {
+                                    send_peek = Some(false);
+                                }
+                                if was_alone {
+                                    mask_release = true;
+                                }
+                                // Always suppress matching Alt UP (even after Alt+Tab) since Alt DOWN was swallowed.
+                                swallow_for_peek = true;
+                            } else if st.suppress_until_all_up {
+                                swallow_for_peek = true;
+                            }
+                            if !st.alt_held[0] && !st.alt_held[1] {
+                                st.suppress_until_all_up = false;
+                            }
+                        } else if !is_alt && down && st.alt_vk.is_some() {
+                            // Another key joined Alt (e.g. Alt+Tab / Alt+Shift+T): cancel peek and let shortcut pass.
+                            st.alone = false;
+                            if st.peeking {
+                                st.peeking = false;
+                                send_peek = Some(false);
+                            }
+                        }
+                    }
+                }
+                if let Some(on) = send_peek {
+                    emit_overlay(OverlayKey::Peek(on));
+                }
+                if mask_release {
+                    send_keys(&[
+                        (VK_MASK, false, false),
+                        (VK_MASK, true, false),
+                        (k.vkCode as u16, true, k.vkCode == VK_RMENU.0 as u32),
+                    ]);
+                    return LRESULT(1);
+                }
+                if swallow_for_peek {
+                    // Still let Alt reach OS state (so Alt+Tab works if Tab follows), just don't forward to dictation!
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
                 let key = if EITHER_ALT.load(SeqCst) { Key::EitherAlt } else { Key::RightAlt };
                 let lone_release = ALONE.lock().map(|mut a| a.key(key, k.vkCode, down)).unwrap_or(false);
                 if let Some(h) = HOOK.get() {

@@ -513,6 +513,8 @@ pub fn run(app: &AppHandle, session: &Path, project: Option<&str>, hold: bool) -
         clear();
         return End::NoMic;
     }
+    // Release up to 10 min (~38.4 MB) of PCM immediately after writing to disk (matches Mac edb8d542).
+    note.audio = Vec::new();
     let mut said = note.said().unwrap_or_default().trim().to_string();
     if said.is_empty() || note.failed || note.waiting() {
         // the whole take once more (Fun-ASR cuts a long one into its own windows)

@@ -19,11 +19,13 @@ export const EV = {
   noteDone: 'blurt://note-done',
   /** Rust → a fresh snap's note: NoteOp (the picture, the mic's level, the words heard, commit). */
   note: 'blurt://note',
+  /** Rust → translate overlay: patches / still_waiting / peek. */
+  translate: 'blurt://translate',
   /** overlay → Rust: {label, kind} once the page listens (Rust then sends the current state). */
   ready: 'blurt://ready',
 } as const;
 
-export type Kind = 'picker' | 'island' | 'note' | 'textcard' | 'rec';
+export type Kind = 'picker' | 'island' | 'note' | 'textcard' | 'rec' | 'translate';
 
 export interface CssRect {
   x: number;

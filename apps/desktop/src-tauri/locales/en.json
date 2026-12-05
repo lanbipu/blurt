@@ -101,5 +101,8 @@
   "remote.public.limit": "Files over the public connection service are limited to 50 MB a day.",
   "remote.public.not_sent": "Not sent: files over the public connection service are limited to 50 MB a day.",
   "remote.public.send": "Send",
-  "remote.public.cancel": "Cancel"
+  "remote.public.cancel": "Cancel",
+  "webview.load_failed.title": "Couldn’t load this page",
+  "webview.load_failed.detail": "Try again. If it still won’t load, quit Blurt from the tray and reopen it.",
+  "webview.load_failed.retry": "Try Again"
 }

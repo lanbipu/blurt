@@ -10,11 +10,12 @@
 //! again; no answer but CPU moving is a model loading or a long decode, left alone. A request in flight is given up on
 //! once it has waited 3 s while the server's CPU stood still for 2 s (`call`); the server is then ended too.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -24,6 +25,7 @@ use crate::scripts::{self, Runner};
 
 pub const ASR: &str = "asr-serve";
 pub const POLISH: &str = "polish-serve";
+pub const SCREEN_OCR: &str = "screen-ocr";
 
 fn info_path(name: &str) -> PathBuf {
     paths::blurt_home().join("run").join(format!("{name}.json"))
@@ -253,8 +255,21 @@ pub fn call(
     s.set_read_timeout(Some(slice.min(timeout))).ok()?;
     let t0 = Instant::now();
     let deadline = t0 + timeout;
-    // the hang check (not for a ping: `health` judges those)
-    let watch = r.pid.filter(|_| req["cmd"] != json!("ping"));
+    // CPU-idle hang detector: ONLY for local CPU-bound ASR inference (transcribe.py note).
+    // Cloud requests (polish-serve, cloud ASR, translate, cloud_warm, cloud_check, exit) block in socket.recv() with
+    // ~0 CPU and must NEVER be killed for being CPU-idle (matches Mac WarmServer.call).
+    let cmd = req["cmd"].as_str().unwrap_or("");
+    let cloud_asr = name == ASR
+        && super::commands::MODELS
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(super::flow::speech_models::selected_cloud))
+            .unwrap_or(false);
+    let watch_cpu = name == ASR
+        && !cloud_asr
+        && cmd == "note"
+        && req.get("cloud").is_none();
+    let watch = r.pid.filter(|_| watch_cpu);
     let mut cpu_last = watch.and_then(cpu_seconds);
     let mut still_since = Instant::now();
     let mut rd = BufReader::new(s);
@@ -347,12 +362,34 @@ impl Stream {
     }
 }
 
-static SPAWNING: Mutex<()> = Mutex::new(());
+fn spawn_lock(name: &str) -> &'static Mutex<()> {
+    static ASR_LOCK: Mutex<()> = Mutex::new(());
+    static POLISH_LOCK: Mutex<()> = Mutex::new(());
+    static OCR_LOCK: Mutex<()> = Mutex::new(());
+    static OTHER_LOCK: Mutex<()> = Mutex::new(());
+    match name {
+        ASR => &ASR_LOCK,
+        POLISH => &POLISH_LOCK,
+        SCREEN_OCR => &OCR_LOCK,
+        _ => &OTHER_LOCK,
+    }
+}
 
-/// Start a server unless one runs. `script` "transcribe.py" / "polish.py", `args` after `serve`. Returns at once; the
-/// server writes its run file once it listens (`wait_ready`).
+fn spawned_at() -> &'static Mutex<HashMap<String, Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn clear_spawn_mark(name: &str) {
+    if let Ok(mut g) = spawned_at().lock() {
+        g.remove(name);
+    }
+}
+
+/// Start a server unless one runs or was already spawned moments ago (waiting to write its run file).
+/// Uses a per-server lock so a slow `polish-serve` check never blocks `asr-serve` at key-down.
 pub fn ensure(runner: &Runner, name: &str, script: &str, args: &[&str]) -> Result<(), String> {
-    let _g = SPAWNING.lock().unwrap();
+    let _g = spawn_lock(name).lock().unwrap();
     if running(name) {
         if health(name, Duration::from_millis(500)) != Health::Stuck {
             return Ok(());
@@ -361,6 +398,15 @@ pub fn ensure(runner: &Runner, name: &str, script: &str, args: &[&str]) -> Resul
             eprintln!("blurt: {name} stuck (no answer, no CPU): restarting");
             end(name, pid);
         }
+        clear_spawn_mark(name);
+    } else if spawned_at()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(name).copied())
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    {
+        // A spawn is already starting up (uv run takes ~1-3 s before writing run/<name>.json); don't spawn an orphan.
+        return Ok(());
     }
     let mut a: Vec<String> = vec!["serve".into()];
     a.extend(args.iter().map(|s| s.to_string()));
@@ -390,8 +436,86 @@ pub fn ensure(runner: &Runner, name: &str, script: &str, args: &[&str]) -> Resul
             c.stderr(Stdio::null());
         }
     }
-    c.spawn().map(|_| ()).map_err(|e| e.to_string())
+    let res = c.spawn().map(|_| ()).map_err(|e| e.to_string());
+    if res.is_ok() {
+        if let Ok(mut g) = spawned_at().lock() {
+            g.insert(name.to_string(), Instant::now());
+        }
+    }
+    res
 }
+
+static LAST_PRESSURE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// True within 5 minutes of an OS low-memory pressure notification (prewarm skips reloading during pressure).
+pub fn under_memory_pressure() -> bool {
+    LAST_PRESSURE
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(300))
+}
+
+/// Ask every warm Python server to exit cleanly (on app quit or OS low-memory pressure, matching Mac's
+/// MemoryPressure + AppDelegate teardown). Returns how many running servers were asked to exit.
+pub fn stop_all() -> usize {
+    let mut stopped = 0;
+    for name in [POLISH, ASR, SCREEN_OCR] {
+        clear_spawn_mark(name);
+        if running(name) {
+            stopped += 1;
+            let _ = call(name, &json!({"cmd": "exit"}), Duration::from_millis(200), None);
+        }
+    }
+    stopped
+}
+
+/// Watch for OS low-memory notifications and release idle warm Python servers (Windows `LowMemoryResourceNotification`,
+/// analogous to macOS `MemoryPressure.swift`). Never kills servers mid-dictation or mid-voice-note.
+#[cfg(windows)]
+pub fn start_memory_watcher() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("memory-pressure".into())
+        .spawn(|| {
+            use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+            use windows::Win32::System::Memory::{
+                CreateMemoryResourceNotification, LowMemoryResourceNotification,
+            };
+            use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+            let Ok(h) = (unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) }) else {
+                return;
+            };
+            loop {
+                let w = unsafe { WaitForSingleObject(h, INFINITE) };
+                if w != WAIT_OBJECT_0 {
+                    break;
+                }
+                if let Ok(mut p) = LAST_PRESSURE.lock() {
+                    *p = Some(Instant::now());
+                }
+                if !super::engine::is_busy() && !super::voice::active() {
+                    let n = stop_all();
+                    if n > 0 {
+                        eprintln!("blurt: low memory pressure — stopped {n} warm server(s)");
+                    }
+                }
+                // Back off so a sustained low-memory state does not spin.
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        })
+        .ok();
+}
+
+#[cfg(not(windows))]
+pub fn start_memory_watcher() {}
 
 /// Wait until the server answers a ping (a model loading answers too: `serve` replies while it loads).
 pub fn wait_ready(name: &str, timeout: Duration) -> bool {

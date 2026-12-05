@@ -52,6 +52,7 @@ pub mod ev {
     pub const NOTE_DONE: &str = "blurt://note-done";
     pub const READY: &str = "blurt://ready";
     pub const NOTE: &str = "blurt://note";
+    pub const TRANSLATE: &str = "blurt://translate";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub enum Kind {
     Note,
     /// ⌥T's translation under the island (the Mac's ScreenTextCard): never takes the keys
     TextCard,
+    /// Alt+Shift+T in-place translation overlay (the Mac's ScreenTextOverlay): monitor-cover, non-activating
+    Translate,
 }
 
 impl Kind {
@@ -70,6 +73,7 @@ impl Kind {
             Kind::Island => "island.html",
             Kind::Note => "note.html",
             Kind::TextCard => "textcard.html",
+            Kind::Translate => "translate.html",
         }
     }
 
@@ -80,6 +84,7 @@ impl Kind {
             Kind::Island => "blurt-overlay-island",
             Kind::Note => "blurt-overlay-note",
             Kind::TextCard => "blurt-overlay-textcard",
+            Kind::Translate => "blurt-overlay-translate",
         }
     }
 
@@ -111,6 +116,12 @@ impl Default for OverlayConfig {
         }
     }
 }
+
+/// Shared WebView2 browser flags applied identically to every window on Windows so all windows share one
+/// `CoreWebView2Environment` (mismatched args fail with `ERROR_INVALID_STATE`). Preserves `wry`'s defaults
+/// (mini-menu/SmartScreen off, autoplay on) and adds `--no-proxy-server` so a system proxy / VPN / PAC can
+/// never hijack internal `http://tauri.localhost` loads into a Microsoft Edge error page.
+pub const WEBVIEW2_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --no-proxy-server";
 
 /// A capture held by the claw under the island (K7: a snap with its note, or a voice note, not yet in a project).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -266,7 +277,9 @@ pub fn open<R: Runtime>(
     // a file let go over a hanging card and do nothing with it. Drops from other apps come in through a small window
     // of their own over the island (the desktop app's island drop catcher, drag-drop.md §3); the app also switches
     // WebView2's external drops off for this window.
-    let w = if kind == Kind::Island { w.disable_drag_drop_handler() } else { w };
+    let w = if matches!(kind, Kind::Island | Kind::Translate) { w.disable_drag_drop_handler() } else { w };
+    #[cfg(windows)]
+    let w = w.additional_browser_args(WEBVIEW2_ARGS);
     let w = w.build()?;
     w.set_position(PhysicalPosition::new(at.x, at.y))?;
     w.set_size(PhysicalSize::new(at.w, at.h))?;
@@ -395,6 +408,9 @@ pub fn pick_region_with<R: Runtime>(
         Purpose::Translate => "translate",
     };
     params.insert("purpose", p.to_string());
+    if hold {
+        params.insert("hold", "1".into());
+    }
     if let Some(l) = last.and_then(|l| l.intersect(&mr)) {
         params.insert("last", css_of(&l, (mr.x, mr.y), scale).map(|v| format!("{v:.0}")).join(","));
     }
@@ -437,13 +453,180 @@ pub fn pick_region_with<R: Runtime>(
     let picked = rect
         .map(|r| Region::from_css(r, origin, scale))
         .and_then(|r| r.intersect(&mr))
-        .map(Region::even)
+        .map(|r| if matches!(purpose, Purpose::Text | Purpose::Translate) { r } else { r.even() })
         .filter(|r| !r.is_empty());
     let keep = hold && picked.is_some() && !cfg.capturable;
     if !keep {
         let _ = w.destroy();
     }
     Ok(picked.map(|r| (r, keep.then_some(w))))
+}
+
+// ------------------------------------------------------------------------------------------------ translate overlay
+
+/// Active monitor-cover non-activating overlay window for in-place screen translation (`Kind::Translate`).
+/// Uses the same click-through / `HIT_RECTS` architecture as `Island`, plus display-change detection.
+pub struct TranslateOverlay<R: Runtime> {
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    rects: Arc<Mutex<Vec<CssRect>>>,
+    alive: Arc<AtomicBool>,
+    origin: (i32, i32),
+    scale: f64,
+    hit_listener: Option<EventId>,
+}
+
+impl<R: Runtime> TranslateOverlay<R> {
+    pub fn window(&self) -> &WebviewWindow<R> {
+        &self.window
+    }
+
+    pub fn hit_rects(&self) -> Arc<Mutex<Vec<CssRect>>> {
+        self.rects.clone()
+    }
+
+    pub fn origin(&self) -> (i32, i32) {
+        self.origin
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub fn close(self) {
+        drop(self);
+    }
+}
+
+impl<R: Runtime> Drop for TranslateOverlay<R> {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Some(id) = self.hit_listener.take() {
+            self.app.unlisten(id);
+        }
+        let _ = self.window.destroy();
+    }
+}
+
+/// Opens a transparent, non-activating, click-through-outside overlay covering the monitor containing `sel_region`.
+/// Passes `sel` and `work` in CSS px of that monitor; calls `on_display_change` if the monitor changes geometry/scale.
+pub fn open_translate<R: Runtime>(
+    app: &AppHandle<R>,
+    cfg: &OverlayConfig,
+    sel_region: Region,
+    mut params: BTreeMap<&str, String>,
+    on_display_change: impl Fn() + Send + 'static,
+) -> tauri::Result<TranslateOverlay<R>> {
+    let mon = monitor_containing(app, &sel_region)
+        .or_else(|| monitor_at_cursor(app))
+        .ok_or_else(|| tauri::Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "no monitor")))?;
+    let wa = mon.work_area();
+    let work = Region::new(wa.position.x, wa.position.y, wa.size.width, wa.size.height);
+    let mr = cover(monitor_region(&mon), work);
+    let scale = mon.scale_factor();
+    let sel_css = css_of(&sel_region, (mr.x, mr.y), scale);
+    let work_css = css_of(&work, (mr.x, mr.y), scale);
+    params.insert("sel", sel_css.map(|v| v.to_string()).join(","));
+    params.insert("work", work_css.map(|v| v.to_string()).join(","));
+
+    let label = Kind::Translate.label();
+    let initial_rect = CssRect { x: sel_css[0] - 2.0, y: sel_css[1] - 2.0, w: sel_css[2] + 4.0, h: sel_css[3] + 4.0 };
+    let rects: Arc<Mutex<Vec<CssRect>>> = Arc::new(Mutex::new(vec![initial_rect]));
+    let r2 = rects.clone();
+    let hit_listener = listen_from(app, ev::HIT_RECTS, label, move |v| {
+        if let Ok(r) = serde_json::from_value::<Vec<CssRect>>(v["rects"].clone()) {
+            *r2.lock().unwrap() = r;
+        }
+    });
+
+    let window = match open(app, Kind::Translate, cfg, mr, params) {
+        Ok(w) => w,
+        Err(e) => {
+            app.unlisten(hit_listener);
+            return Err(e);
+        }
+    };
+    let origin = window.inner_position().map(|p| (p.x, p.y)).unwrap_or((mr.x, mr.y));
+    let real_scale = window.scale_factor().unwrap_or(scale);
+    #[cfg(not(target_os = "linux"))]
+    let _ = window.set_ignore_cursor_events(true);
+    #[cfg(target_os = "linux")]
+    input_shape(&window, &[initial_rect]);
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let a2 = alive.clone();
+    window.on_window_event(move |e| {
+        if matches!(e, WindowEvent::Destroyed) {
+            a2.store(false, Ordering::SeqCst);
+        }
+    });
+
+    // ~60 Hz hit-tester (Windows click-through toggle / Linux GTK input_shape) + ~500 ms display-change guard
+    let (app_t, win_t, rects_t, alive_t) = (app.clone(), window.clone(), rects.clone(), alive.clone());
+    thread::spawn(move || {
+        #[cfg(not(target_os = "linux"))]
+        let mut ignoring = true;
+        let mut tick: u32 = 0;
+        #[cfg(target_os = "linux")]
+        let mut shaped: Vec<CssRect> = vec![initial_rect];
+        while alive_t.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(16));
+            tick = tick.wrapping_add(1);
+            if tick % 30 == 0 {
+                match monitor_containing(&app_t, &sel_region) {
+                    Some(m) => {
+                        let cur_mr = cover(
+                            monitor_region(&m),
+                            Region::new(m.work_area().position.x, m.work_area().position.y, m.work_area().size.width, m.work_area().size.height),
+                        );
+                        if cur_mr != mr || (m.scale_factor() - scale).abs() > 0.01 {
+                            on_display_change();
+                            break;
+                        }
+                    }
+                    None => {
+                        on_display_change();
+                        break;
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let now = rects_t.lock().unwrap().clone();
+                if now != shaped {
+                    input_shape(&win_t, &now);
+                    shaped = now;
+                }
+                continue;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let Ok(p) = app_t.cursor_position() else { continue };
+                let o = win_t.inner_position().map(|x| (x.x, x.y)).unwrap_or(origin);
+                let s = win_t.scale_factor().unwrap_or(real_scale);
+                let (cx, cy) = ((p.x - o.0 as f64) / s, (p.y - o.1 as f64) / s);
+                let over = rects_t
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h);
+                if over == ignoring {
+                    ignoring = !over;
+                    let _ = win_t.set_ignore_cursor_events(ignoring);
+                }
+            }
+        }
+    });
+
+    Ok(TranslateOverlay {
+        app: app.clone(),
+        window,
+        rects,
+        alive,
+        origin,
+        scale: real_scale,
+        hit_listener: Some(hit_listener),
+    })
 }
 
 // ------------------------------------------------------------------------------------------------ island

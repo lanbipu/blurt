@@ -6,6 +6,9 @@
 body {
   cursor: crosshair;
 }
+body.frozen {
+  cursor: default;
+}
 .mask {
   position: fixed;
   inset: 0;

@@ -38,6 +38,7 @@ pub mod tray;
 pub mod viewer; // one computer driving another: the list, pairing, a window per computer (crates/blurt-remote viewer.rs)
 pub mod viewer_keys;
 pub mod watcher;
+pub mod webview_guard;
 
 use std::sync::RwLock;
 use std::time::Duration;
@@ -1011,42 +1012,13 @@ fn test_channel(app: &AppHandle) {
     });
 }
 
-/// A web page that should feel like the app: WebView2's browser keys (F5 / Ctrl+R reload, Ctrl+P print, Ctrl+F find,
-/// Alt+← back) do nothing — the page still gets the keydown, so the app's own Ctrl+F keeps working — and on the
-/// overlays (picker, island, cards, note) the browser's Back / Refresh menu never opens. The main window keeps its
-/// menu for text fields (main.tsx turns it off everywhere else).
-#[cfg(windows)]
-fn browser_ui_off(wv: &tauri::Webview) {
-    let overlay = wv.label() != "main";
-    let island = wv.label() == blurt_capture::overlay::Kind::Island.label();
-    let _ = wv.with_webview(move |p| unsafe {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Controller4, ICoreWebView2Settings3};
-        use windows::core::Interface;
-        // the island (as big as the work area) is never a drop target: a file let go over a hanging card or the pill
-        // would vanish into it, and under its transparent parts other apps must get their drops. Another app's drops
-        // come in through the catcher over the notch (island_drop_win.rs).
-        if island {
-            if let Ok(c4) = p.controller().cast::<ICoreWebView2Controller4>() {
-                let _ = c4.SetAllowExternalDrop(false);
-            }
-        }
-        let Ok(core) = p.controller().CoreWebView2() else { return };
-        let Ok(settings) = core.Settings() else { return };
-        if overlay {
-            let _ = settings.SetAreDefaultContextMenusEnabled(false);
-        }
-        if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
-            let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
-        }
-    });
-}
-
 pub fn run() {
     location::init(); // where the data is, in our environment before any thread or child starts (location.rs)
     linux_graphics_workarounds();
     linux_xwayland();
     linux_working_dir();
     let app = tauri::Builder::default()
+        .plugin(webview_guard::plugin())
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             // the deep-link feature forwards blurt:// URLs in argv to on_open_url, and handle_url shows the window for
             // the links that need it — a record / snap link asks on the island and keeps the window out of the way
@@ -1073,9 +1045,8 @@ pub fn run() {
                 })
                 .build(),
         )
-        .on_page_load(|_wv, _| {
-            #[cfg(windows)]
-            browser_ui_off(_wv);
+        .on_page_load(|wv, _| {
+            webview_guard::install(wv);
         })
         .manage(hotkeys::Hotkeys::default())
         .manage(watcher::WatchState::default())
@@ -1099,6 +1070,7 @@ pub fn run() {
                 }
             }
             mainwin::restore(&handle); // the main window's last frame (mainwin.rs)
+            webview_guard::install_main(&handle); // suppress Edge built-in error page & attach recovery before initial load completes
             folder_drop::install(&handle); // folders dropped from Explorer onto the sidebar (folder_drop.rs)
             location::start(&handle); // the asset scope where the data is; an earlier move's old folders deleted
             // the first run opens on the setup assistant: the window is its size from the start, not after a jump
@@ -1142,6 +1114,7 @@ pub fn run() {
             }
             #[cfg(dict)]
             if std::env::var_os("BLURT_NO_DICTATION").is_none() {
+                dictation::server::start_memory_watcher();
                 if let Err(e) = dictation::engine::start(&handle) {
                     eprintln!("blurt: dictation key not available: {e}");
                 }
@@ -1155,6 +1128,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|w, ev| {
+            if matches!(ev, WindowEvent::Destroyed) {
+                webview_guard::forget(w.label());
+            }
             if matches!(ev, WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }) {
                 mainwin::changed(w);
             }
@@ -1377,8 +1353,11 @@ pub fn run() {
             if app.state::<AppState>().capture.recording() {
                 capture::stop_and_wait(app, Duration::from_secs(10)); // never lose a take on quit
             }
+            #[cfg(any(windows, target_os = "linux"))]
+            screen_text::overlay::close(app);
             remote::stop(); // Blurt on the phone: nothing held down, the session closed
             agents::end_organising(); // an organising agent ends with the app, its job marked stopped
+            dictation::server::stop_all(); // release warm Python servers cleanly on exit
             control::stop();
         }
     });

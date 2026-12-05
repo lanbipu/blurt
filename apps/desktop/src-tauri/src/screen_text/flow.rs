@@ -23,16 +23,18 @@
 //!    reads images (`screen_text.py read --stdin`), merged into the draft; the merge replaces the draft on the clipboard
 //!    while the clipboard still holds the draft. (The Mac's local reader is an MLX model: not on Windows.)
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Listener, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
+use super::direction;
+use super::fast_translate::{self, CloudEndpoint};
 use super::grab::{write_bmp, write_png, Grab};
 use super::history::{self, Entry};
-use super::direction;
 #[cfg(windows)]
 use super::ocr_win;
 use crate::dictation::paste_policy::{self, screen_text::Outcome, Situation};
@@ -54,32 +56,53 @@ fn line(app: &AppHandle, msg: &str, vars: Value, ms: u64, action: Option<(&str, 
     island::send(app, op);
 }
 
+pub(super) fn toast_in_place(app: &AppHandle, msg: &str, vars: Value, ms: u64, action: Option<(&str, &str)>) {
+    line(app, msg, vars, ms, action);
+}
+
 fn mark_of(msg: &str) -> Option<&'static str> {
     let k = msg.strip_prefix("capture.text.").unwrap_or(msg);
     match k {
-        "translating" => None,
+        "translating" | "still_translating" => None,
         "none" => Some("peep"),
         k if k == "failed" || k == "allow" || k.starts_with("translate_") => Some("warning"),
         _ => Some("check"),
     }
 }
 
-const OCR: &str = "screen-ocr";
+fn display_in_place() -> bool {
+    crate::settings::read_config()
+        .pointer("/record/screen_text/translate/display")
+        .and_then(Value::as_str)
+        == Some("in_place")
+}
+
+/// Unique sequence counter for temporary RapidOCR BMP files so overlapping captures after Esc-cancel never collide.
+static OCR_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The picture read by screen_ocr.py's warm server: one word per line (its whole text and box), in the grab's pixels.
-fn rapid(g: &Grab) -> Option<Vec<super::rules::Line>> {
+fn rapid(g: &Grab, cancel: Option<&fast_translate::CancelFlag>) -> Option<Vec<super::rules::Line>> {
     // Linux has no other reader to fall back on: the first use may still be installing it (RapidOCR and its models, ~150 MB)
-    let wait = if cfg!(windows) { 25 } else { 120 };
-    if !server::wait_ready(OCR, Duration::from_secs(wait)) {
+    let wait_secs = if cfg!(windows) { 25 } else { 120 };
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    while !server::wait_ready(server::SCREEN_OCR, Duration::from_millis(250)) {
+        if cancel.is_some_and(fast_translate::CancelFlag::is_cancelled) || Instant::now() >= deadline {
+            return None;
+        }
+    }
+    if cancel.is_some_and(fast_translate::CancelFlag::is_cancelled) {
         return None;
     }
-    let path = std::env::temp_dir().join(format!("blurt-screen-{}.bmp", std::process::id()));
+    let seq = OCR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("blurt-screen-{}-{seq}.bmp", std::process::id()));
     write_bmp(&path, g).ok()?;
+    let give_up_fn = || cancel.is_some_and(fast_translate::CancelFlag::is_cancelled);
+    let give_up: Option<&dyn Fn() -> bool> = cancel.map(|_| &give_up_fn as &dyn Fn() -> bool);
     let v = server::call(
-        OCR,
+        server::SCREEN_OCR,
         &json!({"cmd": "ocr", "image": path.to_string_lossy()}),
         Duration::from_secs(20),
-        None,
+        give_up,
     );
     let _ = std::fs::remove_file(&path);
     let v = v.filter(|v| v["ok"] == json!(true))?;
@@ -103,34 +126,100 @@ fn rapid(g: &Grab) -> Option<Vec<super::rules::Line>> {
 /// The text read and the picture, for Try Again (the island's button on a failed translation).
 static LAST: Mutex<Option<String>> = Mutex::new(None);
 
+pub(super) fn clear_last_copy() {
+    *LAST.lock().unwrap() = None;
+}
+
+fn read_document(grab: &Grab, cancel: Option<&fast_translate::CancelFlag>) -> Result<super::rules::ScreenTextDocument, String> {
+    let debug = std::env::var_os("BLURT_DEBUG_KEYS").is_some();
+    match rapid(grab, cancel) {
+        Some(lines) => {
+            if debug {
+                eprintln!(
+                    "screen text: rapidocr {} lines: {:?}",
+                    lines.len(),
+                    lines.iter().map(super::rules::join_words).collect::<Vec<_>>()
+                );
+            }
+            Ok(super::compose_document_lines(lines, grab))
+        }
+        #[cfg(windows)]
+        None => {
+            if cancel.is_some_and(fast_translate::CancelFlag::is_cancelled) {
+                return Err("cancelled".into());
+            }
+            match ocr_win::read(grab) {
+                Ok(lines) => {
+                    if debug {
+                        eprintln!("screen text: windows ocr (rapidocr not ready), {} lines", lines.len());
+                    }
+                    Ok(super::compose_document(&lines, grab))
+                }
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(windows))]
+        None => {
+            if cancel.is_some_and(fast_translate::CancelFlag::is_cancelled) {
+                return Err("cancelled".into());
+            }
+            Err("the reader (screen_ocr.py) didn't answer".into())
+        }
+    }
+}
+
 pub fn start(app: &AppHandle, translate: bool) {
     let app = app.clone();
     std::thread::spawn(move || {
-        // the reader warms while the user drags (the first use loads it: ~1 s)
+        // the reader warms while the user drags (the first use loads it: ~1 s); 5 min idle exit matches Mac
         {
             let runner = app.state::<AppState>().runner();
             std::thread::spawn(move || {
-                let _ = server::ensure(&runner, OCR, "screen_ocr.py", &["--preload"]);
+                let _ = server::ensure(&runner, server::SCREEN_OCR, "screen_ocr.py", &["--preload", "--idle", "300"]);
             });
         }
-        // the next ⌥C / ⌥T takes the card's place
+        // Pre-warm native fast translator TLS socket while the user drags (only warm Python polish-serve as fallback)
+        if translate {
+            if let Some(ep) = cloud::payload("translate")
+                .or_else(|| cloud::payload("polish"))
+                .and_then(|p| CloudEndpoint::from_payload(&p))
+            {
+                fast_translate::prewarm(ep);
+            } else {
+                #[cfg(dict)]
+                {
+                    let runner = app.state::<AppState>().runner();
+                    crate::dictation::engine::warm_cloud_job(&runner, "translate", 0.6);
+                }
+            }
+        }
+        // the next ⌥C / ⌥T takes the card's or in-place overlay's place
         close_card(&app);
+        super::overlay::close(&app);
+        let in_place = translate && display_in_place();
         let cfg = capture::overlay_config();
         let purpose = if translate { overlay::Purpose::Translate } else { overlay::Purpose::Text };
         island::busy(&app, true);
-        let Ok(Some(r)) = overlay::pick_region(&app, &cfg, None, purpose) else {
+        let Ok(Some((r, mut held_picker))) = overlay::pick_region_with(&app, &cfg, None, purpose, in_place) else {
+            // Release full-screen BGRA STILL bitmap on cancel (fixes 33-60+ MB leak)
+            let _ = super::grab::take_still();
             island::busy(&app, false);
             return;
         };
         island::busy(&app, false);
-        // at once: Peep thinks in the ear while it reads (Windows' OCR takes a second: never dead air after letting go)
-        island::send(&app, json!({"op": "working", "on": true}));
+        if !in_place {
+            // at once: Peep thinks in the ear while it reads (Windows' OCR takes a second: never dead air after letting go)
+            island::send(&app, json!({"op": "working", "on": true}));
+        }
         // Windows: the area out of the picker's still (what the loupe showed; no overlay of ours in it — a grab now
         // could hold the island, black before Windows 10 2004); without one, grabbed now
         #[cfg(windows)]
         let grab = match super::grab::cut(r) {
             Some(g) => g,
             None => {
+                if let Some(p) = held_picker.take() {
+                    let _ = p.destroy();
+                }
                 // the picker's window is gone; give the screen a frame to repaint without it
                 std::thread::sleep(Duration::from_millis(60));
                 match ocr_win::grab(r.x, r.y, r.w, r.h) {
@@ -148,48 +237,58 @@ pub fn start(app: &AppHandle, translate: bool) {
             }
         };
         #[cfg(target_os = "linux")]
-        std::thread::sleep(Duration::from_millis(60));
-        #[cfg(target_os = "linux")]
-        let grab = match super::grab_linux::grab(&app, r.x, r.y, r.w, r.h) {
-            Ok(g) => g,
-            // GNOME asks first, and only with Blurt in front: Settings asks (its Allow…)
-            Err(super::grab_linux::Failure::Permission) => {
+        let grab = match super::grab::take_still() {
+            Some(super::grab::Still::Taken(shot, desk)) => match super::grab::cut_from(&shot, desk, r) {
+                Some(g) => g,
+                None => {
+                    if let Some(p) = held_picker.take() {
+                        let _ = p.destroy();
+                    }
+                    return line(&app, "capture.text.failed", json!({}), 4000, None);
+                }
+            },
+            // Refused before the picker opened: never ask GNOME a second time
+            Some(super::grab::Still::Refused) => {
+                if let Some(p) = held_picker.take() {
+                    let _ = p.destroy();
+                }
                 return line(&app, "capture.text.allow", json!({}), 10_000, Some(("text.allow", "capture.text.allow_action")));
             }
-            Err(super::grab_linux::Failure::Other(e)) => {
+            Some(super::grab::Still::Failed) | None => {
+                if let Some(p) = held_picker.take() {
+                    let _ = p.destroy();
+                }
+                // Give the compositor a frame to remove the picker before a live portal screenshot
+                std::thread::sleep(Duration::from_millis(60));
+                match super::grab_linux::grab(&app, r.x, r.y, r.w, r.h) {
+                    Ok(g) => g,
+                    // GNOME asks first, and only with Blurt in front: Settings asks (its Allow…)
+                    Err(super::grab_linux::Failure::Permission) => {
+                        return line(&app, "capture.text.allow", json!({}), 10_000, Some(("text.allow", "capture.text.allow_action")));
+                    }
+                    Err(super::grab_linux::Failure::Other(e)) => {
+                        eprintln!("screen text: {e}");
+                        return line(&app, "capture.text.failed", json!({}), 4000, None);
+                    }
+                }
+            }
+        };
+        // In-place display mode: hand off frozen picker → loading overlay immediately (zero flicker, strict privacy:
+        // never writes to clipboard, never pastes, never saves history).
+        if in_place {
+            super::overlay::start_from_pick(app, r, held_picker, Arc::new(grab), |g, c| read_document(g, Some(c)));
+            return;
+        }
+        // Copy mode: RapidOCR first, Windows OCR fallback
+        let doc = match read_document(&grab, None) {
+            Ok(d) => d,
+            Err(e) => {
                 eprintln!("screen text: {e}");
                 return line(&app, "capture.text.failed", json!({}), 4000, None);
             }
         };
-        // RapidOCR (screen_ocr.py) first; Windows' own OCR while it isn't installed or doesn't answer
-        let debug = std::env::var_os("BLURT_DEBUG_KEYS").is_some();
-        let text = match rapid(&grab) {
-            Some(lines) => {
-                if debug {
-                    eprintln!("screen text: rapidocr {} lines: {:?}", lines.len(), lines.iter().map(super::rules::join_words).collect::<Vec<_>>());
-                }
-                super::compose_lines(lines, &grab)
-            }
-            #[cfg(windows)]
-            None => match ocr_win::read(&grab) {
-                Ok(lines) => {
-                    if debug {
-                        eprintln!("screen text: windows ocr (rapidocr not ready), {} lines", lines.len());
-                    }
-                    super::compose(&lines, &grab)
-                }
-                Err(e) => {
-                    eprintln!("screen text: {e}");
-                    return line(&app, "capture.text.failed", json!({}), 4000, None);
-                }
-            },
-            #[cfg(not(windows))]
-            None => {
-                eprintln!("screen text: the reader (screen_ocr.py) didn't answer");
-                return line(&app, "capture.text.failed", json!({}), 4000, None);
-            }
-        };
-        if debug {
+        let text = doc.text;
+        if std::env::var_os("BLURT_DEBUG_KEYS").is_some() {
             eprintln!("screen text: {text:?}");
         }
         if text.trim().is_empty() {
@@ -203,8 +302,11 @@ pub fn start(app: &AppHandle, translate: bool) {
     });
 }
 
-/// The island's Try Again on a failed translation.
+/// The island's Try Again on a failed translation (in-place or copy mode).
 pub fn retry(app: &AppHandle) {
+    if super::overlay::retry(app) {
+        return;
+    }
     let Some(text) = LAST.lock().unwrap().clone() else { return };
     let app = app.clone();
     std::thread::spawn(move || translate_text(&app, &text));
@@ -269,7 +371,7 @@ fn deliver(text: &str, may_paste: bool) -> Outcome {
     if !paste {
         return Outcome::Copied;
     }
-    let before = focus.and_then(|f| f.field);
+    let before = focus.and_then(|f| f.field).filter(|f| !f.truncated_tail);
     std::thread::sleep(Duration::from_millis(30));
     let pasted = ins::paste_keys();
     let mut seen = false;
@@ -299,6 +401,7 @@ fn landed_lines(before: &str, now: &str, text: &str) -> bool {
 // ------------------------------------------------------------------ translate
 
 fn translate_text(app: &AppHandle, text: &str) {
+    super::overlay::clear_last();
     *LAST.lock().unwrap() = Some(text.to_string());
     // ⌥T's own target (Settings → Text & Translation, record.screen_text.translate.target — as the Mac's
     // ScreenTranslateConfig, not dictation's): Auto, or a language. The direction is decided here from the text's
@@ -322,19 +425,29 @@ fn translate_text(app: &AppHandle, text: &str) {
     // Windows polishes and translates in the cloud only (no local polish model here): without one, say what it takes
     let Some(c) = cloud::payload("translate").or_else(|| cloud::payload("polish")) else {
         ins::set_text(text);
-        return line(app, "capture.text.translate_needs_model", json!({}), 8000, None);
+        return line(app, "capture.text.translate_needs_model", json!({}), 8000, Some(("text.settings", "capture.text.open_settings")));
     };
-    let runner = app.state::<AppState>().runner();
-    if server::ensure(&runner, server::POLISH, "polish.py", &[]).is_err() || !server::wait_ready(server::POLISH, Duration::from_secs(20)) {
-        return failed(app, text, "");
-    }
-    let req = json!({"cmd": "translate", "text": text, "target": target, "cloud": c});
-    let r = server::call(server::POLISH, &req, Duration::from_secs(40), None);
-    let out = r.as_ref().filter(|v| v["ok"] == json!(true)).and_then(|v| v["text"].as_str()).map(str::trim).unwrap_or("").to_string();
-    if out.is_empty() {
-        let code = r.as_ref().and_then(|v| v["code"].as_str()).unwrap_or("").to_string();
-        return failed(app, text, &code);
-    }
+    // Native streaming cloud translator (matches Mac fast path: no Python subprocess spawn)
+    let out = if let Some(ep) = CloudEndpoint::from_payload(&c) {
+        let cancel = fast_translate::CancelFlag::new();
+        match tauri::async_runtime::block_on(fast_translate::translate_text(&ep, text, &target, cancel)) {
+            Ok(s) => s,
+            Err(code) => return failed(app, text, &code),
+        }
+    } else {
+        let runner = app.state::<AppState>().runner();
+        if server::ensure(&runner, server::POLISH, "polish.py", &[]).is_err() || !server::wait_ready(server::POLISH, Duration::from_secs(20)) {
+            return failed(app, text, "");
+        }
+        let req = json!({"cmd": "translate", "text": text, "target": target, "cloud": c});
+        let r = server::call(server::POLISH, &req, Duration::from_secs(40), None);
+        let s = r.as_ref().filter(|v| v["ok"] == json!(true)).and_then(|v| v["text"].as_str()).map(str::trim).unwrap_or("").to_string();
+        if s.is_empty() {
+            let code = r.as_ref().and_then(|v| v["code"].as_str()).unwrap_or("").to_string();
+            return failed(app, text, &code);
+        }
+        s
+    };
     // a fixed language the text was in already, which the identifier wasn't sure of ("X|keep" given back as it was)
     if let Some(lang) = target.strip_suffix("|keep").filter(|_| out == text.trim()) {
         return already_in(app, text, lang);
@@ -366,21 +479,23 @@ fn remember(app: &AppHandle, mut e: Entry) -> Option<String> {
     history::remember(app, e)
 }
 
-/// The translation failed: the original is copied (never pasted), the line says why, with Try Again.
+/// The translation failed: the original is copied (never pasted), the line says why, with Settings… or Try Again.
 fn failed(app: &AppHandle, text: &str, code: &str) {
     deliver(text, false);
+    if code.contains("auth") || code.contains("key") {
+        return line(app, "capture.text.translate_key", json!({}), 8000, Some(("text.settings", "capture.text.open_settings")));
+    }
     let key = match code {
-        c if c.contains("auth") || c.contains("key") => "capture.text.translate_key",
         c if c.contains("rate") || c.contains("quota") => "capture.text.translate_quota",
         c if c.contains("network") || c.contains("timeout") || c.contains("offline") => "capture.text.translate_offline",
-        c if c.contains("no_model") => return line(app, "capture.text.translate_needs_model", json!({}), 8000, None),
+        c if c.contains("no_model") => return line(app, "capture.text.translate_needs_model", json!({}), 8000, Some(("text.settings", "capture.text.open_settings"))),
         _ => "capture.text.translate_failed",
     };
     line(app, key, json!({}), 8000, Some(("text.retry", "capture.text.try_again")));
 }
 
 /// A target language's name in the UI language ("Already in English · original copied").
-fn language_name(code: &str) -> String {
+pub(super) fn language_name(code: &str) -> String {
     let zh = crate::l10n::lang().starts_with("zh");
     let names: &[(&str, &str, &str)] = &[
         ("en", "English", "英文"),
