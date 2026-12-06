@@ -131,7 +131,7 @@ Across 204 historical cloud Structured takes:
 Mitigations implemented:
 - **Stage 5a (observability)**: per-call `cloud` timings (`service`, `prep_ms`, `connect_ms`, `ttfb_ms`, `body_ms`, `total_ms`, `reused`, `wait_ms`, `hedged`, `won`, `fallback_from`) persisted to `history.jsonl` (single object for one call, array for multi-call takes like Auto), `dictation_cloud_slow` (including dictation `id`) logged to `CaptureLog` when `total_ms > 2000`, and `dictation_lab.py stats` aggregates cloud `ttfb_ms` / `body_ms` / `total_ms` p50/p95/p99 and `reused` / `hedged` rates. Measured on DeepSeek: response headers arrive early (`ttfb_ms` ~78 ms vs `body_ms` ~302 ms on normal takes), so slow-request diagnosis must inspect `body_ms` and `total_ms` rather than `ttfb_ms` alone.
 - **Stage 5c (pre-warm TTL & key-up refresh)**: unused pooled sockets use a **12 s** TTL while used sockets keep **55 s** (`_warm_one` uses `max_age_frac=0.6` — 7.2 s unused / 33 s used — on key-down, and `max_age_frac=1.0` on key-up so still-usable 7.2–12 s sockets are reused rather than closed and reconnected), and `DictationStream.finish()` fires a non-blocking `cloud_warm` at key-up in parallel with last-piece ASR.
-- **Stage 5b (parallel backup hedging + wall-clock deadline)**: implemented in `polish.cloud_polish()` behind a default-OFF switch (`record.dictation.cloud_hedge`, `CLOUD_HEDGE_DEFAULT = False`). Local fake-server tests verify 7 s primary delay completes `≤ 3.5 s` via backup, guard-refusal fallback, byte-by-byte trickle wall-clock enforcement, clean keep-alive pool isolation, and 6 concurrent `structure` calls without deadlock. Live 80-case DeepSeek Lab ran in §7.2 with `cloud_hedge` OFF (WER 10.19%, 0 fallbacks); backup-provider (`dashscope`) `structure_light` quality comparison and `cloud_hedge=ON` Lab run remain *not yet run* (only DeepSeek's key was provided, not the backup provider's), so the switch stays OFF until backup passes within 2 pp of primary.
+- **Stage 5b (parallel backup hedging + wall-clock deadline)**: implemented in `polish.cloud_polish()` (`record.dictation.cloud_hedge`; initially `CLOUD_HEDGE_DEFAULT = False` on 2026-12-01, promoted to `CLOUD_HEDGE_DEFAULT = True` with `HEDGE_AFTER = 1.2 s` on 2026-12-06 after live backup & hedged Lab verification in §8). Local fake-server tests verify 7 s primary delay completes `≤ 2.5 s` via backup, guard-refusal fallback, byte-by-byte trickle wall-clock enforcement, clean keep-alive pool isolation, and 6 concurrent `structure` calls without deadlock.
 
 ## 7. Mixed-English, spelled-out words, and evaluation harness (2026-12-01)
 
@@ -205,3 +205,55 @@ Re-testing real Ghostty bottom-tail text (not hand-written answer sentences) on 
 | Latin word list extracted from real tail | ✗ | ✗ `行楼` | ✓ | ✓ |
 
 Stage 4a ships `BlurtCore/DictationTerminalTail.swift` (`usesTail`, `tail`, `words`) and persists `screen` to `history.jsonl` (only with `keep_audio`, always stripped by `feedback.py` regardless of the context checkbox, carried into `dictation_lab.py` `case_from_history` without changing `context.included`) while clearing top-of-scrollback `before`/`after`/`selection` on Ghostty. `screen` is **not** passed to ASR or polish yet; Stage 4b offline A/B waits for ≥ 30 real takes with `screen`.
+
+## 8. Provider latency audit, hedged backup promotion, and prefix-cache A/B/C/D study (2026-12-06)
+
+### 8.1 Production history audit (`deepseek` vs `dashscope`, 1,294 entries) & Windows `total_ms` fix
+
+Flattening both single-object and multi-call `cloud` arrays across 1,294 local history takes isolated why post-key-up cloud polish felt ~230 ms slower and had 4–5 s stalls after switching primary polish from `deepseek` (`deepseek-flash`) to `dashscope` (`deepseek-v4.1-flash`) on 2026-12-04:
+
+| Service (`stream: false`, warm pool) | Calls | Reuse rate | Single-call p50 | All-call p50 / p90 / p95 | Max | `> 1.2 s` | `> 2.0 s` | `> 3.0 s` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`deepseek` (`deepseek-flash`)** | 377 | 96.3% | **571 ms** | **603 / 1,061 / 1,310 ms** | 2,024 ms | 23 (6.1%) | **1 (0.3%)** | **0 (0.0%)** |
+| **`dashscope` (`deepseek-v4.1-flash`)** | 215 | 96.7% | **797 ms** | **810 / 1,294 / 2,137 ms** | 5,278 ms | 24 (11.2%) | **13 (6.0%)** | **5 (2.3%)** |
+
+Key findings and observability/accounting fixes:
+- **Sequential fallback tail stalls**: 3 historical takes hit a ~3 s DashScope timeout followed by a sequential fallback to DeepSeek (`4,162–5,208 ms` total). Switching primary back to DeepSeek immediately returned live polish latency to `319–452 ms`.
+- **`ttfb_ms` under `stream: false`**: `polish_cloud.py` sends `"stream": False`, so `ttfb_ms` measures HTTP response header arrival rather than model first-token latency (DeepSeek flushes headers at ~72–82 ms before ~388–471 ms body; DashScope buffers headers until generation completes so `body_ms = 0`).
+- **Token & prefix-cache observability (`Stage 1A`)**: `polish.py`, `DictationHistory.swift`, and `dictation_lab.py stats` now persist and aggregate `prompt_tokens`, `completion_tokens`, and `cached_tokens` (normalizing DeepSeek `prompt_cache_hit_tokens`, OpenAI/DashScope `prompt_tokens_details.cached_tokens`, and Anthropic `cache_read_input_tokens`), plus `cloud.by_service` and `cloud.cache`.
+- **Windows `total_ms` clock fix (`Stage 1B`, `apps/desktop/src-tauri/src/dictation/engine.rs`)**: Windows `total_ms` previously read `d.stopped_at.elapsed()` *after* `paste_and_land()`'s 0.15 s / 1.5 s clipboard-restore sleep (+232 ms on 12 takes, +1,565 ms on 9 takes). `paste_and_land()` now returns the `Instant::now()` captured immediately after `ins::paste_keys()` (`Ctrl+V`), matching macOS (`Hold` / `Copy` / `remote` branches unchanged).
+
+### 8.2 Stage 2 — Backup provider (`dashscope`) quality & `cloud_hedge = ON` (`HEDGE_AFTER = 1.2 s`) gates
+
+Evaluated on the 80-case personal Lab set (75-term active vocabulary, cached deterministic Qwen3-ASR 1.7B transcripts so ASR variance across providers is 0.00%, no local Gemma fallback masking cloud errors) and synthetic `structure_light` suites:
+
+| Evaluation | Configuration | WER | CER | Term acc | Cloud fallbacks | Cloud `total_ms` p50 / p95 / max | Cache hit rate | Gate vs DeepSeek |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 80-case Lab (`mode=windows,second=off`) | **`deepseek` + `dashscope` (`hedge=on`, `1.2 s`)** | **11.36%** | **10.49%** | **91.67%** | 1 (guard) | **462 / 746 / 864 ms** (`0` hedged) | 81.10% | Reference (`0` regressions) |
+| 80-case Lab (`mode=windows,second=off`) | `dashscope` standalone (`hedge=off`) | 12.21% | 11.43% | 90.00% | 1 (guard) | 784 / 1,176 / 1,433 ms | 86.04% | **+0.85 pp** (≤ 2.0 pp PASS) |
+| 80-case paired `structure_light` | **`deepseek:deepseek-flash`** | **11.20%** | **10.23%** | **92.21%** | **0** | **493 / 879 / 1,217 ms** | 87.13% | Reference |
+| 80-case paired `structure_light` | `dashscope:deepseek-v4.1-flash` | 11.87% | 11.11% | **92.21%** | 2 (`cloud_timeout`) | 772 / 1,323 / **10,524 ms** (`9 > 1.2 s`) | 90.26% | **+0.67 pp** (≤ 2.0 pp PASS) |
+| `dictation_written_forms` (`structure_light`, ×1) | `dashscope:deepseek-v4.1-flash` | — | — | — | 1 (`cloud_timeout`) | 558 ms p50 / 916 ms p90 | — | **55/58 (94.8%)**, orig **48/49** (= DeepSeek) |
+| `polish_enumeration` (`structure_light`, ×1) | `dashscope:deepseek-v4.1-flash` | — | — | — | **0** | 957 ms p50 (`listed = 6/6`) | — | **6/6 (100.0%)** (= DeepSeek) |
+
+**Decision & documented side effects**:
+- `CLOUD_HEDGE_DEFAULT` is promoted to **`True`** with **`HEDGE_AFTER = 1.2 s`** (`+ 1.5 ms/char`). Notice DashScope hit three ~10 s upstream timeouts during live testing (`2/75` on `structure_light` + `1/58` on `written_forms`) while DeepSeek hit `0/431` timeouts (`max = 1,217 ms`).
+- **Side effect 1 (wall-clock cap without backup)**: Enabling `cloud_hedge` switches cloud Structured's base wall-clock timeout from `10.0 s` (`STRUCTURE_TIMEOUT`, kept for local MLX) to **`6.0 s` (`CLOUD_STRUCTURE_TIMEOUT + 6 ms/char`)** for *all* cloud users — even when no secondary backup service is configured — bounding single-provider stalls before local fallback.
+- **Side effect 2 (dual-send rate by primary)**: At `HEDGE_AFTER = 1.2 s`, DeepSeek-primary users dual-send on ~1–6% of requests (`6.1%` historical, `0%` in Lab), whereas DashScope-primary users dual-send to DeepSeek on ~11–12% of requests (`11.2%` historical, `12.0%` in `structure_light` Lab), trading ~11% extra backup tokens to cut 4–10.5 s stalls down to ~1.7–2.0 s.
+
+### 8.3 Stage 3 — DeepSeek prompt & prefix-cache A/B/C/D controlled experiment (`n = 60` paired rounds × 4 = 240 warm calls)
+
+63 interleaved rounds (first 3 rounds discarded for prefix-cache warm-up, 60 paired rounds analyzed; deterministically shuffled per-round order; 100% socket reuse; 0 errors) on `deepseek:deepseek-flash` (`structure_light`, 75-term vocabulary, unique synthetic dictation per round):
+
+| Group | Prompt design | `prompt_tokens` p50 | `cached_tokens` p50 | Cache hit rate | `ttfb_ms` p50 | `body_ms` p50 | `total_ms` p50 / mean / p90 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **A** | Current production (`system` + 13 examples + dynamic `Words:` in final `user` turn) | 2,722 | **2,560** | **93.73%** | 72 ms | 388 ms | **465 / 497.8 / 720 ms** |
+| **B** | Canonically sorted 75-term `Words:` moved into static `system` prefix | 2,726 | **2,560** | **93.90%** | 74 ms | 376 ms | **454 / 491.5 / 668 ms** |
+| **C** | Compact rules + static `Words:` + 2 examples (~77% fewer prompt tokens) | 620 | **384** | **61.92%** | 65 ms | 363 ms | **449 / 468.8 / 615 ms** |
+| **D** | Identical to **A** + `[req:<nonce>]` at byte 0 of `system` (forced cache miss) | 2,734 | **0** | **0.00%** | 70 ms | 319 ms | **396 / 414.8 / 574 ms** |
+
+Paired differences (10,000-sample Bootstrap 95% CIs across the 60 rounds):
+- **`D − A` (prefix-cache latency effect)**: paired median **`−81.5 ms`** (`95% CI [−127.5, −28.5] ms`, diff of medians `−67.0 ms`). Current production prompts already hit **93.73%** prefix cache (`2,560 / 2,722` tokens), and cache hits on DeepSeek reduce API input billing rather than wall-clock latency (prefix-affinity routing / distributed KV-cache load adds ~70–80 ms vs raw GPU prefill of 2.7k tokens).
+- **`A − B` (static `Words:` in prefix)**: paired median **`+12.0 ms`** (`95% CI [−61.0, +76.5] ms`, diff of medians `+9.5 ms`). Fails promotion gate (`≥ 80 ms` and CI lower bound `> 30 ms`).
+- **`A − C` (shrinking prompt `2,722 → 620` tokens)**: paired median **`+4.5 ms`** (`95% CI [−40.0, +101.0] ms`, diff of medians `+18.5 ms`). Proves DeepSeek's ~450–465 ms warm floor is dominated by network + scheduling + output token generation (~38 tokens), not prompt prefill.
+- **Decision**: Keep `LIGHT`, `SYSTEM_STRUCTURE`, `WRITTEN_FORMS`, and all battle-tested examples **untouched**. Reaching the ~0.2 s tier requires on-device 4B MLX models (`qwen3.5-4b` / `gemma4-e4b`), tracked separately as an offline model study.

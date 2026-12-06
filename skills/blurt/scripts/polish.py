@@ -2379,17 +2379,19 @@ def cloud_translate(text: str, target: str, cloud: dict, timeout: float | None =
         cfg = {**cfg, "model": cfg["translate_model"]}      # the user picked a model for translate
     r = polish_cloud.complete(cfg, translate_messages(text, target, terms, spoken),
                               timeout or (CLOUD_TIMEOUT + CLOUD_PER_CHAR * len(text) * 2), max_tokens=int(len(text) * 3) + 200)
+    raw_u = r["usage"] if isinstance(r.get("usage"), dict) else {}
+    usage = {**{k: v for k, v in raw_u.items() if _is_num(v)}, **_extract_cloud_usage(raw_u)}
     return {"ok": True, "text": clean_output(r["text"]), "ms": r["ms"], "cloud": True,
-            "model": cfg["provider"] + ":" + cfg["model"], "usage": {k: v for k, v in r["usage"].items() if isinstance(v, (int, float))}}
+            "model": cfg["provider"] + ":" + cfg["model"], "usage": usage}
 
 
 CLOUD_TIMEOUT = 4.0            # seconds for a Light window in the cloud (DeepSeek Flash: median 0.95 s, p90 2.1 s)
 CLOUD_STRUCTURE_TIMEOUT = 6.0  # seconds wall-clock base for cloud Structured when hedge switch is on (local stays 10 s)
 CLOUD_PER_CHAR = 0.006         # … and this much more a character of input (an 800-character take: 3.5 s)
-HEDGE_AFTER = 2.0              # seconds before launching backup in parallel (when cloud_hedge switch is on)
+HEDGE_AFTER = 1.2              # seconds before launching backup in parallel (~6% of DeepSeek calls exceed 1.2 s)
 HEDGE_PER_CHAR = 0.0015        # +1.5 ms/char so long takes (> 1300 chars) don't spuriously hedge
 CLOUD_BACKUP_MIN_TIMEOUT = 2.5 # minimum remaining wall-clock slice reserved for backup when total_limit allows
-CLOUD_HEDGE_DEFAULT = False    # default OFF until backup quality comparison passes with BLURT_POLISH_API_KEY
+CLOUD_HEDGE_DEFAULT = True     # default ON (2026-12-06: DashScope backup verified within +0.67/+0.85 pp of DeepSeek)
 CLOUD_HEDGE_WORKERS = 12       # dedicated pool (6 serve threads * primary+backup), lazily spawned
 
 
@@ -2408,7 +2410,7 @@ def _cloud_hedge_pool() -> ThreadPoolExecutor:
 
 def cloud_hedge_enabled(cloud: dict | None = None) -> bool:
     """Whether Stage 5b (parallel backup hedging + 6 s wall-clock cloud structure timeout) is enabled.
-    Defaults to OFF (CLOUD_HEDGE_DEFAULT = False); when OFF, cloud_polish() behaves identically to before."""
+    Defaults to ON (CLOUD_HEDGE_DEFAULT = True); opt out via `record.dictation.cloud_hedge: false` or `cloud.hedge: false`."""
     if isinstance(cloud, dict) and isinstance(cloud.get("hedge"), bool):
         return cloud["hedge"]
     v = dictation_config().get("cloud_hedge")
@@ -2474,7 +2476,8 @@ def _cloud_polish_hedged(text: str, terms: list | None, context: dict | str | No
         return res
 
     fallbacks = list((cloud or {}).get("fallbacks") or []) if isinstance(cloud, dict) else []
-    primary = {k: v for k, v in (cloud or {}).items() if k not in ("fallbacks", "hedge")} if isinstance(cloud, dict) else cloud
+    hedge_base = float(cloud["hedge_after"]) if isinstance(cloud, dict) and _is_num(cloud.get("hedge_after")) else HEDGE_AFTER
+    primary = {k: v for k, v in (cloud or {}).items() if k not in ("fallbacks", "hedge", "hedge_after")} if isinstance(cloud, dict) else cloud
     primary_ep = _cloud_endpoint(primary) if isinstance(primary, dict) else ""
     primary_service = str(primary.get("provider") or "custom") if isinstance(primary, dict) else "custom"
     model_label = None
@@ -2501,7 +2504,7 @@ def _cloud_polish_hedged(text: str, terms: list | None, context: dict | str | No
         ms = int((time.perf_counter() - t0) * 1000)
         return _cloud_timeout_result(raw, context, structured, primary_service, model_label, ms, hedged=False)
 
-    hedge_raw = HEDGE_AFTER + HEDGE_PER_CHAR * len(raw)
+    hedge_raw = max(0.0, hedge_base) + HEDGE_PER_CHAR * len(raw)
     backup_min = min(CLOUD_BACKUP_MIN_TIMEOUT, total_limit * 0.5)
     hedge_delay = min(hedge_raw, max(0.0, total_limit - backup_min))
 
@@ -2569,7 +2572,8 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
     if cloud_hedge_enabled(cloud):
         return _cloud_polish_hedged(text, terms, context, variant, cloud, mode, timeout)
     fallbacks = list((cloud or {}).get("fallbacks") or []) if isinstance(cloud, dict) else []
-    primary = {k: v for k, v in (cloud or {}).items() if k not in ("fallbacks", "hedge")} if isinstance(cloud, dict) else cloud
+    hedge_base = float(cloud["hedge_after"]) if isinstance(cloud, dict) and _is_num(cloud.get("hedge_after")) else HEDGE_AFTER
+    primary = {k: v for k, v in (cloud or {}).items() if k not in ("fallbacks", "hedge", "hedge_after")} if isinstance(cloud, dict) else cloud
     res = _cloud_polish_one(text, terms, context, variant, primary, mode, timeout)
     if not res.get("fell_back") or res.get("reason") not in _CLOUD_RETRY_CODES or not fallbacks:
         return res
@@ -2596,18 +2600,57 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
     return {**res, "ms": total_ms}
 
 
-def _make_cloud_timing(service: str, prep_ms: int, timing: dict | None, fallback_total_ms: int) -> dict:
+def _is_num(x: object) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def _extract_cloud_usage(usage: dict | None) -> dict[str, int]:
+    """Normalize token and prefix-cache counts across DeepSeek, OpenAI/DashScope, and Anthropic responses.
+    Preserves `cached_tokens = 0` when the provider reported cache stats with zero hits (distinct from unsupported)."""
+    if not isinstance(usage, dict):
+        return {}
+    out: dict[str, int] = {}
+    details = usage.get("prompt_tokens_details")
+    cached: int | None = None
+    if _is_num(usage.get("prompt_cache_hit_tokens")):
+        cached = int(usage["prompt_cache_hit_tokens"])
+    elif isinstance(details, dict) and _is_num(details.get("cached_tokens")):
+        cached = int(details["cached_tokens"])
+    elif _is_num(usage.get("cache_read_input_tokens")):
+        cached = int(usage["cache_read_input_tokens"])
+
+    if _is_num(usage.get("prompt_tokens")):
+        out["prompt_tokens"] = int(usage["prompt_tokens"])
+    elif _is_num(usage.get("input_tokens")):
+        extra = sum(int(usage[k]) for k in ("cache_read_input_tokens", "cache_creation_input_tokens")
+                    if _is_num(usage.get(k)))
+        out["prompt_tokens"] = int(usage["input_tokens"]) + extra
+
+    if _is_num(usage.get("completion_tokens")):
+        out["completion_tokens"] = int(usage["completion_tokens"])
+    elif _is_num(usage.get("output_tokens")):
+        out["completion_tokens"] = int(usage["output_tokens"])
+
+    if cached is not None:
+        out["cached_tokens"] = cached
+    return out
+
+
+def _make_cloud_timing(service: str, prep_ms: int, timing: dict | None, fallback_total_ms: int,
+                       usage: dict | None = None) -> dict:
     t = timing if isinstance(timing, dict) else {}
-    return {
+    out = {
         "service": service,
         "prep_ms": prep_ms,
         "connect_ms": int(t.get("connect_ms") or 0),
         "ttfb_ms": int(t.get("ttfb_ms") or 0),
         "body_ms": int(t.get("body_ms") or 0),
-        "total_ms": int(t["total_ms"]) if isinstance(t.get("total_ms"), (int, float)) else fallback_total_ms,
+        "total_ms": int(t["total_ms"]) if _is_num(t.get("total_ms")) else fallback_total_ms,
         "reused": bool(t.get("reused", False)),
         "hedged": False,
     }
+    out.update(_extract_cloud_usage(usage))
+    return out
 
 
 def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None, variant: str | None, cloud: dict,
@@ -2663,8 +2706,10 @@ def _cloud_polish_one(text: str, terms: list | None, context: dict | str | None,
         res.update(fell_back=True, reason="cloud_" + e.code, error=str(e)[:200],
                    cloud_timing=_make_cloud_timing(service, prep_ms or ms, getattr(e, "timing", None), ms))
         return {**res, "ms": ms}
-    res["usage"] = {k: v for k, v in r["usage"].items() if isinstance(v, (int, float))}
-    res["cloud_timing"] = _make_cloud_timing(service, prep_ms, r.get("timing"), int(r.get("ms") or 0))
+    raw_u = r["usage"] if isinstance(r.get("usage"), dict) else {}
+    norm_u = _extract_cloud_usage(raw_u)
+    res["usage"] = {**{k: v for k, v in raw_u.items() if _is_num(v)}, **norm_u}
+    res["cloud_timing"] = _make_cloud_timing(service, prep_ms, r.get("timing"), int(r.get("ms") or 0), raw_u)
     out = clean_structured(r["text"]) if structured else clean_output(r["text"])
     res["polished"] = out
     if structured:

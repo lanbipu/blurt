@@ -613,21 +613,26 @@ def test_stats_reports_cloud_ttfb_total_reused_and_hedged(home):
         {"id": "d-1", "t": "2026-12-01T10:00:00+09:00", "duration": 5.0, "style": "structured",
          "model": "deepseek:deepseek-flash", "total_ms": 800, "raw": "第一测试", "text": "第一测试。",
          "cloud": {"service": "deepseek", "prep_ms": 2, "connect_ms": 0, "ttfb_ms": 100, "body_ms": 500,
-                   "total_ms": 600, "reused": True, "wait_ms": 3, "hedged": False}},
+                   "total_ms": 600, "reused": True, "wait_ms": 3, "hedged": False,
+                   "prompt_tokens": 2000, "completion_tokens": 20, "cached_tokens": 1800}},
         {"id": "d-2", "t": "2026-12-01T10:01:00+09:00", "duration": 8.0, "style": "auto",
          "model": "deepseek:deepseek-flash", "total_ms": 2600, "raw": "第二测试", "text": "第二测试。",
          "cloud": [
              {"service": "deepseek", "prep_ms": 1, "connect_ms": 25, "ttfb_ms": 200, "body_ms": 600,
-              "total_ms": 825, "reused": False, "wait_ms": 2, "hedged": False},
+              "total_ms": 825, "reused": False, "wait_ms": 2, "hedged": False,
+              "prompt_tokens": 2000, "completion_tokens": 20, "cached_tokens": 1200},
              {"service": "dashscope", "prep_ms": 2, "connect_ms": 0, "ttfb_ms": 300, "body_ms": 2100,
               "total_ms": 2400, "reused": True, "wait_ms": 4, "hedged": True, "won": "fallback",
-              "fallback_from": "deepseek"},
+              "fallback_from": "deepseek", "prompt_tokens": 2000, "completion_tokens": 20, "cached_tokens": 0},
          ]},
     ]
     (hd / "history.jsonl").write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
     out = cli("stats", home=home)
     assert out["ok"]
     c = out["cloud"]
+    assert c["by_service"]["deepseek"]["calls"] == 2 and c["by_service"]["deepseek"]["over_2000"] == 0
+    assert c["by_service"]["dashscope"]["calls"] == 1 and c["by_service"]["dashscope"]["over_2000"] == 1
+    assert c["cache"] == {"calls_with_usage": 3, "prompt_tokens": 6000, "cached_tokens": 3000, "hit_rate": 0.5}
     assert c["calls"] == 3
     assert c["ttfb_ms"] == {"n": 3, "p50": 200, "p95": 300, "p99": 300}
     assert c["body_ms"] == {"n": 3, "p50": 600, "p95": 2100, "p99": 2100}
@@ -764,3 +769,43 @@ def test_case_from_history_carries_screen_without_changing_included_rule(home):
     pol_calls = [x for x in fake.calls if "polish" in x]
     assert asr_calls and all(x["before"] == "" and x["hint"] == "" for x in asr_calls)
     assert pol_calls and all(x["context"] is None for x in pol_calls)
+
+
+def test_cloud_settings_hedge_and_provider_override_isolation(home, monkeypatch):
+    (home / "config.json").write_text(json.dumps({
+        "record": {"cloud": {"v": 2, "services": [
+            {"id": "deepseek", "preset": "deepseek", "base_url": "https://api.deepseek.com"},
+            {"id": "dashscope", "preset": "dashscope", "region": "global"},
+        ], "jobs": {"polish": {"service": "deepseek", "model": "deepseek-flash"}}}}
+    }), encoding="utf-8")
+    # Default spec without hedge keeps legacy config_key unchanged
+    s0 = L.parse_spec("mode=windows,cloud=on,second=off")
+    assert s0["hedge"] is None and "hedge=" not in s0["key"]
+    s_on = L.parse_spec("mode=windows,cloud=on,second=off,hedge=on")
+    s_off = L.parse_spec("mode=windows,cloud=on,second=off,hedge=off")
+    assert s_on["hedge"] is True and s_on["key"].endswith(",hedge=on")
+    assert s_off["hedge"] is False and s_off["key"].endswith(",hedge=off")
+
+    # Overriding BLURT_POLISH_PROVIDER=dashscope must NOT inherit deepseek's model/base_url, and picks up region=global
+    monkeypatch.setenv("BLURT_POLISH_API_KEY", "ds-key")
+    monkeypatch.setenv("BLURT_POLISH_PROVIDER", "dashscope")
+    cs_override = L.cloud_settings()
+    assert cs_override["provider"] == "dashscope"
+    assert cs_override["model"] == ""
+    assert cs_override["base_url"] == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+
+    # Primary deepseek + backup dashscope + hedge=True
+    monkeypatch.setenv("BLURT_POLISH_PROVIDER", "deepseek")
+    monkeypatch.setenv("BLURT_POLISH_BACKUP_API_KEY", "ali-key")
+    monkeypatch.setenv("BLURT_POLISH_BACKUP_PROVIDER", "dashscope")
+    cs_hedged = L.cloud_settings(hedge=True)
+    assert cs_hedged["provider"] == "deepseek"
+    assert cs_hedged["model"] == "deepseek-flash"
+    assert cs_hedged["hedge"] is True
+    assert cs_hedged["fallbacks"] == [{
+        "provider": "dashscope",
+        "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "model": "",
+        "protocol": "",
+        "key": "ali-key",
+    }]

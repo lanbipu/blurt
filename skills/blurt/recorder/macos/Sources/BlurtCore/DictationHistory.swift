@@ -25,6 +25,7 @@
 // retention_days 0 is "Don't keep" (issue #36): `keepNothing` — a take that was typed leaves no line and no audio
 // (⌥L and the field-fix learning work from memory); only a take that failed to be recognised or was cut short by a
 // quit is written (no text, its recording for Retry), and kept a day.
+import CoreFoundation
 import Foundation
 
 public struct DictationEntry: Identifiable, Hashable {
@@ -263,10 +264,14 @@ public struct DictationCloudTiming: Hashable {
     public var hedged: Bool
     public var won: String?
     public var fallbackFrom: String?
+    public var promptTokens: Int?
+    public var completionTokens: Int?
+    public var cachedTokens: Int?
 
     public init(service: String, prepMS: Int = 0, connectMS: Int = 0, ttfbMS: Int = 0, bodyMS: Int = 0,
                 totalMS: Int = 0, reused: Bool = false, waitMS: Int = 0, hedged: Bool = false,
-                won: String? = nil, fallbackFrom: String? = nil) {
+                won: String? = nil, fallbackFrom: String? = nil,
+                promptTokens: Int? = nil, completionTokens: Int? = nil, cachedTokens: Int? = nil) {
         self.service = service
         self.prepMS = prepMS
         self.connectMS = connectMS
@@ -278,21 +283,32 @@ public struct DictationCloudTiming: Hashable {
         self.hedged = hedged
         self.won = won
         self.fallbackFrom = fallbackFrom
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.cachedTokens = cachedTokens
+    }
+
+    private static func intField(_ o: [String: Any], _ key: String) -> Int? {
+        guard let n = o[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        return n.intValue
     }
 
     public init?(json o: [String: Any]) {
         guard let svc = o["service"] as? String, !svc.isEmpty else { return nil }
         service = svc
-        prepMS = (o["prep_ms"] as? NSNumber)?.intValue ?? 0
-        connectMS = (o["connect_ms"] as? NSNumber)?.intValue ?? 0
-        ttfbMS = (o["ttfb_ms"] as? NSNumber)?.intValue ?? 0
-        bodyMS = (o["body_ms"] as? NSNumber)?.intValue ?? 0
-        totalMS = (o["total_ms"] as? NSNumber)?.intValue ?? 0
+        prepMS = Self.intField(o, "prep_ms") ?? 0
+        connectMS = Self.intField(o, "connect_ms") ?? 0
+        ttfbMS = Self.intField(o, "ttfb_ms") ?? 0
+        bodyMS = Self.intField(o, "body_ms") ?? 0
+        totalMS = Self.intField(o, "total_ms") ?? 0
         reused = o["reused"] as? Bool ?? false
-        waitMS = (o["wait_ms"] as? NSNumber)?.intValue ?? 0
+        waitMS = Self.intField(o, "wait_ms") ?? 0
         hedged = o["hedged"] as? Bool ?? false
         won = (o["won"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         fallbackFrom = (o["fallback_from"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        promptTokens = Self.intField(o, "prompt_tokens")
+        completionTokens = Self.intField(o, "completion_tokens")
+        cachedTokens = Self.intField(o, "cached_tokens")
     }
 
     public var json: [String: Any] {
@@ -309,6 +325,9 @@ public struct DictationCloudTiming: Hashable {
         ]
         if let w = won, !w.isEmpty { o["won"] = w }
         if let f = fallbackFrom, !f.isEmpty { o["fallback_from"] = f }
+        if let pt = promptTokens { o["prompt_tokens"] = pt }
+        if let ct = completionTokens { o["completion_tokens"] = ct }
+        if let ch = cachedTokens { o["cached_tokens"] = ch }
         return o
     }
 }

@@ -3067,8 +3067,8 @@ fn paste_worker(app: AppHandle, back: Sender<Msg>) -> Sender<Done> {
 
 /// Ctrl+V of `text` into the app in front, then — once the field shows it (`before`: the field read just before; None:
 /// it can't be read) — `on_return` (a double tap's Return) and the user's clipboard back: Return at 0.6 s at the
-/// latest, the clipboard 0.15 s after the text was seen, else after 1.5 s (`landing`). → when the text was seen.
-fn paste_and_land(text: &str, before: Option<&ins::Field>, on_return: &mut dyn FnMut()) -> Option<f64> {
+/// latest, the clipboard 0.15 s after the text was seen, else after 1.5 s (`landing`). → (when the text was seen, when Ctrl+V went out).
+fn paste_and_land(text: &str, before: Option<&ins::Field>, on_return: &mut dyn FnMut()) -> (Option<f64>, Instant) {
     let saved = ins::save();
     ins::set_text(text);
     let seq = ins::sequence();
@@ -3107,7 +3107,7 @@ fn paste_and_land(text: &str, before: Option<&ins::Field>, on_return: &mut dyn F
     if ins::sequence() == seq {
         ins::restore(&saved);
     }
-    seen
+    (seen, t0)
 }
 
 /// Polish, paste, the one line about it, the history.
@@ -3191,6 +3191,7 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
     }
     // a computer's window of ours in front, connected: typed on that computer instead
     let remote = ours && crate::viewer::type_on_remote(&text);
+    let mut pasted_at: Option<Instant> = None;
     let result: &str = if remote { "pasted" } else { match decision {
         Decision::Paste { confirmed: c } => {
             let mut on_return = || {
@@ -3213,11 +3214,12 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
                     send_policy::Decision::Skip { reason } => skip_why.set(Some(reason)),
                 }
             };
-            let seen = paste_and_land(
+            let (seen, at) = paste_and_land(
                 &text,
                 focus.as_ref().and_then(|f| f.field.as_ref()).filter(|f| !f.truncated_tail),
                 &mut on_return,
             );
+            pasted_at = Some(at);
             // the field showing the text confirms it, whatever its role
             confirmed = c || seen.is_some();
             "pasted"
@@ -3230,7 +3232,8 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
                     skip_why.set(Some("blurt_in_front"));
                 }
             };
-            paste_and_land(&text, None, &mut none);
+            let (_, at) = paste_and_land(&text, None, &mut none);
+            pasted_at = Some(at);
             "pasted"
         }
         Decision::Hold { .. } => {
@@ -3244,6 +3247,9 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
             "copied"
         }
     } };
+    let total_ms = pasted_at
+        .map_or_else(|| d.stopped_at.elapsed(), |at| at.saturating_duration_since(d.stopped_at))
+        .as_millis() as u64;
     let a2 = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1500));
@@ -3330,7 +3336,6 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
         }
     }
     let into = now.as_ref().or(d.front.as_ref());
-    let total_ms = d.stopped_at.elapsed().as_millis() as u64;
     history(&d, &p, &text, into, result, total_ms, polish_ms, &fitted);
     // record.dictation.keep_audio off: the recording goes once the text is in (a failed take keeps its own for Retry)
     if !d.keep_audio {

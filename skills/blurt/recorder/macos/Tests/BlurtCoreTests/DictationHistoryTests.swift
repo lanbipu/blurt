@@ -90,12 +90,14 @@ final class DictationHistoryTests: XCTestCase {
         let now = Date().timeIntervalSince1970
         var single = entry("d-c1", "hello", now)
         let t1 = DictationCloudTiming(service: "deepseek", prepMS: 2, connectMS: 0, ttfbMS: 90, bodyMS: 410,
-                                      totalMS: 500, reused: true, waitMS: 4, hedged: false)
+                                      totalMS: 500, reused: true, waitMS: 4, hedged: false,
+                                      promptTokens: 2100, completionTokens: 32, cachedTokens: 1920)
         single.cloud = [t1]
         XCTAssertTrue(single.json["cloud"] is [String: Any])
         var auto = entry("d-c2", "world", now + 1)
         let t2 = DictationCloudTiming(service: "dashscope", prepMS: 3, connectMS: 22, ttfbMS: 180, bodyMS: 700,
-                                      totalMS: 902, reused: false, waitMS: 5, hedged: true, won: "fallback", fallbackFrom: "deepseek")
+                                      totalMS: 902, reused: false, waitMS: 5, hedged: true, won: "fallback", fallbackFrom: "deepseek",
+                                      promptTokens: 2100, completionTokens: 30, cachedTokens: 0)
         auto.cloud = [t1, t2]
         XCTAssertTrue(auto.json["cloud"] is [[String: Any]])
         h.append(single)
@@ -107,8 +109,19 @@ final class DictationHistoryTests: XCTestCase {
         XCTAssertEqual(backSingle.cloud, [t1])
         XCTAssertEqual(backAuto.cloud, [t1, t2])
         XCTAssertNil(backSingle.cloud?.first?.won)
+        XCTAssertEqual(backSingle.cloud?.first?.promptTokens, 2100)
+        XCTAssertEqual(backSingle.cloud?.first?.completionTokens, 32)
+        XCTAssertEqual(backSingle.cloud?.first?.cachedTokens, 1920)
         XCTAssertEqual(backAuto.cloud?.last?.won, "fallback")
         XCTAssertEqual(backAuto.cloud?.last?.fallbackFrom, "deepseek")
+        XCTAssertEqual(backAuto.cloud?.last?.cachedTokens, 0)
+        // Booleans in numeric fields are ignored rather than coerced to 1/0
+        let boolRaw = try JSONSerialization.jsonObject(
+            with: Data(#"{"service":"deepseek","prompt_tokens":true,"cached_tokens":false}"#.utf8)
+        ) as? [String: Any]
+        let parsedBool = try XCTUnwrap(boolRaw.flatMap(DictationCloudTiming.init(json:)))
+        XCTAssertNil(parsedBool.promptTokens)
+        XCTAssertNil(parsedBool.cachedTokens)
     }
 
     func testScreenFieldSurvivesRoundTripAndPrune() throws {

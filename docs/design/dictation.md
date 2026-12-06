@@ -1386,15 +1386,20 @@ past its time (4 s + 6 ms a character), an answer the guard refuses — is answe
     describes fillers by role rather than a fixed word list; `structure_light_system()` drops `LIGHT`'s paragraph rule
     so `SYSTEM_STRUCTURE` governs lists and paragraphs cleanly; transient cloud errors (including `cloud_auth`) try
     secondary configured providers (`fallbacks`, deduplicated by endpoint) within a shared deadline (3.5 s Light /
-    6.0 s Structured) before falling back to local Gemma. Stage 5b adds opt-in parallel hedging behind a default-OFF
-    switch (`record.dictation.cloud_hedge`, `CLOUD_HEDGE_DEFAULT = False` until backup provider quality comparison
-    passes against primary): when enabled, cloud requests run on a dedicated `cloud-hedge` thread pool (separate from
+    6.0 s Structured) before falling back to local Gemma. Stage 5b enables parallel backup hedging by default
+    (`record.dictation.cloud_hedge`, `CLOUD_HEDGE_DEFAULT = True` since 2026-12-06 after DashScope `deepseek-v4.1-flash`
+    passed within +0.67 pp of DeepSeek `deepseek-flash` on 80-case `structure_light` and +0.85 pp on `mode=windows`,
+    dictation-eval-2026-12.md §8): cloud requests run on a dedicated `cloud-hedge` thread pool (separate from
     `serve`'s 6 `polish-req` threads), enforce a wall-clock deadline (`CLOUD_STRUCTURE_TIMEOUT = 6.0 s + 6 ms/char`,
-    explicit `structure_timeout_ms` wins, local `STRUCTURE_TIMEOUT = 10 s` unchanged; reserving ≥ 2.5 s for backup),
-    and when the primary call is slow (> `2.0 s + 1.5 ms/char`) or fails early with a retryable error, also send the
-    same text to the first distinct configured backup service in parallel — the first answer that passes the guard
-    wins, while the losing request finishes naturally so its keep-alive socket returns cleanly to the pool without
-    polluting later requests. Privacy: when slow, the same text may be sent to the user's already-configured backup
+    explicit `structure_timeout_ms` wins, local `STRUCTURE_TIMEOUT = 10 s` unchanged; note that this 6.0 s cloud
+    Structured wall-clock bound applies even when no secondary backup service is configured, capping stalled single-provider
+    cloud calls before local fallback), and when the primary call is slow (> `HEDGE_AFTER = 1.2 s + 1.5 ms/char`) or
+    fails early with a retryable error, also send the same text to the first distinct configured backup service in
+    parallel — the first answer that passes the guard wins, while the losing request finishes naturally so its
+    keep-alive socket returns cleanly to the pool without polluting later requests. At `1.2 s`, DeepSeek primary triggers
+    hedging on ~1–6% of calls (`23/377 = 6.1%` historically, `0/104` in Lab), whereas users with DashScope as primary
+    trigger hedging on ~11% (`24/215 = 11.2%` historically), trading a modest token increase on tail calls to eliminate
+    4–10 s sequential timeouts. Privacy: when slow, the same text may be sent to the user's already-configured backup
     cloud service (never to an unconfigured service or the same endpoint twice).
   - **Organize mode (Lab-only Phase 1)**: `SYSTEM_ORGANIZE` + mechanical `kept_content(raw, out, terms)` guard
     (numeric value parity, vocab/Latin term retention, non-numeral CJK bigram recall ≥ 0.55, unit length ratio
@@ -2623,7 +2628,9 @@ mainland China). Until then dictation types the raw transcript. `mlx-lm` is adde
   (or null), `text` (what was typed), `model`, `fell_back`, `reason`, `insert` (pasted | copied | none), `audio`,
   `asr_model`, `language`, `terms_applied` (custom words it wrote), `context_used` (the text around the cursor went
   to polish), `context` (that text, only with `keep_audio`), and since the speed work `asr_ms`, `polish_ms` (waited
-  for after key-up), `load_ms` (model loads waited for), `total_ms` (key-up → paste), `segments` (pieces streamed)
+  for after key-up), `load_ms` (model loads waited for), `total_ms` (key-up → paste; on Windows `engine.rs` captured at
+  the exact `Ctrl+V` keystroke inside `paste_and_land` before the 0.15 s / 1.5 s clipboard-restore delay, matching macOS),
+  `segments` (pieces streamed)
   `repaired` (spans polish dropped that were put back) and `fitted` (how it was fitted into the field at the cursor: head / tail / punct / capital / space). Older lines lack them: read as unknown. `prune` rewrites
   lines through `DictationEntry.json`, which carries them;
 - since the styles: `style`, `style_source` (shift | island | chord | app | category | default) and `style_router`
@@ -2639,8 +2646,8 @@ mainland China). Until then dictation types the raw transcript. `mlx-lm` is adde
   password field had the focus: neither typed nor copied);
 - since 2026-12: `cloud_error` (why cloud polish fell back, on entries, pieces and windows), `polish_path`
   (`cloud_light` | `cloud_structure_light` | `cloud_structure` | `local` | `none`), `unspoken` (names reverted by the
-  unspoken-terms guard), `windows[].second`, `cloud` (per-call cloud polish timings: `{service, prep_ms, connect_ms,
-  ttfb_ms, body_ms, total_ms, reused, wait_ms, hedged, won?, fallback_from?}`, stored as an object for one call and an
+  unspoken-terms guard), `windows[].second`, `cloud` (per-call cloud polish timings & token cache usage: `{service, prep_ms, connect_ms,
+  ttfb_ms, body_ms, total_ms, reused, wait_ms, hedged, won?, fallback_from?, prompt_tokens?, completion_tokens?, cached_tokens?}`, stored as an object for one call and an
   array when a take makes multiple calls such as Auto style; numbers, booleans and service names only — never text or
   keys), `screen` (Stage 4a sanitized terminal screen tail; kept only with `keep_audio` when non-empty — not blocked
   by `context_used == false`, stored separately from `context` so `|` in terminal output never breaks

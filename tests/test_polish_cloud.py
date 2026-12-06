@@ -689,11 +689,32 @@ def test_cloud_timing_records_body_ms_prep_ms_and_service_on_success_and_failure
         assert not rfb["fell_back"]
         assert rfb["cloud_timing"]["service"] == "dashscope"
         assert rfb["cloud_timing"]["fallback_from"] == "deepseek"
+        assert rfb["cloud_timing"]["prompt_tokens"] == 5
+        assert "cached_tokens" not in rfb["cloud_timing"]
         assert "sk-p" not in json.dumps(rfb["cloud_timing"]) and "sk-fb" not in json.dumps(rfb["cloud_timing"])
     finally:
         C.clear_pool()
         srv.shutdown()
         srv.server_close()
+
+
+def test_extract_cloud_usage_handles_deepseek_openai_anthropic_zero_and_rejects_bools():
+    # DeepSeek top-level prompt_cache_hit_tokens
+    u_ds = polish._extract_cloud_usage({"prompt_tokens": 2150, "completion_tokens": 38, "prompt_cache_hit_tokens": 1920})
+    assert u_ds == {"prompt_tokens": 2150, "completion_tokens": 38, "cached_tokens": 1920}
+
+    # OpenAI / DashScope nested prompt_tokens_details.cached_tokens (including 0 = explicit miss)
+    u_oa = polish._extract_cloud_usage({"prompt_tokens": 2400, "completion_tokens": 41, "prompt_tokens_details": {"cached_tokens": 0}})
+    assert u_oa == {"prompt_tokens": 2400, "completion_tokens": 41, "cached_tokens": 0}
+
+    # Anthropic input_tokens + cache_read_input_tokens + cache_creation_input_tokens
+    u_an = polish._extract_cloud_usage({"input_tokens": 300, "cache_read_input_tokens": 1800, "cache_creation_input_tokens": 64, "output_tokens": 29})
+    assert u_an == {"prompt_tokens": 2164, "completion_tokens": 29, "cached_tokens": 1800}
+
+    # Booleans must NOT be treated as ints/floats
+    u_bool = polish._extract_cloud_usage({"prompt_tokens": True, "completion_tokens": False, "prompt_cache_hit_tokens": True,
+                                          "prompt_tokens_details": {"cached_tokens": False}})
+    assert u_bool == {}
 
 
 def test_unused_pool_connection_expires_at_12s_while_used_lasts_55s(monkeypatch):
@@ -921,15 +942,19 @@ class _SlowFake:
         self.srv.server_close()
 
 
-def test_hedge_switch_default_off_preserves_legacy_behavior(tmp_path, monkeypatch):
+def test_hedge_switch_default_on_and_opt_out_preserves_legacy_behavior(tmp_path, monkeypatch):
+    import json
     import time
     monkeypatch.setenv("BLURT_HOME", str(tmp_path))
-    assert polish.CLOUD_HEDGE_DEFAULT is False
-    assert polish.cloud_hedge_enabled() is False
+    assert polish.CLOUD_HEDGE_DEFAULT is True
+    assert polish.cloud_hedge_enabled() is True
+    assert polish.HEDGE_AFTER == 1.2
     assert polish.STRUCTURE_TIMEOUT == 10.0
     assert polish.CLOUD_STRUCTURE_TIMEOUT == 6.0
 
-    # Even with tiny HEDGE_AFTER, switch OFF must NOT start backup while primary is merely slow
+    # Explicit opt-out in config.json (`record.dictation.cloud_hedge: false`) disables parallel backup while primary is slow
+    (tmp_path / "config.json").write_text(json.dumps({"record": {"dictation": {"cloud_hedge": False}}}), encoding="utf-8")
+    assert polish.cloud_hedge_enabled() is False
     monkeypatch.setattr(polish, "HEDGE_AFTER", 0.05)
     C.clear_pool()
     p = _SlowFake(lambda b, h: (time.sleep(0.18), {"reply": "主服务慢慢返回了。"})[1])
@@ -1008,10 +1033,11 @@ def test_hedge_primary_slow_backup_fast_primary_fast_no_backup_and_error_immedia
         p.close(); b.close()
 
 
-def test_hedge_7s_primary_delay_finishes_under_3_5s(tmp_path, monkeypatch):
-    """Plan §7 gate: injecting 7 s delay on primary returns end-to-end <= 3.5 s via backup with real 2.0 s HEDGE_AFTER."""
+def test_hedge_7s_primary_delay_finishes_under_2_5s(tmp_path, monkeypatch):
+    """Injecting 7 s delay on primary returns end-to-end <= 2.5 s via backup with real 1.2 s HEDGE_AFTER."""
     import time
     monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    assert polish.HEDGE_AFTER == 1.2
     C.clear_pool()
     stop_slow = threading.Event()
 
@@ -1028,7 +1054,7 @@ def test_hedge_7s_primary_delay_finishes_under_3_5s(tmp_path, monkeypatch):
         r = polish.cloud_polish("备用服务准时返回了结果", [], None, None, cfg, mode="structure_light")
         elapsed = time.perf_counter() - t0
         assert not r["fell_back"] and r["text"] == "备用服务准时返回了结果。"
-        assert elapsed <= 3.5, f"expected <= 3.5 s, took {elapsed:.2f} s"
+        assert elapsed <= 2.5, f"expected <= 2.5 s, took {elapsed:.2f} s"
         assert r["cloud_timing"]["hedged"] is True and r["cloud_timing"]["won"] == "fallback"
     finally:
         stop_slow.set()

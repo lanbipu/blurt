@@ -484,9 +484,10 @@ def settings() -> dict:
     return d if isinstance(d, dict) else {}
 
 
-def _cloud_v2_config() -> dict | None:
+def _cloud_v2_config(provider_override: str | None = None) -> dict | None:
     """Resolve the active cloud polish service from v2 `record.cloud` (CloudServices.swift), or None when set to
-    local / absent."""
+    local / absent. When `provider_override` is given, looks up that service/preset in `record.cloud.services` without
+    inheriting a different primary service's model or base_url."""
     cloud = (global_config().get("record") or {}).get("cloud")
     if not isinstance(cloud, dict):
         return None
@@ -494,11 +495,17 @@ def _cloud_v2_config() -> dict | None:
     if not services:
         return None
     job = (cloud.get("jobs") or {}).get("polish")
-    if job == "local":
+    if job == "local" and not provider_override:
         return None
     svc = None
     model = ""
-    if isinstance(job, dict) and job.get("service"):
+    if provider_override:
+        svc = next((s for s in services if s.get("id") == provider_override or s.get("preset") == provider_override), None)
+        if not svc:
+            return {"provider": provider_override, "service_id": provider_override, "base_url": "", "model": "", "protocol": ""}
+        if isinstance(job, dict) and job.get("service") == svc.get("id"):
+            model = str(job.get("model") or "")
+    elif isinstance(job, dict) and job.get("service"):
         svc = next((s for s in services if s.get("id") == job["service"]), None)
         model = str(job.get("model") or "")
     else:
@@ -550,7 +557,7 @@ def parse_spec(spec: str | dict | None) -> dict:
            "cloud": _cloud_configured() and bool(os.environ.get("BLURT_POLISH_API_KEY")),
            # cloud polish gets macOS's transcript of the same audio as "Also heard" (the app: wherever macOS's
            # recogniser runs, docs/design/dictation.md §Second transcript); second=off replays it without
-           "second": True}
+           "second": True, "hedge": None}
     onoff = lambda v: v if isinstance(v, bool) else str(v).lower() in ("on", "1", "true", "yes")  # noqa: E731
     for k, v in raw.items():
         if k in ("asr", "asr_model"):
@@ -564,6 +571,8 @@ def parse_spec(spec: str | dict | None) -> dict:
             cfg["polish_model"] = v or None
         elif k in ("vocab", "context", "rehear", "cloud"):
             cfg[k] = onoff(v)
+        elif k == "hedge":
+            cfg["hedge"] = None if str(v).strip().lower() in ("", "default", "none") else onoff(v)
         elif k == "second":
             if isinstance(v, bool):
                 cfg["second"] = v
@@ -621,6 +630,8 @@ def config_key(cfg: dict) -> str:
         parts.append(f"style={cfg['style']}")
     if cfg.get("category"):
         parts.append(f"category={cfg['category']}")
+    if cfg.get("hedge") is not None:
+        parts.append(f"hedge={'on' if cfg['hedge'] else 'off'}")
     return ",".join(parts)
 
 
@@ -942,18 +953,39 @@ def tag_summary(tags: list[dict]) -> dict:
     return {"tag_margin": m, "fragile_tag": abs(m) < dictation_vocab.FRAGILE_MARGIN}
 
 
-def cloud_settings() -> dict:
+def cloud_settings(hedge: bool | None = None) -> dict:
     """The cloud model the app is set to (v2 `record.cloud`, falling back to legacy `record.dictation.cloud_polish`),
-    the key from BLURT_POLISH_API_KEY (the app keeps its own in the Keychain)."""
-    v2 = _cloud_v2_config()
-    c = v2 if v2 is not None else dict(settings().get("cloud_polish") or {})
+    the key from BLURT_POLISH_API_KEY (the app keeps its own in the Keychain). Optional `BLURT_POLISH_BACKUP_API_KEY`
+    adds a secondary provider into `fallbacks` so Lab runs can exercise sequential fallback and `hedge=on`."""
+    env_prov = os.environ.get("BLURT_POLISH_PROVIDER") or ""
+    v2 = _cloud_v2_config(env_prov or None)
+    if v2 is not None:
+        c = v2
+    else:
+        legacy = dict(settings().get("cloud_polish") or {})
+        c = legacy if (not env_prov or env_prov == legacy.get("provider")) else {"provider": env_prov}
     key = os.environ.get("BLURT_POLISH_API_KEY") or ""
     if not key:
         raise Fail("cloud=on needs BLURT_POLISH_API_KEY", "usage")
-    return {"provider": os.environ.get("BLURT_POLISH_PROVIDER") or c.get("provider") or "deepseek",
-            "base_url": os.environ.get("BLURT_POLISH_BASE_URL") or c.get("base_url") or "",
-            "model": os.environ.get("BLURT_POLISH_MODEL") or c.get("model") or "",
-            "protocol": c.get("protocol") or "", "key": key}
+    out: dict = {"provider": env_prov or c.get("provider") or "deepseek",
+                 "base_url": os.environ.get("BLURT_POLISH_BASE_URL") or c.get("base_url") or "",
+                 "model": os.environ.get("BLURT_POLISH_MODEL") or c.get("model") or "",
+                 "protocol": os.environ.get("BLURT_POLISH_PROTOCOL") or c.get("protocol") or "",
+                 "key": key}
+    bkey = os.environ.get("BLURT_POLISH_BACKUP_API_KEY") or ""
+    if bkey:
+        bprov = os.environ.get("BLURT_POLISH_BACKUP_PROVIDER") or "dashscope"
+        bv2 = _cloud_v2_config(bprov) or {}
+        out["fallbacks"] = [{
+            "provider": bprov,
+            "base_url": os.environ.get("BLURT_POLISH_BACKUP_BASE_URL") or bv2.get("base_url") or "",
+            "model": os.environ.get("BLURT_POLISH_BACKUP_MODEL") or bv2.get("model") or "",
+            "protocol": os.environ.get("BLURT_POLISH_BACKUP_PROTOCOL") or bv2.get("protocol") or "",
+            "key": bkey,
+        }]
+    if hedge is not None:
+        out["hedge"] = bool(hedge)
+    return out
 
 
 def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
@@ -963,7 +995,7 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     if not wav:
         raise Fail(f"case {c.get('id')} has no audio", "no_audio")
     if hasattr(backend, "cloud"):
-        backend.cloud = cloud_settings() if cfg.get("cloud") and cfg.get("polish") else None
+        backend.cloud = cloud_settings(hedge=cfg.get("hedge")) if cfg.get("cloud") and cfg.get("polish") else None
     x = read_samples(wav)
     segs = (c.get("take") or {}).get("segments") or []
     cuts = []
@@ -1109,9 +1141,13 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     structured: dict | None = None
     can_structure = hasattr(backend, "structure")
 
+    cloud_timings: list[dict] = []
+
     def one(text: str, wctx: dict | None) -> dict:
         r = backend.polish(text, cfg.get("polish_model"), bool(cfg.get("vocab")), wctx, timeout, **extra)
         answers.append(r)
+        if isinstance(r.get("cloud_timing"), dict):
+            cloud_timings.append(r["cloud_timing"])
         return r
 
     def structure(text: str, *, light: bool = False, wctx: dict | None = None) -> dict:
@@ -1121,6 +1157,8 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
         kw = {"light": True, "context": wctx, **extra} if light else {}
         r = backend.structure(text, cfg.get("polish_model"), bool(cfg.get("vocab")), **kw)
         structure_ms = int((time.perf_counter() - t1) * 1000)
+        if isinstance(r.get("cloud_timing"), dict):
+            cloud_timings.append(r["cloud_timing"])
         return r
     # cloud polish with the second transcript runs once over the whole take at key-up, as in the app
     # (DictationStream.polishAtKeyUp): window by window it made the founder's takes worse (docs/design/dictation.md
@@ -1133,6 +1171,8 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
         t1 = time.perf_counter()
         o_ = backend.organize(raw, cfg.get("polish_model"), bool(cfg.get("vocab")), context=wctx, **extra)
         structure_ms = int((time.perf_counter() - t1) * 1000)
+        if isinstance(o_.get("cloud_timing"), dict):
+            cloud_timings.append(o_["cloud_timing"])
         load_ms += int(o_.get("load_ms") or 0)
         out.update(polished=o_.get("polished"), text=(o_.get("text") or raw), fell_back=bool(o_.get("fell_back")),
                    reason=o_.get("reason") if o_.get("fell_back") else None, repaired=o_.get("repaired") or [],
@@ -1196,6 +1236,8 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
         s_text = structured.get("text") if structured and not structured.get("fell_back") else None
         st = styles.apply_style(light_text if s_text is not None else out["text"], style, cat, s_text)
         out.update(text=st["text"], style={"style": style, "category": cat, "rendered": st["rendered"], "variant": st["variant"]})
+    if cloud_timings:
+        out["cloud"] = cloud_timings[0] if len(cloud_timings) == 1 else cloud_timings
     out["timings"] = {"asr_ms": asr_ms, "second_ms": second_ms, "polish_ms": polish_ms, "structure_ms": structure_ms,
                       "load_ms": load_ms, "style_ms": int((time.perf_counter() - t2) * 1000),
                       "last_polish_ms": out.get("last_polish_ms", 0), "last_asr_ms": last_asr_ms,
@@ -1233,14 +1275,22 @@ def overall(rows: list[dict]) -> dict:
     hit = sum(((r["after"].get("terms") or {}).get("hit") or 0) for r in scored)
     mean = round(sum(wers) / len(wers), 4) if wers else None
     count = lambda s: sum(1 for r in rows if r.get("change") == s)  # noqa: E731
-    return {"cases": len(rows), "scored": len(scored), "wer": mean,
-            "cer": round(sum(cers) / len(cers), 4) if cers else None,
-            "term_accuracy": round(hit / exp, 4) if exp else None,
-            "score": round(max(0.0, 100 * (1 - mean)), 1) if mean is not None else None,
-            "better": count("better"), "worse": count("worse"), "same": count("same"), "new": count("new"),
-            "errors": count("error"), "fell_back": sum(1 for r in rows if r.get("fell_back")),
-            "listed": sum(1 for r in rows if r.get("listed")),
-            "fragile_tags": sum(1 for r in rows if r.get("fragile_tag"))}
+    cloud_list = [ct for r in rows for ct in (r["cloud"] if isinstance(r.get("cloud"), list)
+                                               else [r["cloud"]] if isinstance(r.get("cloud"), dict) else [])
+                  if isinstance(ct, dict)]
+    summary = {"cases": len(rows), "scored": len(scored), "wer": mean,
+               "cer": round(sum(cers) / len(cers), 4) if cers else None,
+               "term_accuracy": round(hit / exp, 4) if exp else None,
+               "score": round(max(0.0, 100 * (1 - mean)), 1) if mean is not None else None,
+               "better": count("better"), "worse": count("worse"), "same": count("same"), "new": count("new"),
+               "errors": count("error"), "fell_back": sum(1 for r in rows if r.get("fell_back")),
+               "listed": sum(1 for r in rows if r.get("listed")),
+               "fragile_tags": sum(1 for r in rows if r.get("fragile_tag"))}
+    if cloud_list:
+        summary["cloud_calls"] = len(cloud_list)
+        summary["hedged_calls"] = sum(1 for ct in cloud_list if ct.get("hedged") is True)
+        summary["fallback_wins"] = sum(1 for ct in cloud_list if ct.get("won") == "fallback" or ct.get("fallback_from"))
+    return summary
 
 
 def regression(cfg: dict, backend, ids: list[str] | None = None, save: bool = True, progress=None) -> dict:
@@ -1264,6 +1314,8 @@ def regression(cfg: dict, backend, ids: list[str] | None = None, save: bool = Tr
                 row["structured"] = {k: st.get(k) for k in ("list", "fell_back", "reason", "ms")}
             if r["outputs"].get("organize"):
                 row["organize"] = r["outputs"]["organize"]
+            if r["outputs"].get("cloud"):
+                row["cloud"] = r["outputs"]["cloud"]
             row["changed_text"] = row["before_text"] is not None and row["before_text"] != row["text"]
             if save:
                 add_run(c["id"], {"at": now_iso(), "key": cfg["key"], "label": cfg.get("label"), **r})
@@ -2036,7 +2088,9 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
     cloud_ttfb: list[int] = []
     cloud_body: list[int] = []
     cloud_total: list[int] = []
+    cloud_by_svc: dict[str, list[int]] = {}
     cloud_calls = cloud_reused = cloud_hedged = 0
+    cache_calls = cache_prompt_tokens = cache_hit_tokens = 0
 
     prev_ts: datetime | None = None
     quick_resay = 0
@@ -2110,14 +2164,24 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
             if ci.get("hedged") is True:
                 cloud_hedged += 1
             v = ci.get("ttfb_ms")
-            if isinstance(v, (int, float)) and v >= 0:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
                 cloud_ttfb.append(int(v))
             v = ci.get("body_ms")
-            if isinstance(v, (int, float)) and v >= 0:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
                 cloud_body.append(int(v))
             v = ci.get("total_ms")
-            if isinstance(v, (int, float)) and v >= 0:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
                 cloud_total.append(int(v))
+                svc = ci.get("service")
+                if isinstance(svc, str) and svc:
+                    cloud_by_svc.setdefault(svc, []).append(int(v))
+            pt = ci.get("prompt_tokens")
+            ch = ci.get("cached_tokens")
+            if (isinstance(pt, (int, float)) and not isinstance(pt, bool) and pt > 0
+                    and isinstance(ch, (int, float)) and not isinstance(ch, bool) and ch >= 0):
+                cache_calls += 1
+                cache_prompt_tokens += int(pt)
+                cache_hit_tokens += int(ch)
 
         ts_str = e.get("t")
         if isinstance(ts_str, str):
@@ -2180,6 +2244,23 @@ def history_stats(entries: list[dict], since: str | None = None) -> dict:
                         "p95": _percentile(cloud_body, 0.95), "p99": _percentile(cloud_body, 0.99)},
             "total_ms": {"n": len(cloud_total), "p50": _percentile(cloud_total, 0.5),
                          "p95": _percentile(cloud_total, 0.95), "p99": _percentile(cloud_total, 0.99)},
+            "by_service": {
+                svc: {
+                    "calls": len(vals),
+                    "p50": _percentile(vals, 0.5),
+                    "p95": _percentile(vals, 0.95),
+                    "p99": _percentile(vals, 0.99),
+                    "over_2000": sum(1 for x in vals if x > 2000),
+                    "over_3000": sum(1 for x in vals if x > 3000),
+                }
+                for svc, vals in sorted(cloud_by_svc.items())
+            },
+            "cache": {
+                "calls_with_usage": cache_calls,
+                "prompt_tokens": cache_prompt_tokens,
+                "cached_tokens": cache_hit_tokens,
+                "hit_rate": round(cache_hit_tokens / cache_prompt_tokens, 4) if cache_prompt_tokens else None,
+            },
             "reused_rate": round(cloud_reused / cloud_calls, 4) if cloud_calls else None,
             "hedged_rate": round(cloud_hedged / cloud_calls, 4) if cloud_calls else None,
         },
