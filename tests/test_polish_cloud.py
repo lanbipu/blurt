@@ -1028,6 +1028,16 @@ def test_hedge_primary_slow_backup_fast_primary_fast_no_backup_and_error_immedia
         assert dt3 < 0.5
         assert len(p.seen) == 1 and len(b.seen) == 1
         assert r3["cloud_timing"]["fallback_from"] == "deepseek"
+
+        # 4) Explicit cloud["hedge_after"] overrides module HEDGE_AFTER without monkeypatching
+        p.seen.clear(); b.seen.clear()
+        p_mode.update(delay=0.35, status=200, reply="我们先装依赖然后跑测试。")
+        monkeypatch.setattr(polish, "HEDGE_AFTER", 5.0)
+        r4 = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, {**cfg, "hedge_after": 0.05})
+        assert not r4["fell_back"]
+        assert r4["cloud_timing"]["hedged"] is True and r4["cloud_timing"]["won"] == "fallback"
+        assert len(b.seen) == 1
+        time.sleep(0.35)
     finally:
         C.clear_pool()
         p.close(); b.close()

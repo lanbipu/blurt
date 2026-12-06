@@ -1387,9 +1387,10 @@ past its time (4 s + 6 ms a character), an answer the guard refuses — is answe
     so `SYSTEM_STRUCTURE` governs lists and paragraphs cleanly; transient cloud errors (including `cloud_auth`) try
     secondary configured providers (`fallbacks`, deduplicated by endpoint) within a shared deadline (3.5 s Light /
     6.0 s Structured) before falling back to local Gemma. Stage 5b enables parallel backup hedging by default
-    (`record.dictation.cloud_hedge`, `CLOUD_HEDGE_DEFAULT = True` since 2026-12-06 after DashScope `deepseek-v4.1-flash`
-    passed within +0.67 pp of DeepSeek `deepseek-flash` on 80-case `structure_light` and +0.85 pp on `mode=windows`,
-    dictation-eval-2026-12.md §8): cloud requests run on a dedicated `cloud-hedge` thread pool (separate from
+    (`record.dictation.cloud_hedge`, `CLOUD_HEDGE_DEFAULT = True` since 2026-12-06 after same-day DashScope
+    `deepseek-v4.1-flash` scored within +0.67 pp of DeepSeek `deepseek-flash` on 80-case `structure_light` and +0.85 pp
+    on `mode=windows`, and live forced hedging at `hedge_after = 0.3 s` fired on 92/104 calls with −0.01 pp WER delta
+    and 0 fallbacks; dictation-eval-2026-12.md §8): cloud requests run on a dedicated `cloud-hedge` thread pool (separate from
     `serve`'s 6 `polish-req` threads), enforce a wall-clock deadline (`CLOUD_STRUCTURE_TIMEOUT = 6.0 s + 6 ms/char`,
     explicit `structure_timeout_ms` wins, local `STRUCTURE_TIMEOUT = 10 s` unchanged; note that this 6.0 s cloud
     Structured wall-clock bound applies even when no secondary backup service is configured, capping stalled single-provider
@@ -2628,8 +2629,10 @@ mainland China). Until then dictation types the raw transcript. `mlx-lm` is adde
   (or null), `text` (what was typed), `model`, `fell_back`, `reason`, `insert` (pasted | copied | none), `audio`,
   `asr_model`, `language`, `terms_applied` (custom words it wrote), `context_used` (the text around the cursor went
   to polish), `context` (that text, only with `keep_audio`), and since the speed work `asr_ms`, `polish_ms` (waited
-  for after key-up), `load_ms` (model loads waited for), `total_ms` (key-up → paste; on Windows `engine.rs` captured at
-  the exact `Ctrl+V` keystroke inside `paste_and_land` before the 0.15 s / 1.5 s clipboard-restore delay, matching macOS),
+  for after key-up), `load_ms` (model loads waited for), `total_ms` (key-up → paste; macOS captures right before
+  `DictationInsert.insert`, while Windows `engine.rs` captures right after `ins::paste_keys()` inside `paste_and_land`
+  — including clipboard set + 30 ms pre-paste wait, ~30–45 ms above macOS, while excluding the 0.15 s / 1.5 s
+  post-paste clipboard-restore sleep),
   `segments` (pieces streamed)
   `repaired` (spans polish dropped that were put back) and `fitted` (how it was fitted into the field at the cursor: head / tail / punct / capital / space). Older lines lack them: read as unknown. `prune` rewrites
   lines through `DictationEntry.json`, which carries them;

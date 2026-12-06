@@ -794,14 +794,19 @@ def test_cloud_settings_hedge_and_provider_override_isolation(home, monkeypatch)
     assert cs_override["model"] == ""
     assert cs_override["base_url"] == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 
-    # Primary deepseek + backup dashscope + hedge=True
+    # Primary deepseek + backup dashscope + hedge=True + hedge_after=0.3
     monkeypatch.setenv("BLURT_POLISH_PROVIDER", "deepseek")
     monkeypatch.setenv("BLURT_POLISH_BACKUP_API_KEY", "ali-key")
     monkeypatch.setenv("BLURT_POLISH_BACKUP_PROVIDER", "dashscope")
-    cs_hedged = L.cloud_settings(hedge=True)
+    s_ha = L.parse_spec("mode=windows,cloud=on,second=off,hedge=on,hedge_after=0.3")
+    assert s_ha["hedge_after"] == 0.3 and s_ha["key"].endswith(",hedge=on,hedge_after=0.3")
+    with pytest.raises(L.Fail):
+        L.parse_spec("hedge_after=-1")
+    cs_hedged = L.cloud_settings(hedge=True, hedge_after=0.3)
     assert cs_hedged["provider"] == "deepseek"
     assert cs_hedged["model"] == "deepseek-flash"
     assert cs_hedged["hedge"] is True
+    assert cs_hedged["hedge_after"] == 0.3
     assert cs_hedged["fallbacks"] == [{
         "provider": "dashscope",
         "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",

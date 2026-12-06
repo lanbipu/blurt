@@ -557,7 +557,7 @@ def parse_spec(spec: str | dict | None) -> dict:
            "cloud": _cloud_configured() and bool(os.environ.get("BLURT_POLISH_API_KEY")),
            # cloud polish gets macOS's transcript of the same audio as "Also heard" (the app: wherever macOS's
            # recogniser runs, docs/design/dictation.md §Second transcript); second=off replays it without
-           "second": True, "hedge": None}
+           "second": True, "hedge": None, "hedge_after": None}
     onoff = lambda v: v if isinstance(v, bool) else str(v).lower() in ("on", "1", "true", "yes")  # noqa: E731
     for k, v in raw.items():
         if k in ("asr", "asr_model"):
@@ -573,6 +573,17 @@ def parse_spec(spec: str | dict | None) -> dict:
             cfg[k] = onoff(v)
         elif k == "hedge":
             cfg["hedge"] = None if str(v).strip().lower() in ("", "default", "none") else onoff(v)
+        elif k == "hedge_after":
+            if v is None or str(v).strip().lower() in ("", "default", "none"):
+                cfg["hedge_after"] = None
+            else:
+                try:
+                    ha = float(v)
+                except (TypeError, ValueError):
+                    raise Fail(f"hedge_after must be a non-negative number of seconds, not {v}", "usage") from None
+                if isinstance(v, bool) or ha < 0:
+                    raise Fail(f"hedge_after must be >= 0, not {v}", "usage")
+                cfg["hedge_after"] = ha
         elif k == "second":
             if isinstance(v, bool):
                 cfg["second"] = v
@@ -632,6 +643,8 @@ def config_key(cfg: dict) -> str:
         parts.append(f"category={cfg['category']}")
     if cfg.get("hedge") is not None:
         parts.append(f"hedge={'on' if cfg['hedge'] else 'off'}")
+    if cfg.get("hedge_after") is not None:
+        parts.append(f"hedge_after={cfg['hedge_after']:g}")
     return ",".join(parts)
 
 
@@ -953,7 +966,7 @@ def tag_summary(tags: list[dict]) -> dict:
     return {"tag_margin": m, "fragile_tag": abs(m) < dictation_vocab.FRAGILE_MARGIN}
 
 
-def cloud_settings(hedge: bool | None = None) -> dict:
+def cloud_settings(hedge: bool | None = None, hedge_after: float | None = None) -> dict:
     """The cloud model the app is set to (v2 `record.cloud`, falling back to legacy `record.dictation.cloud_polish`),
     the key from BLURT_POLISH_API_KEY (the app keeps its own in the Keychain). Optional `BLURT_POLISH_BACKUP_API_KEY`
     adds a secondary provider into `fallbacks` so Lab runs can exercise sequential fallback and `hedge=on`."""
@@ -985,6 +998,8 @@ def cloud_settings(hedge: bool | None = None) -> dict:
         }]
     if hedge is not None:
         out["hedge"] = bool(hedge)
+    if hedge_after is not None:
+        out["hedge_after"] = float(hedge_after)
     return out
 
 
@@ -995,7 +1010,10 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     if not wav:
         raise Fail(f"case {c.get('id')} has no audio", "no_audio")
     if hasattr(backend, "cloud"):
-        backend.cloud = cloud_settings(hedge=cfg.get("hedge")) if cfg.get("cloud") and cfg.get("polish") else None
+        backend.cloud = (
+            cloud_settings(hedge=cfg.get("hedge"), hedge_after=cfg.get("hedge_after"))
+            if cfg.get("cloud") and cfg.get("polish") else None
+        )
     x = read_samples(wav)
     segs = (c.get("take") or {}).get("segments") or []
     cuts = []

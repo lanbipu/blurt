@@ -2391,7 +2391,7 @@ CLOUD_PER_CHAR = 0.006         # … and this much more a character of input (an
 HEDGE_AFTER = 1.2              # seconds before launching backup in parallel (~6% of DeepSeek calls exceed 1.2 s)
 HEDGE_PER_CHAR = 0.0015        # +1.5 ms/char so long takes (> 1300 chars) don't spuriously hedge
 CLOUD_BACKUP_MIN_TIMEOUT = 2.5 # minimum remaining wall-clock slice reserved for backup when total_limit allows
-CLOUD_HEDGE_DEFAULT = True     # default ON (2026-12-06: DashScope backup verified within +0.67/+0.85 pp of DeepSeek)
+CLOUD_HEDGE_DEFAULT = True     # default ON (2026-12-06: same-day DashScope within +0.67/+0.85 pp; 0.3 s live hedge -0.01 pp)
 CLOUD_HEDGE_WORKERS = 12       # dedicated pool (6 serve threads * primary+backup), lazily spawned
 
 
@@ -2459,7 +2459,7 @@ def _cloud_timeout_result(raw: str, context: dict | str | None, structured: bool
 def _cloud_polish_hedged(text: str, terms: list | None, context: dict | str | None, variant: str | None, cloud: dict,
                          mode: str = "light", timeout: float | None = None) -> dict:
     """Stage 5b: dedicated `cloud-hedge` pool, wall-clock total deadline (6 s + 6 ms/char for Structured, 4 s + 6 ms/char
-    for Light), and parallel backup after `HEDGE_AFTER = 2.0 s + 1.5 ms/char` (or immediately on primary retryable error).
+    for Light), and parallel backup after `HEDGE_AFTER = 1.2 s + 1.5 ms/char` (or immediately on primary retryable error).
     First result that passes the guard wins; losing in-flight call finishes naturally so its keep-alive socket returns
     cleanly to the pool without contaminating subsequent requests."""
     import polish_cloud
@@ -2476,7 +2476,6 @@ def _cloud_polish_hedged(text: str, terms: list | None, context: dict | str | No
         return res
 
     fallbacks = list((cloud or {}).get("fallbacks") or []) if isinstance(cloud, dict) else []
-    hedge_base = float(cloud["hedge_after"]) if isinstance(cloud, dict) and _is_num(cloud.get("hedge_after")) else HEDGE_AFTER
     primary = {k: v for k, v in (cloud or {}).items() if k not in ("fallbacks", "hedge", "hedge_after")} if isinstance(cloud, dict) else cloud
     primary_ep = _cloud_endpoint(primary) if isinstance(primary, dict) else ""
     primary_service = str(primary.get("provider") or "custom") if isinstance(primary, dict) else "custom"
@@ -2504,6 +2503,7 @@ def _cloud_polish_hedged(text: str, terms: list | None, context: dict | str | No
         ms = int((time.perf_counter() - t0) * 1000)
         return _cloud_timeout_result(raw, context, structured, primary_service, model_label, ms, hedged=False)
 
+    hedge_base = float(cloud["hedge_after"]) if isinstance(cloud, dict) and _is_num(cloud.get("hedge_after")) else HEDGE_AFTER
     hedge_raw = max(0.0, hedge_base) + HEDGE_PER_CHAR * len(raw)
     backup_min = min(CLOUD_BACKUP_MIN_TIMEOUT, total_limit * 0.5)
     hedge_delay = min(hedge_raw, max(0.0, total_limit - backup_min))
@@ -2572,7 +2572,6 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
     if cloud_hedge_enabled(cloud):
         return _cloud_polish_hedged(text, terms, context, variant, cloud, mode, timeout)
     fallbacks = list((cloud or {}).get("fallbacks") or []) if isinstance(cloud, dict) else []
-    hedge_base = float(cloud["hedge_after"]) if isinstance(cloud, dict) and _is_num(cloud.get("hedge_after")) else HEDGE_AFTER
     primary = {k: v for k, v in (cloud or {}).items() if k not in ("fallbacks", "hedge", "hedge_after")} if isinstance(cloud, dict) else cloud
     res = _cloud_polish_one(text, terms, context, variant, primary, mode, timeout)
     if not res.get("fell_back") or res.get("reason") not in _CLOUD_RETRY_CODES or not fallbacks:
