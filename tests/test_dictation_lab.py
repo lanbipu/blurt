@@ -800,8 +800,15 @@ def test_cloud_settings_hedge_and_provider_override_isolation(home, monkeypatch)
     monkeypatch.setenv("BLURT_POLISH_BACKUP_PROVIDER", "dashscope")
     s_ha = L.parse_spec("mode=windows,cloud=on,second=off,hedge=on,hedge_after=0.3")
     assert s_ha["hedge_after"] == 0.3 and s_ha["key"].endswith(",hedge=on,hedge_after=0.3")
-    with pytest.raises(L.Fail):
-        L.parse_spec("hedge_after=-1")
+    for bad in ("hedge_after=-1", "hedge_after=nan", "hedge_after=inf", "hedge_after=-inf"):
+        with pytest.raises(L.Fail):
+            L.parse_spec(bad)
+    # Cloud fallback masked by local Gemma (`cloud_error` with `fell_back=False`) still surfaces in `cloud_fallbacks`
+    ov_masked = L.overall([
+        {"after": {"wer": 0.1, "cer": 0.1}, "change": "new", "fell_back": False,
+         "cloud": {"service": "deepseek", "total_ms": 500, "hedged": False}, "cloud_errors": ["dropped"]},
+    ])
+    assert ov_masked["fell_back"] == 0 and ov_masked["cloud_fallbacks"] == 1
     cs_hedged = L.cloud_settings(hedge=True, hedge_after=0.3)
     assert cs_hedged["provider"] == "deepseek"
     assert cs_hedged["model"] == "deepseek-flash"

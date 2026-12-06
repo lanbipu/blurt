@@ -1389,8 +1389,8 @@ past its time (4 s + 6 ms a character), an answer the guard refuses — is answe
     6.0 s Structured) before falling back to local Gemma. Stage 5b enables parallel backup hedging by default
     (`record.dictation.cloud_hedge`, `CLOUD_HEDGE_DEFAULT = True` since 2026-12-06 after same-day DashScope
     `deepseek-v4.1-flash` scored within +0.67 pp of DeepSeek `deepseek-flash` on 80-case `structure_light` and +0.85 pp
-    on `mode=windows`, and live forced hedging at `hedge_after = 0.3 s` fired on 92/104 calls with −0.01 pp WER delta
-    and 0 fallbacks; dictation-eval-2026-12.md §8): cloud requests run on a dedicated `cloud-hedge` thread pool (separate from
+    on `mode=windows`, and live forced hedging at `hedge_after = 0.3 s` fired on 92/104 calls without quality loss —
+    11.56% vs 11.57% WER; dictation-eval-2026-12.md §8): cloud requests run on a dedicated `cloud-hedge` thread pool (separate from
     `serve`'s 6 `polish-req` threads), enforce a wall-clock deadline (`CLOUD_STRUCTURE_TIMEOUT = 6.0 s + 6 ms/char`,
     explicit `structure_timeout_ms` wins, local `STRUCTURE_TIMEOUT = 10 s` unchanged; note that this 6.0 s cloud
     Structured wall-clock bound applies even when no secondary backup service is configured, capping stalled single-provider

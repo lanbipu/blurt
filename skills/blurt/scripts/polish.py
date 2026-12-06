@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import socket
@@ -2600,7 +2601,7 @@ def cloud_polish(text: str, terms: list | None, context: dict | str | None, vari
 
 
 def _is_num(x: object) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool)
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
 def _extract_cloud_usage(usage: dict | None) -> dict[str, int]:

@@ -73,6 +73,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -581,8 +582,8 @@ def parse_spec(spec: str | dict | None) -> dict:
                     ha = float(v)
                 except (TypeError, ValueError):
                     raise Fail(f"hedge_after must be a non-negative number of seconds, not {v}", "usage") from None
-                if isinstance(v, bool) or ha < 0:
-                    raise Fail(f"hedge_after must be >= 0, not {v}", "usage")
+                if isinstance(v, bool) or not math.isfinite(ha) or ha < 0:
+                    raise Fail(f"hedge_after must be a finite number >= 0, not {v}", "usage")
                 cfg["hedge_after"] = ha
         elif k == "second":
             if isinstance(v, bool):
@@ -1160,12 +1161,20 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     can_structure = hasattr(backend, "structure")
 
     cloud_timings: list[dict] = []
+    cloud_errors: list[str] = []
+
+    def _note_cloud_error(r: dict) -> None:
+        if r.get("cloud_error"):
+            cloud_errors.append(str(r["cloud_error"]))
+        elif cfg.get("cloud") and r.get("fell_back"):
+            cloud_errors.append(str(r.get("reason") or "error"))
 
     def one(text: str, wctx: dict | None) -> dict:
         r = backend.polish(text, cfg.get("polish_model"), bool(cfg.get("vocab")), wctx, timeout, **extra)
         answers.append(r)
         if isinstance(r.get("cloud_timing"), dict):
             cloud_timings.append(r["cloud_timing"])
+        _note_cloud_error(r)
         return r
 
     def structure(text: str, *, light: bool = False, wctx: dict | None = None) -> dict:
@@ -1177,6 +1186,7 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
         structure_ms = int((time.perf_counter() - t1) * 1000)
         if isinstance(r.get("cloud_timing"), dict):
             cloud_timings.append(r["cloud_timing"])
+        _note_cloud_error(r)
         return r
     # cloud polish with the second transcript runs once over the whole take at key-up, as in the app
     # (DictationStream.polishAtKeyUp): window by window it made the founder's takes worse (docs/design/dictation.md
@@ -1256,6 +1266,8 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
         out.update(text=st["text"], style={"style": style, "category": cat, "rendered": st["rendered"], "variant": st["variant"]})
     if cloud_timings:
         out["cloud"] = cloud_timings[0] if len(cloud_timings) == 1 else cloud_timings
+    if cloud_errors:
+        out["cloud_errors"] = cloud_errors
     out["timings"] = {"asr_ms": asr_ms, "second_ms": second_ms, "polish_ms": polish_ms, "structure_ms": structure_ms,
                       "load_ms": load_ms, "style_ms": int((time.perf_counter() - t2) * 1000),
                       "last_polish_ms": out.get("last_polish_ms", 0), "last_asr_ms": last_asr_ms,
@@ -1304,10 +1316,11 @@ def overall(rows: list[dict]) -> dict:
                "errors": count("error"), "fell_back": sum(1 for r in rows if r.get("fell_back")),
                "listed": sum(1 for r in rows if r.get("listed")),
                "fragile_tags": sum(1 for r in rows if r.get("fragile_tag"))}
-    if cloud_list:
+    if cloud_list or any(r.get("cloud_errors") for r in rows):
         summary["cloud_calls"] = len(cloud_list)
         summary["hedged_calls"] = sum(1 for ct in cloud_list if ct.get("hedged") is True)
         summary["fallback_wins"] = sum(1 for ct in cloud_list if ct.get("won") == "fallback" or ct.get("fallback_from"))
+        summary["cloud_fallbacks"] = sum(1 for r in rows if r.get("cloud_errors") or (r.get("cloud") and r.get("fell_back")))
     return summary
 
 
@@ -1334,6 +1347,8 @@ def regression(cfg: dict, backend, ids: list[str] | None = None, save: bool = Tr
                 row["organize"] = r["outputs"]["organize"]
             if r["outputs"].get("cloud"):
                 row["cloud"] = r["outputs"]["cloud"]
+            if r["outputs"].get("cloud_errors"):
+                row["cloud_errors"] = r["outputs"]["cloud_errors"]
             row["changed_text"] = row["before_text"] is not None and row["before_text"] != row["text"]
             if save:
                 add_run(c["id"], {"at": now_iso(), "key": cfg["key"], "label": cfg.get("label"), **r})

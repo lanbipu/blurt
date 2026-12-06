@@ -225,26 +225,43 @@ Key findings and observability/accounting fixes:
 
 ### 8.2 Stage 2 — Backup provider (`dashscope`) quality, baseline drift check, and live `cloud_hedge` verification
 
-Reproducible via `dictation_lab.py run --config ... --no-save` (`hedge=on|off`, `hedge_after=<sec>`), `polish.py eval --cloud --mode structure_light`, and `tools/bench_polish_cloud.py paired-structure-light`:
+Reproducible via `dictation_lab.py run --config ... --no-save` (`hedge=on|off`, `hedge_after=<sec>`), `polish.py eval --cloud --mode structure_light`, and `tools/bench_polish_cloud.py` (`paired-structure-light`, `lab-matrix`):
 
-| Evaluation | Configuration | WER | CER | Term acc | Fallbacks | Cloud `total_ms` p50 / p95 / max | Cache hit rate | Comparison |
+| Evaluation | Configuration | WER | CER | Term acc | End-to-end fallbacks | Cloud `total_ms` p50 / p95 / max | Cache hit rate | Comparison |
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | Custom in-process runner (`local_fallback` bypassed) | `deepseek` + `dashscope` (`hedge=on`, `1.2 s`) | 11.36% | 10.49% | 91.67% (55/60) | 1 (cloud guard) | 462 / 746 / 864 ms (`0/104` hedged) | 81.10% | `+1.17 pp` vs 12-01 `10.19%` (preset gate `≤ +0.5 pp`: **missed**) |
 | Custom in-process runner (`local_fallback` bypassed) | `dashscope` standalone (`hedge=off`) | 12.21% | 11.43% | 90.00% (54/60) | 1 (cloud guard) | 784 / 1,176 / 1,433 ms | 86.04% | `+2.02 pp` vs 12-01 `10.19%` (**missed**); **`+0.85 pp`** vs same-run DeepSeek |
 | 80-case paired `structure_light` (`tools/bench_polish_cloud.py`) | `deepseek:deepseek-flash` | **11.20%** | **10.23%** | **92.21%** | **0** | **493 / 879 / 1,217 ms** | 87.13% | Same-day reference |
 | 80-case paired `structure_light` (`tools/bench_polish_cloud.py`) | `dashscope:deepseek-v4.1-flash` | 11.87% | 11.11% | **92.21%** | 2 (`cloud_timeout`) | 772 / 1,323 / **10,524 ms** (`9 > 1.2 s`) | 90.26% | **`+0.67 pp`** WER (`≤ 2.0 pp`), 2 upstream timeouts (missed `0`-fallback preset) |
-| **Official CLI** (`mode=windows,polish=off`) | Pure local `qwen3-asr-1.7b-mlx` | **24.91%** | **22.17%** | **73.33%** | 0 | — | — | `−0.14 pp` vs 12-01 §3 (`25.05%` / `73.33%`): **0 ASR drift** |
-| **Official CLI** (`mode=windows,cloud=on,second=off,hedge=off`) | **`deepseek` (`polish-serve`, `local_fallback=True`)** | **11.57%** | **10.71%** | **91.67% (55/60)** | **0** | **584 / 996 / 1,430 ms** (`0/104` hedged) | — | Same-day official CLI reference (`+1.38 pp` vs 12-01 `10.19%`) |
-| **Official CLI** (`mode=windows,cloud=on,second=off,hedge=on,hedge_after=0.3`) | **`deepseek` + `dashscope` (forced live hedging)** | **11.56%** | **10.78%** | **91.67% (55/60)** | **0** | **627 / 1,022 / 1,102 ms** (**`92/104` hedged**, `91` primary / `1` backup win) | — | **`−0.01 pp`** vs same-day `hedge=off`, `max` trimmed `1,430 → 1,102 ms` |
+| **Official CLI** (`mode=windows,polish=off`) | Pure local `qwen3-asr-1.7b-mlx` (`vocab75`) | **24.91%** | **22.17%** | **73.33% (44/60)** | 0 | — | — | `−0.14 pp` vs 12-01 §3 (`25.05%` / `73.33%`) |
+| **Official CLI** (`mode=windows,cloud=on,second=off,hedge=off`) | **`deepseek` (`polish-serve`, `local_fallback=True`)** | **11.57%** | **10.71%** | **91.67% (55/60)** | 0 (local Gemma masks cloud guard) | **584 / 996 / 1,430 ms** (`0/104` hedged) | — | Same-day official CLI reference (`+1.38 pp` vs 12-01 `10.19%`) |
+| **Official CLI** (`mode=windows,cloud=on,second=off,hedge=on,hedge_after=0.3`) | **`deepseek` + `dashscope` (forced live hedging)** | **11.56%** | **10.78%** | **91.67% (55/60)** | 0 | **627 / 1,022 / 1,102 ms** (**`92/104` hedged**, `91` primary / `1` backup win) | — | **`−0.01 pp`** WER vs same-day `hedge=off` (dual-send path verified live without quality loss) |
 | `dictation_written_forms` (`structure_light`, ×1) | `dashscope:deepseek-v4.1-flash` | — | — | — | 1 (`cloud_timeout`) | 558 ms p50 / 916 ms p90 | — | **55/58 (94.8%)**, orig **48/49** (= DeepSeek) |
 | `polish_enumeration` (`structure_light`, ×1) | `dashscope:deepseek-v4.1-flash` | — | — | — | **0** | 957 ms p50 (`listed = 6/6`) | — | **6/6 (100.0%)** (= DeepSeek) |
 
-**Gate reconciliation, 12-01 drift audit, and documented side effects**:
-- **Why the initial preset gates against 12-01 (`10.19%`, `0` fallbacks) failed and why same-day baselines govern**:
-  1. Re-running the official `dictation_lab.py run` CLI resolved both discrepancies: `fell_back = 1` in the custom in-process runner came from bypassing `polish-serve`'s `Engine.polish(local_fallback=True)` (official CLI has `0/80` fallbacks), while DashScope's `2` `structure_light` fallbacks were 10.5 s upstream `cloud_timeout`s — the exact failure mode `cloud_hedge` mitigates.
-  2. Pure local ASR (`24.91%` WER, `73.33%` term accuracy) had zero drift vs 12-01 (`25.05%`, `73.33%`). Today's official `hedge=off` DeepSeek baseline is `11.57%` (`55/60` terms) vs 12-01's `10.19%` (`58/60` terms), attributable to post-§7.2 example replacement (`3cd3767d`), active vocabulary growth (`71 → 75` uncapped `Words:` terms), and cross-day `deepseek-flash` sampling variance (`temperature = 0.2`) rather than the hedging change.
-  3. On same-day controlled comparisons, DashScope is within **`+0.67 pp`** (`structure_light`) and **`+0.85 pp`** (`mode=windows`) of DeepSeek (well inside the `≤ 2.0 pp` quality bar), and forcing live parallel hedging across **92 / 104** calls (`hedge_after = 0.3 s`) yielded **`11.56%` vs `11.57%` WER (`−0.01 pp`)**, **`0` fallbacks**, and trimmed max call latency from `1,430 ms` to `1,102 ms` via 1 live backup win.
-- `CLOUD_HEDGE_DEFAULT` is therefore promoted to **`True`** with **`HEDGE_AFTER = 1.2 s`** (`+ 1.5 ms/char`).
+#### 2×2 factorial root-cause isolation of the 12-01 (`10.19%`, `58/60`) → 12-06 (`11.57%`, `55/60`) baseline shift
+
+To separate whether the `58/60 → 55/60` term drop and `+1.38 pp` WER shift since §7.2 (measured at `f2e365b9`, 41 minutes before `3cd3767d` updated `WRITTEN_FORMS` and `EXAMPLES[-1]`) came from `3cd3767d`'s prompt edit or from `$BLURT_HOME/dictation/vocabulary.json` state changes over 5 days of dictation, all 4 combinations of (`Prompt: HEAD vs f2e365b9`) × (`Vocab: today's 75 active terms vs the 71 terms added ≤ 2026-12-01T14:15`) were run on the 80 cases:
+
+| Arm (`mode=windows`, DeepSeek `hedge=off`, `Engine.polish(local_fallback=True)`) | WER | CER | Term acc (`hit/60`) | `cloud_errors` (masked by local Gemma) | Missed expected terms (`60 − hit`) |
+|---|---:|---:|---:|---:|---|
+| Pure ASR (`polish=off`) + `vocab75` | 24.91% | 22.17% | 73.33% (44/60) | — | 16 (incl. `Anthropic` on `36eb`, `浮层` on `2569`) |
+| Pure ASR (`polish=off`) + `vocab71` | 24.99% | 22.18% | **76.67% (46/60)** | — | 14 (`Anthropic` on `36eb` and `浮层` on `2569` **both hit**) |
+| `HEAD` prompt + `vocab75` | 11.53% | 10.68% | 91.67% (55/60) | 0 | `issue` (`6529`), `Anthropic` (`36eb`), `Anthropic` (`2dd7`), `浮层` (`2569`), `Claude` (`6556`) |
+| `f2e365b9` (pre-`3cd3767d`) prompt + `vocab75` | 11.43% | 10.52% | 91.67% (55/60) | 0 | **Identical 5 terms** |
+| `HEAD` prompt + `vocab71` | 11.51% | 10.69% | **95.00% (57/60)** | 1 (`cloud_chatty`) | **3 terms**: `issue` (`6529`), `Anthropic` (`2dd7`), `Claude` (`6556`) |
+| `f2e365b9` (pre-`3cd3767d`) prompt + `vocab71` | 11.34% | 10.55% | **95.00% (57/60)** | 1 (`cloud_chatty`) | **Identical 3 terms** |
+
+Findings from the 2×2 ablation:
+1. **`3cd3767d`'s prompt change did NOT cause the term drop (`0/60` delta)**: reverting `WRITTEN_FORMS` and `EXAMPLES[-1]` to `f2e365b9` produced the exact same missed-term set on both `vocab75` (`55/60`) and `vocab71` (`57/60`), with only `0.10–0.17 pp` WER sampling noise. `3cd3767d` stays intact.
+2. **Vocabulary growth (`71 → 75` terms) accounts for 2 of the 3 lost terms (`55/60 → 57/60`) via Qwen3-ASR's 64-term cap**: 4 terms added after 12-01 (`IT` hits=3, `Vectorworks` hits=1, `Doop` hits=7, `statusline` hits=0) inserted 3 `hits ≥ 1` entries ahead of zero-hit manual terms, pushing **`浮层`** from rank `#62` to **`#65`** (1 slot past `QWEN_MAX_TERMS = 64`) and shifting **`Anthropic`** from `#43` to `#46` (causing pure ASR to lose both on `2569` and `36eb`).
+3. **Live `hits` accumulation over Dec 1–6 (~500 dictations) accounts for the remaining rank shift**: on 12-01 right after 40 zero-hit manual terms were added (§2), `< 31` of the 71 terms had `hits ≥ 1`; today **49 of those 71** have `hits ≥ 1`, pushing zero-hit **`issue`** to rank `#33` (1 slot past `PRIOR_TERMS = 32` on continuation windows) and shifting ASR/polish inputs enough to move baseline WER from `10.19%` to `11.34%`.
+4. **Local-fallback masking (`cloud_fallbacks`)**: `polish-serve`'s `Engine.polish(local_fallback=True)` hands cloud guard refusals (such as the 1 `cloud_chatty` refusal above) to local Gemma 4 E2B, which kept `overall.fell_back = 0` in official CLI runs while hiding the cloud refusal. `dictation_lab.py` now records `cloud_errors` per case and `overall.cloud_fallbacks` so masked cloud-to-local fallbacks are always surfaced alongside `fell_back`.
+
+**Gate reconciliation & documented side effects**:
+- Same-day controlled comparisons govern provider parity: DashScope is within **`+0.67 pp`** (`structure_light`) and **`+0.85 pp`** (`mode=windows`) of DeepSeek (inside the `≤ 2.0 pp` quality bar), while DashScope's `2` `structure_light` fallbacks were 10.5 s upstream `cloud_timeout`s — the exact failure mode `cloud_hedge` mitigates.
+- At `hedge_after = 0.3 s`, **92 / 104** calls dual-sent in parallel (`91` primary wins, `1` backup win; P50 `584 → 627 ms`, P95 `996 → 1,022 ms`, max `1,430 → 1,102 ms` across two separate runs), demonstrating that concurrent dual-send preserves quality (`11.56%` vs `11.57%` WER) and keeps the connection pool healthy (note: comparing single-run maxima across two runs with only 1 backup win does not establish tail-latency reduction on normal sub-1.5 s DeepSeek calls; tail protection applies when primary stalls past `1.2 s`, verified deterministically in fake-server tests and historically on 4–5 s DashScope timeouts).
+- `CLOUD_HEDGE_DEFAULT` is promoted to **`True`** with **`HEDGE_AFTER = 1.2 s`** (`+ 1.5 ms/char`).
 - **Side effect 1 (wall-clock cap without backup)**: Enabling `cloud_hedge` switches cloud Structured's base wall-clock timeout from `10.0 s` (`STRUCTURE_TIMEOUT`, kept for local MLX) to **`6.0 s` (`CLOUD_STRUCTURE_TIMEOUT + 6 ms/char`)** for *all* cloud users — even when no secondary backup service is configured — bounding single-provider stalls before local fallback.
 - **Side effect 2 (dual-send rate by primary)**: At `HEDGE_AFTER = 1.2 s`, DeepSeek-primary users dual-send on ~1–6% of requests (`6.1%` historical, `0%` in normal Lab), whereas DashScope-primary users dual-send to DeepSeek on ~11–12% of requests (`11.2%` historical, `12.0%` in `structure_light` Lab), trading ~11% extra backup tokens to cut 4–10.5 s stalls down to ~1.7–2.0 s.
 

@@ -10,6 +10,8 @@ Subcommands:
   prompt-abcd             Run interleaved 4-group (A/B/C/D) prompt & prefix-cache experiment on DeepSeek.
   paired-structure-light  Compare primary (`DEEPSEEK_API_KEY`) vs backup (`DASHSCOPE_API_KEY`) on 80 Lab cases
                           using `structure_light`.
+  lab-matrix              Run official `dictation_lab.py run --no-save` across pure ASR, `hedge=off`, and
+                          forced live hedging (`hedge=on,hedge_after=0.3`).
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import json
 import os
 import random
 import statistics
+import subprocess
 import sys
 import time
 import uuid
@@ -184,6 +187,16 @@ def cmd_prompt_abcd(args: argparse.Namespace) -> int:
 
     measured = rounds_data[warmup_rounds:]
     complete_pairs = [rd for rd in measured if all(rd[g].get("ok") for g in "ABCD")]
+    if not complete_pairs:
+        err_payload = json.dumps({
+            "ok": False,
+            "error": "all_rounds_failed",
+            "measured_rounds": len(measured),
+        }, indent=2, ensure_ascii=False)
+        if args.out:
+            Path(args.out).write_text(err_payload + "\n", encoding="utf-8")
+        print(err_payload, file=sys.stderr)
+        return 1
     groups_summary: dict[str, dict] = {}
     for g, desc in (
         ("A", "Full structure_light prompt (dynamic Words in final user turn)"),
@@ -312,6 +325,62 @@ def cmd_paired_structure_light(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_lab_matrix(args: argparse.Namespace) -> int:
+    ds_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+    ali_key = (os.environ.get("DASHSCOPE_API_KEY") or "").strip()
+    if not ds_key or not ali_key:
+        print("ERROR: Both DEEPSEEK_API_KEY and DASHSCOPE_API_KEY are required.", file=sys.stderr)
+        return 2
+    dl = str(SCRIPTS / "dictation_lab.py")
+
+    def run_one(spec: str, extra_env: dict[str, str]) -> dict:
+        t0 = time.perf_counter()
+        env = {**os.environ, **extra_env}
+        proc = subprocess.run([sys.executable, dl, "run", "--config", spec, "--no-save", "--json"],
+                              capture_output=True, text=True, env=env, check=True)
+        line = [ln for ln in proc.stdout.strip().splitlines() if ln.strip().startswith("{")][-1]
+        d = json.loads(line)
+        rows = d.get("rows") or []
+        calls = [c for r in rows for c in (r["cloud"] if isinstance(r.get("cloud"), list)
+                                           else ([r["cloud"]] if isinstance(r.get("cloud"), dict) else []))
+                 if isinstance(c, dict)]
+        totals = sorted(int(c["total_ms"]) for c in calls if isinstance(c.get("total_ms"), (int, float)))
+        return {
+            "spec": d["config"]["key"],
+            "elapsed_s": round(time.perf_counter() - t0, 2),
+            "overall": d["overall"],
+            "cloud_calls_detail": {
+                "n": len(calls),
+                "p50": totals[len(totals) // 2] if totals else None,
+                "p95": totals[min(len(totals) - 1, round((len(totals) - 1) * 0.95))] if totals else None,
+                "max": totals[-1] if totals else None,
+                "hedged": sum(1 for c in calls if c.get("hedged") is True),
+                "won_primary": sum(1 for c in calls if c.get("won") == "primary"),
+                "won_fallback": sum(1 for c in calls if c.get("won") == "fallback"),
+            },
+        }
+
+    result = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "pure_asr_windows": run_one("mode=windows,polish=off", {}),
+        "official_deepseek_hedge_off": run_one("mode=windows,cloud=on,second=off,hedge=off", {
+            "BLURT_POLISH_PROVIDER": "deepseek",
+            "BLURT_POLISH_API_KEY": ds_key,
+        }),
+        "official_hedged": run_one(f"mode=windows,cloud=on,second=off,hedge=on,hedge_after={args.hedge_after:g}", {
+            "BLURT_POLISH_PROVIDER": "deepseek",
+            "BLURT_POLISH_API_KEY": ds_key,
+            "BLURT_POLISH_BACKUP_PROVIDER": "dashscope",
+            "BLURT_POLISH_BACKUP_API_KEY": ali_key,
+        }),
+    }
+    payload = json.dumps(result, indent=2, ensure_ascii=False)
+    if args.out:
+        Path(args.out).write_text(payload + "\n", encoding="utf-8")
+    print(payload)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -327,6 +396,11 @@ def main() -> int:
     p2 = sub.add_parser("paired-structure-light", help="Paired DeepSeek vs DashScope structure_light on 80 Lab cases")
     p2.add_argument("--out", default="")
     p2.set_defaults(func=cmd_paired_structure_light)
+
+    p3 = sub.add_parser("lab-matrix", help="Official dictation_lab.py run matrix (pure ASR, hedge=off, hedge_after=0.3)")
+    p3.add_argument("--hedge-after", type=float, default=0.3)
+    p3.add_argument("--out", default="")
+    p3.set_defaults(func=cmd_lab_matrix)
 
     ns = ap.parse_args()
     return int(ns.func(ns))
