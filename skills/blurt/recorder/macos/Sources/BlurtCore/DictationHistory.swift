@@ -251,7 +251,7 @@ public struct DictationASRReqRecord: Hashable {
 }
 
 /// Per-call cloud polish timings persisted in history.jsonl (`cloud`) and `dictation_cloud_slow` events.
-/// Holds only numbers, booleans, and service names — never dictated text or API keys.
+/// Holds only numbers, booleans, and short service/reason codes — never dictated text or API keys.
 public struct DictationCloudTiming: Hashable {
     public var service: String
     public var prepMS: Int
@@ -267,11 +267,19 @@ public struct DictationCloudTiming: Hashable {
     public var promptTokens: Int?
     public var completionTokens: Int?
     public var cachedTokens: Int?
+    public var hedgeDelayMS: Int?
+    public var backupService: String?
+    public var backupState: String?
+    public var backupMS: Int?
+    public var backupConnectMS: Int?
+    public var backupReused: Bool?
 
     public init(service: String, prepMS: Int = 0, connectMS: Int = 0, ttfbMS: Int = 0, bodyMS: Int = 0,
                 totalMS: Int = 0, reused: Bool = false, waitMS: Int = 0, hedged: Bool = false,
                 won: String? = nil, fallbackFrom: String? = nil,
-                promptTokens: Int? = nil, completionTokens: Int? = nil, cachedTokens: Int? = nil) {
+                promptTokens: Int? = nil, completionTokens: Int? = nil, cachedTokens: Int? = nil,
+                hedgeDelayMS: Int? = nil, backupService: String? = nil, backupState: String? = nil,
+                backupMS: Int? = nil, backupConnectMS: Int? = nil, backupReused: Bool? = nil) {
         self.service = service
         self.prepMS = prepMS
         self.connectMS = connectMS
@@ -286,11 +294,22 @@ public struct DictationCloudTiming: Hashable {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
         self.cachedTokens = cachedTokens
+        self.hedgeDelayMS = hedgeDelayMS
+        self.backupService = backupService
+        self.backupState = backupState
+        self.backupMS = backupMS
+        self.backupConnectMS = backupConnectMS
+        self.backupReused = backupReused
     }
 
     private static func intField(_ o: [String: Any], _ key: String) -> Int? {
         guard let n = o[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
         return n.intValue
+    }
+
+    private static func boolField(_ o: [String: Any], _ key: String) -> Bool? {
+        guard let n = o[key] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
     }
 
     public init?(json o: [String: Any]) {
@@ -309,6 +328,12 @@ public struct DictationCloudTiming: Hashable {
         promptTokens = Self.intField(o, "prompt_tokens")
         completionTokens = Self.intField(o, "completion_tokens")
         cachedTokens = Self.intField(o, "cached_tokens")
+        hedgeDelayMS = Self.intField(o, "hedge_delay_ms")
+        backupService = (o["backup_service"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        backupState = (o["backup_state"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        backupMS = Self.intField(o, "backup_ms")
+        backupConnectMS = Self.intField(o, "backup_connect_ms")
+        backupReused = Self.boolField(o, "backup_reused")
     }
 
     public var json: [String: Any] {
@@ -328,6 +353,12 @@ public struct DictationCloudTiming: Hashable {
         if let pt = promptTokens { o["prompt_tokens"] = pt }
         if let ct = completionTokens { o["completion_tokens"] = ct }
         if let ch = cachedTokens { o["cached_tokens"] = ch }
+        if let hd = hedgeDelayMS { o["hedge_delay_ms"] = hd }
+        if let bs = backupService, !bs.isEmpty { o["backup_service"] = bs }
+        if let bst = backupState, !bst.isEmpty { o["backup_state"] = bst }
+        if let bm = backupMS { o["backup_ms"] = bm }
+        if let bc = backupConnectMS { o["backup_connect_ms"] = bc }
+        if let br = backupReused { o["backup_reused"] = br }
         return o
     }
 }

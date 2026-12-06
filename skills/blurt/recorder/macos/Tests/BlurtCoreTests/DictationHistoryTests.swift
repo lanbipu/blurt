@@ -97,8 +97,13 @@ final class DictationHistoryTests: XCTestCase {
         var auto = entry("d-c2", "world", now + 1)
         let t2 = DictationCloudTiming(service: "dashscope", prepMS: 3, connectMS: 22, ttfbMS: 180, bodyMS: 700,
                                       totalMS: 902, reused: false, waitMS: 5, hedged: true, won: "fallback", fallbackFrom: "deepseek",
-                                      promptTokens: 2100, completionTokens: 30, cachedTokens: 0)
-        auto.cloud = [t1, t2]
+                                      promptTokens: 2100, completionTokens: 30, cachedTokens: 0, hedgeDelayMS: 1250)
+        let t3 = DictationCloudTiming(service: "deepseek", prepMS: 1, connectMS: 0, ttfbMS: 91, bodyMS: 3713,
+                                      totalMS: 3804, reused: true, waitMS: 0, hedged: true, won: "primary",
+                                      promptTokens: 2853, completionTokens: 23, cachedTokens: 2688,
+                                      hedgeDelayMS: 1293, backupService: "dashscope", backupState: "cloud_server",
+                                      backupMS: 420, backupConnectMS: 35, backupReused: false)
+        auto.cloud = [t1, t2, t3]
         XCTAssertTrue(auto.json["cloud"] is [[String: Any]])
         h.append(single)
         h.append(auto)
@@ -107,21 +112,33 @@ final class DictationHistoryTests: XCTestCase {
         let backAuto = try XCTUnwrap(loaded.first { $0.id == "d-c2" })
         let backSingle = try XCTUnwrap(loaded.first { $0.id == "d-c1" })
         XCTAssertEqual(backSingle.cloud, [t1])
-        XCTAssertEqual(backAuto.cloud, [t1, t2])
+        XCTAssertEqual(backAuto.cloud, [t1, t2, t3])
         XCTAssertNil(backSingle.cloud?.first?.won)
+        XCTAssertNil(backSingle.cloud?.first?.backupService)
         XCTAssertEqual(backSingle.cloud?.first?.promptTokens, 2100)
         XCTAssertEqual(backSingle.cloud?.first?.completionTokens, 32)
         XCTAssertEqual(backSingle.cloud?.first?.cachedTokens, 1920)
-        XCTAssertEqual(backAuto.cloud?.last?.won, "fallback")
-        XCTAssertEqual(backAuto.cloud?.last?.fallbackFrom, "deepseek")
-        XCTAssertEqual(backAuto.cloud?.last?.cachedTokens, 0)
-        // Booleans in numeric fields are ignored rather than coerced to 1/0
+        XCTAssertEqual(backAuto.cloud?[1].won, "fallback")
+        XCTAssertEqual(backAuto.cloud?[1].fallbackFrom, "deepseek")
+        XCTAssertEqual(backAuto.cloud?[1].cachedTokens, 0)
+        XCTAssertEqual(backAuto.cloud?[1].hedgeDelayMS, 1250)
+        XCTAssertEqual(backAuto.cloud?.last?.won, "primary")
+        XCTAssertEqual(backAuto.cloud?.last?.hedgeDelayMS, 1293)
+        XCTAssertEqual(backAuto.cloud?.last?.backupService, "dashscope")
+        XCTAssertEqual(backAuto.cloud?.last?.backupState, "cloud_server")
+        XCTAssertEqual(backAuto.cloud?.last?.backupMS, 420)
+        XCTAssertEqual(backAuto.cloud?.last?.backupConnectMS, 35)
+        XCTAssertEqual(backAuto.cloud?.last?.backupReused, false)
+        // Booleans in numeric fields and numbers in bool fields are ignored rather than coerced
         let boolRaw = try JSONSerialization.jsonObject(
-            with: Data(#"{"service":"deepseek","prompt_tokens":true,"cached_tokens":false}"#.utf8)
+            with: Data(#"{"service":"deepseek","prompt_tokens":true,"cached_tokens":false,"hedge_delay_ms":true,"backup_ms":false,"backup_reused":1}"#.utf8)
         ) as? [String: Any]
         let parsedBool = try XCTUnwrap(boolRaw.flatMap(DictationCloudTiming.init(json:)))
         XCTAssertNil(parsedBool.promptTokens)
         XCTAssertNil(parsedBool.cachedTokens)
+        XCTAssertNil(parsedBool.hedgeDelayMS)
+        XCTAssertNil(parsedBool.backupMS)
+        XCTAssertNil(parsedBool.backupReused)
     }
 
     func testScreenFieldSurvivesRoundTripAndPrune() throws {

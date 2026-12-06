@@ -2653,9 +2653,10 @@ mainland China). Until then dictation types the raw transcript. `mlx-lm` is adde
 - since 2026-12: `cloud_error` (why cloud polish fell back, on entries, pieces and windows), `polish_path`
   (`cloud_light` | `cloud_structure_light` | `cloud_structure` | `local` | `none`), `unspoken` (names reverted by the
   unspoken-terms guard), `windows[].second`, `cloud` (per-call cloud polish timings & token cache usage: `{service, prep_ms, connect_ms,
-  ttfb_ms, body_ms, total_ms, reused, wait_ms, hedged, won?, fallback_from?, prompt_tokens?, completion_tokens?, cached_tokens?}`, stored as an object for one call and an
-  array when a take makes multiple calls such as Auto style; numbers, booleans and service names only — never text or
-  keys), `screen` (Stage 4a sanitized terminal screen tail; kept only with `keep_audio` when non-empty — not blocked
+  ttfb_ms, body_ms, total_ms, reused, wait_ms, hedged, won?, fallback_from?, hedge_delay_ms?, backup_service?,
+  backup_state?, backup_ms?, backup_connect_ms?, backup_reused?, prompt_tokens?, completion_tokens?, cached_tokens?}`,
+  stored as an object for one call and an array when a take makes multiple calls such as Auto style; numbers, booleans
+  and short service/reason codes only — never text or keys), `screen` (Stage 4a sanitized terminal screen tail; kept only with `keep_audio` when non-empty — not blocked
   by `context_used == false`, stored separately from `context` so `|` in terminal output never breaks
   `title — before|after` parsing, **always** stripped by `feedback.py` even when "Include the text near the cursor" is
   checked, and never sent to cloud services), and (only when `keep_audio` is on) `pieces[].asr_req` /

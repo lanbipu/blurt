@@ -2457,6 +2457,31 @@ def _cloud_timeout_result(raw: str, context: dict | str | None, structured: bool
     return res
 
 
+def _backup_timing_fields(backup_service: str | None, b_res: dict | None,
+                          elapsed_ms: int, fallback_state: str = "in_flight") -> dict:
+    """Compact diagnostics for the backup call when primary is returned or timed out.
+    Only short service/reason codes, ints, and bools — never dictated text, error text, or keys."""
+    if not backup_service:
+        return {}
+    out: dict = {"backup_service": backup_service}
+    if isinstance(b_res, dict):
+        b_ct = b_res.get("cloud_timing") if isinstance(b_res.get("cloud_timing"), dict) else None
+        out["backup_state"] = "ok" if not b_res.get("fell_back") else str(b_res.get("reason") or "failed")
+        if b_ct and _is_num(b_ct.get("total_ms")):
+            out["backup_ms"] = max(0, int(b_ct["total_ms"]))
+        elif _is_num(b_res.get("ms")):
+            out["backup_ms"] = max(0, int(b_res["ms"]))
+        else:
+            out["backup_ms"] = max(0, int(elapsed_ms))
+        if b_ct is not None:
+            out["backup_connect_ms"] = int(b_ct.get("connect_ms") or 0)
+            out["backup_reused"] = bool(b_ct.get("reused", False))
+    else:
+        out["backup_state"] = fallback_state
+        out["backup_ms"] = max(0, int(elapsed_ms))
+    return out
+
+
 def _cloud_polish_hedged(text: str, terms: list | None, context: dict | str | None, variant: str | None, cloud: dict,
                          mode: str = "light", timeout: float | None = None) -> dict:
     """Stage 5b: dedicated `cloud-hedge` pool, wall-clock total deadline (6 s + 6 ms/char for Structured, 4 s + 6 ms/char
@@ -2490,6 +2515,12 @@ def _cloud_polish_hedged(text: str, terms: list | None, context: dict | str | No
 
     backup = next((fb for fb in fallbacks
                    if isinstance(fb, dict) and _cloud_endpoint(fb) and _cloud_endpoint(fb) != primary_ep), None)
+    backup_service: str | None = None
+    if backup is not None:
+        try:
+            backup_service = polish_cloud.settings(backup)["provider"]
+        except polish_cloud.CloudError:
+            backup_service = str(backup.get("provider") or "custom")
 
     default_total = (_cloud_structure_timeout_s() if structured else CLOUD_TIMEOUT) + CLOUD_PER_CHAR * len(raw)
     total_limit = min(timeout, default_total) if (timeout and timeout > 0) else default_total
@@ -2519,21 +2550,26 @@ def _cloud_polish_hedged(text: str, terms: list | None, context: dict | str | No
         rem = deadline - time.perf_counter()
         if rem <= 0:
             return {**p_res, "ms": int((time.perf_counter() - t0) * 1000)}
+        t_b0 = time.perf_counter()
         b_fut = pool.submit(_cloud_polish_one, text, terms, context, variant, backup, mode, rem)
         done2, _ = _futures_wait({b_fut}, timeout=max(0.0, deadline - time.perf_counter()))
-        ms = int((time.perf_counter() - t0) * 1000)
-        if b_fut in done2:
-            b_res = b_fut.result()
-            if not b_res.get("fell_back"):
-                ct = {**(b_res.get("cloud_timing") or {}), "hedged": False, "fallback_from": primary_service}
-                return {**b_res, "cloud_fallback_from": p_res.get("reason"), "cloud_timing": ct, "ms": ms}
-        return {**p_res, "ms": ms}
+        now = time.perf_counter()
+        ms = int((now - t0) * 1000)
+        b_res = b_fut.result() if b_fut in done2 else None
+        if b_res is not None and not b_res.get("fell_back"):
+            ct = {**(b_res.get("cloud_timing") or {}), "hedged": False, "fallback_from": primary_service}
+            return {**b_res, "cloud_fallback_from": p_res.get("reason"), "cloud_timing": ct, "ms": ms}
+        ct = {**(p_res.get("cloud_timing") or {}),
+              **_backup_timing_fields(backup_service, b_res, int((now - t_b0) * 1000), fallback_state="timeout")}
+        return {**p_res, "cloud_timing": ct, "ms": ms}
 
     # Primary still running past hedge_delay -> launch backup in parallel
     rem = deadline - time.perf_counter()
     if rem <= 0:
         ms = int((time.perf_counter() - t0) * 1000)
         return _cloud_timeout_result(raw, context, structured, primary_service, model_label, ms, hedged=False)
+    t_b0 = time.perf_counter()
+    hedge_delay_ms = int((t_b0 - t0) * 1000)
     b_fut = pool.submit(_cloud_polish_one, text, terms, context, variant, backup, mode, rem)
 
     pending = {p_fut, b_fut}
@@ -2545,23 +2581,36 @@ def _cloud_polish_hedged(text: str, terms: list | None, context: dict | str | No
         done, pending = _futures_wait(pending, timeout=rem, return_when=FIRST_COMPLETED)
         if not done:
             break
+        completed = []
         for fut in done:
             who = "primary" if fut is p_fut else "fallback"
             ri = fut.result()
             results[who] = ri
+            completed.append((who, ri))
+        for who, ri in completed:
             if not ri.get("fell_back"):
-                ms = int((time.perf_counter() - t0) * 1000)
-                ct = {**(ri.get("cloud_timing") or {}), "hedged": True, "won": who}
+                now = time.perf_counter()
+                ms = int((now - t0) * 1000)
+                ct = {**(ri.get("cloud_timing") or {}), "hedged": True, "won": who, "hedge_delay_ms": hedge_delay_ms}
                 if who == "fallback":
                     ct["fallback_from"] = primary_service
+                else:
+                    ct.update(_backup_timing_fields(backup_service, results.get("fallback"),
+                                                    int((now - t_b0) * 1000), fallback_state="in_flight"))
                 return {**ri, "cloud_timing": ct, "ms": ms}
 
-    ms = int((time.perf_counter() - t0) * 1000)
+    now = time.perf_counter()
+    ms = int((now - t0) * 1000)
+    b_extra = {"hedge_delay_ms": hedge_delay_ms,
+               **_backup_timing_fields(backup_service, results.get("fallback"),
+                                       int((now - t_b0) * 1000), fallback_state="timeout")}
     if "primary" in results:
         pr = results["primary"]
-        ct = {**(pr.get("cloud_timing") or {}), "hedged": True}
+        ct = {**(pr.get("cloud_timing") or {}), "hedged": True, **b_extra}
         return {**pr, "cloud_timing": ct, "ms": ms}
-    return _cloud_timeout_result(raw, context, structured, primary_service, model_label, ms, hedged=True)
+    to_res = _cloud_timeout_result(raw, context, structured, primary_service, model_label, ms, hedged=True)
+    to_res["cloud_timing"] = {**to_res["cloud_timing"], **b_extra}
+    return to_res
 
 
 def cloud_polish(text: str, terms: list | None, context: dict | str | None, variant: str | None, cloud: dict,

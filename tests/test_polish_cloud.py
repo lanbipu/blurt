@@ -1090,10 +1090,38 @@ def test_hedge_guard_refusal_waits_for_valid_result_and_both_slow_falls_back_to_
                "fallbacks": [{"provider": "dashscope", "base_url": b.url, "model": "m2", "key": "sk-b"}]}
         r = polish.cloud_polish(raw, [], None, None, cfg)
         assert not r["fell_back"] and r["text"] == good_reply
-        assert r["cloud_timing"]["hedged"] is True and r["cloud_timing"]["won"] == "primary"
+        ct = r["cloud_timing"]
+        assert ct["hedged"] is True and ct["won"] == "primary"
+        assert ct["backup_service"] == "dashscope"
+        assert ct["backup_state"] == "cloud_shrunk"
+        assert isinstance(ct["hedge_delay_ms"], int) and ct["hedge_delay_ms"] >= 0
+        assert isinstance(ct["backup_ms"], int) and ct["backup_ms"] >= 0
+        assert isinstance(ct["backup_connect_ms"], int) and ct["backup_connect_ms"] >= 0
+        assert isinstance(ct["backup_reused"], bool)
     finally:
         C.clear_pool()
         p.close(); b.close()
+
+    # Primary wins while backup is still in-flight -> records backup_state="in_flight" and elapsed backup_ms
+    stop_in_flight = threading.Event()
+    p_slow = _SlowFake(lambda body, h: (time.sleep(0.24), {"reply": good_reply})[1])
+    b_slower = _SlowFake(lambda body, h: (stop_in_flight.wait(3.0), {"reply": good_reply})[1])
+    try:
+        cfg_if = {"provider": "deepseek", "base_url": p_slow.url, "model": "m1", "key": "sk-p", "hedge": True,
+                  "fallbacks": [{"provider": "dashscope", "base_url": b_slower.url, "model": "m2", "key": "sk-b"}]}
+        rif = polish.cloud_polish(raw, [], None, None, cfg_if)
+        assert not rif["fell_back"] and rif["text"] == good_reply
+        ct_if = rif["cloud_timing"]
+        assert ct_if["hedged"] is True and ct_if["won"] == "primary"
+        assert ct_if["backup_service"] == "dashscope"
+        assert ct_if["backup_state"] == "in_flight"
+        assert isinstance(ct_if["hedge_delay_ms"], int) and ct_if["hedge_delay_ms"] >= 40
+        assert isinstance(ct_if["backup_ms"], int) and ct_if["backup_ms"] >= 20
+        assert "backup_connect_ms" not in ct_if and "backup_reused" not in ct_if
+    finally:
+        stop_in_flight.set()
+        C.clear_pool()
+        p_slow.close(); b_slower.close()
 
     # Both arrive and BOTH fail guard -> returns primary's failure result
     p_bad = _SlowFake(lambda body, h: (time.sleep(0.25), {"reply": bad_reply})[1])
@@ -1104,9 +1132,27 @@ def test_hedge_guard_refusal_waits_for_valid_result_and_both_slow_falls_back_to_
         rb = polish.cloud_polish(raw, [], None, None, cfg_bad)
         assert rb["fell_back"] and rb["reason"] == "cloud_shrunk"
         assert rb["cloud_timing"]["service"] == "deepseek" and rb["cloud_timing"]["hedged"] is True
+        assert rb["cloud_timing"]["backup_service"] == "dashscope"
+        assert rb["cloud_timing"]["backup_state"].startswith("cloud_")
     finally:
         C.clear_pool()
         p_bad.close(); b_bad.close()
+
+    # Primary errors early (503) and sequential backup also errors (502) -> primary timing records backup failure
+    p_err = _SlowFake(lambda body, h: {"status": 503, "reply": ""})
+    b_err = _SlowFake(lambda body, h: {"status": 502, "reply": ""})
+    try:
+        cfg_err = {"provider": "deepseek", "base_url": p_err.url, "model": "m1", "key": "sk-p", "hedge": True,
+                   "fallbacks": [{"provider": "dashscope", "base_url": b_err.url, "model": "m2", "key": "sk-b"}]}
+        re = polish.cloud_polish(raw, [], None, None, cfg_err)
+        assert re["fell_back"] and re["reason"] == "cloud_server"
+        assert re["cloud_timing"]["backup_service"] == "dashscope"
+        assert re["cloud_timing"]["backup_state"] == "cloud_server"
+        assert isinstance(re["cloud_timing"]["backup_ms"], int)
+        assert "sk-p" not in json.dumps(re["cloud_timing"]) and "sk-b" not in json.dumps(re["cloud_timing"])
+    finally:
+        C.clear_pool()
+        p_err.close(); b_err.close()
 
     # Both slow -> wall-clock cloud_timeout, then Engine falls back to local model
     stop_both = threading.Event()
@@ -1123,6 +1169,8 @@ def test_hedge_guard_refusal_waits_for_valid_result_and_both_slow_falls_back_to_
         elapsed = time.perf_counter() - t0
         assert not rl["fell_back"] and rl["text"] == "本地兜底结果。"
         assert rl["cloud_error"] == "cloud_timeout"
+        assert rl["cloud_timing"]["backup_service"] == "dashscope"
+        assert rl["cloud_timing"]["backup_state"] == "timeout"
         assert elapsed < 0.9
     finally:
         stop_both.set()
