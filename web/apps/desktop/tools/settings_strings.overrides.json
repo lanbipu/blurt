@@ -76,8 +76,36 @@
   "无法检查更新。"
  ],
  "win.dictation.key.detail": [
-  "Hold, tap or double-tap it on its own; Alt shortcuts still work.",
-  "单独按下时才触发，Alt 组合键照常使用。"
+  "Works when pressed on its own. Ctrl shortcuts still work.",
+  "单独按下时触发，不影响 Ctrl 组合键。"
+ ],
+ "dictation.key.right_ctrl": [
+  "Right Ctrl",
+  "右 Ctrl"
+ ],
+ "dictation.key.right_ctrl.inline": [
+  "the right Ctrl key",
+  "右 Ctrl 键"
+ ],
+ "dictation.key.right_ctrl.short": [
+  "right Ctrl",
+  "右 Ctrl"
+ ],
+ "dictation.settings.fn_hint": [
+  "Fn doesn’t work on all keyboards.",
+  "部分键盘无法使用 Fn 键。"
+ ],
+ "dictation.settings.modifier_tap.left_ctrl": [
+  "While dictating, Shift turns Structured on or off, and Left Ctrl turns Translate on or off.",
+  "听写时用 Shift 切换结构化，用左 Ctrl 切换翻译。"
+ ],
+ "dictation.translate.settings.detail.left_ctrl": [
+  "Double-tap Left Ctrl while dictating to type a translation.",
+  "听写时双击左 Ctrl，输入翻译后的文字。"
+ ],
+ "settings.kw.dictation.key": [
+  "Fn, globe, ctrl, right ctrl, alt, right alt, option, trigger key",
+  "Fn, 地球键, Ctrl, 右 Ctrl, Alt, 右 Alt, 触发键"
  ],
  "win.dictation.restart": [
   "Takes effect the next time Blurt opens.",

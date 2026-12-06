@@ -2,14 +2,14 @@
 //! events go to the trigger (trigger.rs) as sided virtual-key codes stamped with their own time.
 //!
 //! Two sources, decided at launch:
-//! * **evdev** — when the user may read `/dev/input` (the `input` group: Settings' "Use right Alt alone" step). Every
+//! * **evdev** — when the user may read `/dev/input` (the `input` group). Every
 //!   key of every keyboard, < 1 ms; keyboards that come later (USB, Bluetooth) are picked up by a rescan. It only
 //!   reads: the key still reaches the app in front, so Esc cancels a take *and* goes to the app (Windows keeps it).
-//!   A lone right Alt opens some apps' menu bar (Firefox): F24 is sent through the RemoteDesktop session while it is
-//!   down (insert_linux `mask_alt`), the hook's menu-mask trick.
+//!   A lone Alt opens some apps' menu bar (Firefox): when an Alt dictation key is chosen, F24 is sent through the
+//!   RemoteDesktop session while it is down (insert_linux `mask_alt`), the hook's menu-mask trick.
 //! * **the GlobalShortcuts portal** — otherwise. hotkeys.rs binds `dictate` with the record / snap keys (one session,
-//!   one dialog) and forwards its Activated / Deactivated here; the trigger sees them as right Alt going down and up,
-//!   alone. No other keys in this mode (no double-tap ⇧ / ⌃ inside a take: the island's buttons do it).
+//!   one dialog) and forwards its Activated / Deactivated here; the trigger sees them as the configured dictation key
+//!   going down and up, alone. No other keys in this mode (no double-tap ⇧ / ⌃ inside a take: the island's buttons do it).
 
 use std::fs::File;
 use std::io::Read;
@@ -31,8 +31,8 @@ pub static ESC_TAKEN: AtomicBool = AtomicBool::new(false);
 pub static ESC_DICTATION: AtomicBool = AtomicBool::new(false);
 /// The cancel key's modifier (record.dictation.cancel_key): 0 Esc alone, 1 Ctrl+Esc, 2 Shift+Esc.
 pub static CANCEL_MODS: AtomicU8 = AtomicU8::new(0);
-/// The dictation key is either Alt (record.dictation.key), not right Alt only: the left one is then masked too.
-pub static EITHER_ALT: AtomicBool = AtomicBool::new(false);
+/// The configured dictation key (`Key::to_u8`): decides which Alt keys (if any) are masked and which code portal mode sends.
+pub static DICTATION_KEY: AtomicU8 = AtomicU8::new(super::trigger::Key::RightCtrl.to_u8());
 
 static TX: OnceLock<Mutex<Sender<KeyEvent>>> = OnceLock::new();
 /// "evdev" | "portal"
@@ -154,7 +154,8 @@ pub fn portal_key(down: bool) {
     if mode() != "portal" || PORTAL_DOWN.swap(down, SeqCst) == down {
         return;
     }
-    send(VK_RMENU, down);
+    let code = super::trigger::Key::from_u8(DICTATION_KEY.load(SeqCst)).codes()[0];
+    send(code, down);
 }
 
 /// The key is down now (0x11 either Ctrl, 0x10 either Shift; else a sided VK). Portal mode: never known.
@@ -345,8 +346,12 @@ fn read_device(mut f: File) {
             if suppress_dictation {
                 continue;
             }
-            // right Alt, and left Alt (56) when either one is the dictation key
-            if down && (code == 100 || (code == 56 && EITHER_ALT.load(SeqCst))) {
+            // right Alt (100), and left Alt (56) when either Alt is the dictation key (Right Ctrl / Fn don't open menus)
+            let dk = super::trigger::Key::from_u8(DICTATION_KEY.load(SeqCst));
+            if down
+                && ((code == 100 && matches!(dk, super::trigger::Key::RightAlt | super::trigger::Key::EitherAlt))
+                    || (code == 56 && dk == super::trigger::Key::EitherAlt))
+            {
                 super::insert_linux::mask_alt();
             }
             send(vk, down);
@@ -359,10 +364,10 @@ const LETTERS: [(u16, u8); 26] = [
     (36, b'J'), (37, b'K'), (38, b'L'), (50, b'M'), (49, b'N'), (24, b'O'), (25, b'P'), (16, b'Q'), (19, b'R'),
     (31, b'S'), (20, b'T'), (22, b'U'), (47, b'V'), (17, b'W'), (45, b'X'), (21, b'Y'), (44, b'Z'),
 ];
-const OTHERS: [(u16, u32); 22] = [
+const OTHERS: [(u16, u32); 23] = [
     (1, 0x1B), (42, 0xA0), (54, 0xA1), (29, 0xA2), (97, 0xA3), (56, 0xA4), (100, 0xA5), (125, 0x5B), (126, 0x5C),
     (28, 0x0D), (57, 0x20), (15, 0x09), (14, 0x08), (103, 0x26), (105, 0x25), (106, 0x27), (108, 0x28), (11, 0x30),
-    (111, 0x2E), (102, 0x24), (107, 0x23), (127, 0x5D),
+    (111, 0x2E), (102, 0x24), (107, 0x23), (127, 0x5D), (464, super::trigger::vk::FN),
 ];
 
 /// An evdev key code → the Windows virtual-key code trigger.rs speaks (letters, digits, the modifiers by side, the
@@ -384,10 +389,13 @@ fn to_evdev(vk: u32) -> Option<u16> {
     if (0x31..=0x39).contains(&vk) {
         return Some((vk - 0x31 + 2) as u16);
     }
+    if let Some(&(e, _)) = OTHERS.iter().find(|(_, v)| *v == vk) {
+        return Some(e);
+    }
     if vk >= 0x100 {
         return Some((vk - 0x100) as u16);
     }
-    OTHERS.iter().find(|(_, v)| *v == vk).map(|&(e, _)| e)
+    None
 }
 
 #[cfg(test)]
@@ -397,12 +405,14 @@ mod tests {
     #[test]
     fn codes_both_ways() {
         assert_eq!(to_vk(100), 0xA5); // right Alt
+        assert_eq!(to_vk(97), 0xA3); // right Ctrl
+        assert_eq!(to_vk(464), super::trigger::vk::FN); // KEY_FN
         assert_eq!(to_vk(56), 0xA4);
         assert_eq!(to_vk(1), 0x1B);
         assert_eq!(to_vk(47), 0x56); // V
         assert_eq!(to_vk(2), 0x31);
         assert_eq!(to_vk(183), 0x100 + 183); // F13: another key
-        for c in [100u16, 56, 1, 47, 2, 183, 105] {
+        for c in [100u16, 97, 464, 56, 1, 47, 2, 183, 105] {
             assert_eq!(to_evdev(to_vk(c)), Some(c));
         }
     }

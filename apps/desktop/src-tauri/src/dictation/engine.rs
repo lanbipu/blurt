@@ -2,7 +2,7 @@
 //! words are typed into whichever app has the focus. The rules are the Mac's BlurtCore ports (trigger.rs,
 //! segmenter.rs, stitch.rs, paste_policy.rs, flow.rs, rehear.rs, apps.rs, context.rs); this acts on them.
 //!
-//!  • trigger: right Alt alone, read by the low-level hook (keys_win.rs) and decided by trigger.rs — auto (a tap is
+//!  • trigger: right Ctrl alone by default (or Fn / right Alt / either Alt), read by the low-level hook + HID Raw Input (keys_win.rs) and decided by trigger.rs — auto (a tap is
 //!    hands-free, holding is push-to-talk), a double tap sends Return, Esc cancels, Shift double-tapped toggles
 //!    Structured and Ctrl double-tapped Translate while it listens. Esc is Blurt's while a take listens (it never
 //!    reaches the app in front); a key joining push-to-talk in its first second is a shortcut, cancelled quietly.
@@ -441,6 +441,12 @@ struct Engine {
     mic_name: String,
     /// the dictation key's state as last reported (hook or window): a forwarded repeat of it is dropped
     key_down: bool,
+    /// true when the current `key_down` originated from `Msg::Forwarded` rather than the hook (so forwarded `"Other"`
+    /// events cancel a chord without duplicating keys the hook already delivered)
+    forwarded_down: bool,
+    /// when `Msg::Key` last observed our dictation key (guards against a lagged WebView2 `Msg::Forwarded` keydown
+    /// arriving after `Msg::Key` already finished a quick tap, which would otherwise read as a phantom double tap)
+    last_hook_ours: Option<Instant>,
     /// the last key that went down (Esc or another key: a cancel's reason)
     last_key: u32,
     /// takes stopped on their way by Esc, kept for Undo: (when, what Undo needs)
@@ -499,13 +505,28 @@ fn audio_dir() -> PathBuf {
     paths::blurt_home().join("dictation").join("audio")
 }
 
-/// The dictation key's name in a line ("Right Alt to finish").
+/// The dictation key's name in a line ("Right Ctrl to finish"). In Chinese, templates put a Chinese character
+/// directly before `{key}` and a space after it ("按{key} 结束"), so ASCII-initial names carry a leading space.
 fn key_label(k: Key) -> String {
     let zh = crate::l10n::lang() == "zh-Hans";
     match (k, zh) {
+        (Key::RightCtrl, false) => "Right Ctrl".into(),
+        (Key::RightCtrl, true) => "右 Ctrl".into(),
+        (Key::Fn, false) => "Fn".into(),
+        (Key::Fn, true) => " Fn".into(),
         (Key::RightAlt, false) => "Right Alt".into(),
         (Key::RightAlt, true) => "右 Alt".into(),
-        (_, _) => "Alt".into(),
+        (Key::EitherAlt, false) => "Alt".into(),
+        (Key::EitherAlt, true) => " Alt".into(),
+    }
+}
+
+/// The translate toggle key's name ("Left Ctrl" when Right Ctrl is the dictation key, else "Ctrl").
+fn translate_key_label(k: Key) -> &'static str {
+    if k == Key::RightCtrl {
+        if crate::l10n::lang() == "zh-Hans" { "左 Ctrl" } else { "Left Ctrl" }
+    } else {
+        "Ctrl"
     }
 }
 
@@ -803,7 +824,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     let prefs = Prefs::from_json(&cfg());
     let t = make_trigger(&prefs);
     keys_win::CANCEL_MODS.store(cancel_mods(&prefs), SeqCst);
-    keys_win::EITHER_ALT.store(prefs.key == Key::EitherAlt, SeqCst);
+    keys_win::DICTATION_KEY.store(prefs.key.to_u8(), SeqCst);
     let mut e = Engine {
         app: app.clone(),
         tx: tx.clone(),
@@ -818,6 +839,8 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         level_at: Instant::now(),
         mic_name: String::new(),
         key_down: false,
+        forwarded_down: false,
+        last_hook_ours: None,
         last_key: 0,
         cancelled: vec![],
         failed: VecDeque::new(),
@@ -964,6 +987,8 @@ impl Engine {
                     let ours = self.trigger.key.codes().contains(&k.code);
                     if ours {
                         self.key_down = k.down;
+                        self.forwarded_down = false;
+                        self.last_hook_ours = Some(Instant::now());
                         crate::onboarding::dictation_key(&self.app, k.down); // the Welcome's "press it" check
                     } else if k.down {
                         self.last_key = k.code;
@@ -992,10 +1017,25 @@ impl Engine {
                     self.missed();
                 }
                 Ok(Msg::Forwarded(code, down)) => {
-                    if down == self.key_down || !self.prefs.enabled || !self.trigger.key.codes().contains(&code) {
+                    if !self.prefs.enabled {
+                        continue;
+                    }
+                    if code == 0 {
+                        if down && self.forwarded_down {
+                            // Another key or click joined a forwarded press (e.g. Right Ctrl+C in Blurt's own window)
+                            let out = self.trigger.handle(Event::Key { code: 0x00FF, down: true, time: keys_win::now() });
+                            self.apply(out);
+                        }
+                        continue;
+                    }
+                    if down == self.key_down || !self.trigger.key.codes().contains(&code) {
                         continue; // the hook had it (or not the dictation key)
                     }
+                    if down && self.last_hook_ours.is_some_and(|t| t.elapsed() < Duration::from_millis(150)) {
+                        continue; // lagged WebView2 keydown after the hook already handled a quick tap
+                    }
                     self.key_down = down;
+                    self.forwarded_down = down;
                     crate::onboarding::dictation_key(&self.app, down);
                     let out = self.trigger.handle(Event::Key { code, down, time: keys_win::now() });
                     self.apply(out);
@@ -1060,7 +1100,7 @@ impl Engine {
         let key_changed = new.key != self.prefs.key;
         self.prefs = new;
         keys_win::CANCEL_MODS.store(cancel_mods(&self.prefs), SeqCst);
-        keys_win::EITHER_ALT.store(self.prefs.key == Key::EitherAlt, SeqCst);
+        keys_win::DICTATION_KEY.store(self.prefs.key.to_u8(), SeqCst);
         if rebuild {
             if self.take.is_some() && key_changed {
                 self.trigger.reset(false, false);
@@ -1081,6 +1121,8 @@ impl Engine {
             self.trigger = make_trigger(&self.prefs);
             self.trigger.pending = pending;
             self.key_down = false;
+            self.forwarded_down = false;
+            self.last_hook_ours = None;
         }
         let out = self.trigger.handle(Event::Tick { time: keys_win::now() });
         if !out.is_empty() {
@@ -1249,7 +1291,13 @@ impl Engine {
     /// How the keys of remembered_line are pressed, as the settings say ("double-tap Shift").
     fn press_of(&self, keys: &str) -> String {
         let tap = if keys == "Ctrl" { self.prefs.modifier_tap_command } else { self.prefs.modifier_tap_shift };
-        modifier_press(keys, tap == super::trigger::ModifierTap::Double)
+        let ctrl = translate_key_label(self.prefs.key);
+        let label = match keys {
+            "Ctrl" => ctrl.to_string(),
+            "Shift / Ctrl" => format!("Shift / {ctrl}"),
+            _ => keys.to_string(),
+        };
+        modifier_press(&label, tap == super::trigger::ModifierTap::Double)
     }
 
     /// What Ctrl did, the first two times it turned translate on (the Mac's DictationTranslateHint): which way it
@@ -1264,7 +1312,7 @@ impl Engine {
             return;
         }
         let _ = super::commands::set_dictation("translate_hint_shown", json!(shown + 1));
-        let press = modifier_press("Ctrl", self.prefs.modifier_tap_command == super::trigger::ModifierTap::Double);
+        let press = modifier_press(translate_key_label(self.prefs.key), self.prefs.modifier_tap_command == super::trigger::ModifierTap::Double);
         let target = cfg().get("translate_target").and_then(Value::as_str).unwrap_or("auto").to_string();
         let into = target.split('|').next().unwrap_or("auto");
         if into == "auto" {
@@ -3344,9 +3392,10 @@ fn current_asr_model() -> Option<String> {
 /// How a modifier is pressed to switch ("double-tap Shift" / "双击 Shift"), as the settings say.
 fn modifier_press(key: &str, double: bool) -> String {
     let zh = crate::l10n::lang() == "zh-Hans";
+    let sp = if key.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric) { " " } else { "" };
     match (double, zh) {
-        (true, true) => format!("双击 {key}"),
-        (false, true) => format!("按 {key}"),
+        (true, true) => format!("双击{sp}{key}"),
+        (false, true) => format!("按{sp}{key}"),
         (true, false) => format!("double-tap {key}"),
         (false, false) => format!("press {key}"),
     }

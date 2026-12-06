@@ -91,7 +91,7 @@ pub fn onboarding_get(app: AppHandle) -> Value {
         "off": crate::capabilities::ids(&crate::capabilities::off(&cfg)),
         "dictation": {
             "available": cfg!(windows),
-            "key": d.get("key").and_then(Value::as_str).unwrap_or("right_option"),
+            "key": d.get("key").and_then(Value::as_str).unwrap_or("right_ctrl"),
             "mode": d.get("mode").and_then(Value::as_str).unwrap_or("auto"),
             "enabled": d.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         },

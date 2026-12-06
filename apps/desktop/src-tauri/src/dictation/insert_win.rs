@@ -25,12 +25,12 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RETURN, VK_RMENU, VK_RSHIFT,
-    VK_RWIN, VK_V,
+    GetAsyncKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL,
+    VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use super::keys_win::send_keys;
+use super::keys_win::{send_keys, VK_MASK};
 
 const CF_UNICODETEXT: u32 = 13;
 const CF_BITMAP: u32 = 2;
@@ -470,23 +470,57 @@ pub fn paste_keys() -> bool {
         (VK_RWIN, true),
     ];
     let down: Vec<_> = mods.iter().filter(|(vk, _)| held(*vk)).copied().collect();
+    // Releasing bare Alt/Win before Ctrl+V would focus a menu bar or open the Start menu; mask them first.
+    if down.iter().any(|(vk, _)| matches!(*vk, VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN)) {
+        keys.extend([(VK_MASK, false, false), (VK_MASK, true, false)]);
+    }
     for (vk, ext) in &down {
         keys.push((vk.0, true, *ext));
     }
+    let lctrl_held = held(VK_LCONTROL);
     keys.extend([
         (VK_CONTROL.0, false, false),
         (VK_V.0, false, false),
         (VK_V.0, true, false),
         (VK_CONTROL.0, true, false),
     ]);
+    if lctrl_held {
+        keys.push((VK_LCONTROL.0, false, false));
+    }
     for (vk, ext) in &down {
         keys.push((vk.0, false, *ext));
     }
     send_keys(&keys)
 }
 
+/// Bare Return into the window in front. Modifiers the user still holds (including Right Ctrl when starting the next
+/// push-to-talk take while a queued send lands) are temporarily released and pressed again afterwards so the app sees
+/// Return rather than Ctrl+Enter / Shift+Enter / Alt+Enter.
 pub fn press_return() -> bool {
-    send_keys(&[(VK_RETURN.0, false, false), (VK_RETURN.0, true, false)])
+    let mut keys: Vec<(u16, bool, bool)> = Vec::new();
+    let mods = [
+        (VK_LCONTROL, false),
+        (VK_RCONTROL, true),
+        (VK_LSHIFT, false),
+        (VK_RSHIFT, false),
+        (VK_LMENU, false),
+        (VK_RMENU, true),
+        (VK_LWIN, true),
+        (VK_RWIN, true),
+    ];
+    let down: Vec<_> = mods.iter().filter(|(vk, _)| held(*vk)).copied().collect();
+    // Releasing bare Alt/Win before Return would focus a menu bar or open the Start menu; mask them first.
+    if down.iter().any(|(vk, _)| matches!(*vk, VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN)) {
+        keys.extend([(VK_MASK, false, false), (VK_MASK, true, false)]);
+    }
+    for (vk, ext) in &down {
+        keys.push((vk.0, true, *ext));
+    }
+    keys.extend([(VK_RETURN.0, false, false), (VK_RETURN.0, true, false)]);
+    for (vk, ext) in &down {
+        keys.push((vk.0, false, *ext));
+    }
+    send_keys(&keys)
 }
 
 /// The focused element through UI Automation: (is a password field, is a text field). None: nothing could be read

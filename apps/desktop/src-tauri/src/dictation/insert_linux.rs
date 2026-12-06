@@ -213,8 +213,11 @@ pub fn prepare() {
     }
     rt().spawn(async {
         if let Ok(d) = desk(true).await {
-            // right Alt still held (the take started on a hold): mask it now that keys can be sent
-            if super::keys_linux::held(0xA5) {
+            // Alt still held (the take started on a hold with an Alt dictation key): mask it now that keys can be sent
+            let dk = super::trigger::Key::from_u8(super::keys_linux::DICTATION_KEY.load(std::sync::atomic::Ordering::SeqCst));
+            if (matches!(dk, super::trigger::Key::RightAlt | super::trigger::Key::EitherAlt) && super::keys_linux::held(0xA5))
+                || (dk == super::trigger::Key::EitherAlt && super::keys_linux::held(0xA4))
+            {
                 keys(&d, &[(KEY_F24, true), (KEY_F24, false)]).await;
             }
         }

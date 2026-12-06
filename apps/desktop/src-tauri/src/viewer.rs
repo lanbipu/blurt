@@ -1040,15 +1040,17 @@ pub fn viewer_key(window: WebviewWindow, code: String, down: bool) -> bool {
     key_event(window.label(), &code, down)
 }
 
-/// The dictation key's codes (record.dictation.key, right Alt by default) while dictation is on: never sent alone to a remote.
+/// The dictation key's codes (record.dictation.key, right Ctrl by default) while dictation is on: never sent alone to a remote.
 fn dictation_codes() -> &'static [&'static str] {
     let d = crate::settings::read_config().pointer("/record/dictation").cloned().unwrap_or_default();
     if d.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
         return &[];
     }
     match d.get("key").and_then(serde_json::Value::as_str) {
+        Some("fn") => &["Fn"],
+        Some("right_option" | "right_alt") => &["AltRight"],
         Some("either_option" | "either_alt") => &["AltLeft", "AltRight"],
-        _ => &["AltRight"],
+        _ => &["ControlRight"],
     }
 }
 

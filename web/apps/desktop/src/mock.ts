@@ -306,10 +306,10 @@ let mic = param('mic') ?? 'allowed';
 let login = false;
 // a first launch: setup.rs starts the recommended model by itself
 if (onb.needed && param('uv') !== 'failed') mockDownload('fun-asr-nano-onnx');
-// the dictation key, as the hook would report it: right Alt on this page
+// the dictation key, as the hook would report it: right Ctrl on this page
 if (typeof window !== 'undefined') {
   for (const type of ['keydown', 'keyup'] as const)
-    window.addEventListener(type, (e) => e.code === 'AltRight' && !e.repeat && emit('dictation://key', { down: type === 'keydown' }));
+    window.addEventListener(type, (e) => e.code === 'ControlRight' && !e.repeat && emit('dictation://key', { down: type === 'keydown' }));
 }
 
 // the Dictation page (dictation/history.rs): a few takes today and yesterday, one copied, one not polished, one not
@@ -881,7 +881,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, any> = {})
     // ?mic=denied|none, ?uv=failed for the other states
     case 'onboarding_get':
       return r({ ...onb, uv: param('uv') !== 'failed' || onb.uvRetried, uv_state: param('uv') === 'failed' && !onb.uvRetried ? 'failed' : 'done', first_download_pending: false,
-        dictation: { available: param('dictation') !== '0', key: 'right_option', mode: 'auto', enabled: !mockOff().includes('dictation') }, off: mockOff() });
+        dictation: { available: param('dictation') !== '0', key: 'right_ctrl', mode: 'auto', enabled: !mockOff().includes('dictation') }, off: mockOff() });
     case 'onboarding_step':
       onb.step = args.step;
       return r(undefined);

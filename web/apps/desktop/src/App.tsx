@@ -19,6 +19,7 @@ import type { ReviewHandle } from './review';
 import { errText, i18n, plural, setLang, t } from './i18n';
 import { isImeKey } from './ime';
 import { debounce, inField, nextSelection } from './util';
+import { normDictationKey, type DictationKeyId } from './dictation';
 import {
   ACTIVE,
   actionForListKey,
@@ -203,6 +204,7 @@ export default function App() {
   const toggleSide = () => (narrow ? setSidePeek((p) => !p) : setSideHidden((h) => !h));
   const [tick, setTick] = useState(0);
   const [editor, setEditor] = useState('vscode');
+  const dictKeyRef = useRef<DictationKeyId>('right_ctrl');
   // the user's own global keys (Settings → Shortcuts), for the toolbar's tips: none when a key is off
   const [hotkeys, setHotkeys] = useState<HotkeyRow[]>([]);
   const hotkeyOf = (action: string) => {
@@ -293,6 +295,7 @@ export default function App() {
     });
     api.settings().then((s) => {
       if (typeof s.config?.app?.editor === 'string') setEditor(s.config.app.editor);
+      dictKeyRef.current = normDictationKey(s.config?.record?.dictation?.key);
       setHotkeys(s.hotkeys ?? []);
     }, () => {});
     api.dragOutAvailable().then(setNativeDrag, () => {});
@@ -332,10 +335,22 @@ export default function App() {
       setScreen({ kind: 'main' });
       live.current.go('dictation');
     };
+    const onDictKey = (e: Event) => {
+      dictKeyRef.current = normDictationKey((e as CustomEvent<string>).detail);
+    };
+    const onFocusSync = () => {
+      api.settings().then((s) => {
+        dictKeyRef.current = normDictationKey(s.config?.record?.dictation?.key);
+      }, () => {});
+    };
     window.addEventListener('blurt:open-dictation', toDictation);
+    window.addEventListener('blurt:dictation-key', onDictKey);
+    window.addEventListener('focus', onFocusSync);
     return () => {
       offs.forEach((o) => o());
       window.removeEventListener('blurt:open-dictation', toDictation);
+      window.removeEventListener('blurt:dictation-key', onDictKey);
+      window.removeEventListener('focus', onFocusSync);
     };
   }, []);
 
@@ -1662,18 +1677,67 @@ export default function App() {
 
   // The dictation key while this window has the focus: Windows' key hook doesn't hear it then, so it is passed on.
   useEffect(() => {
+    let forwardedDown: string | null = null;
+    const heldSides = { ControlLeft: false, AltLeft: false, AltRight: false };
+    const matchesDictKey = (code: string, dk: DictationKeyId) =>
+      (dk === 'right_ctrl' && code === 'ControlRight') ||
+      (dk === 'fn' && code === 'Fn') ||
+      (dk === 'right_option' && code === 'AltRight') ||
+      (dk === 'either_option' && (code === 'AltRight' || code === 'AltLeft'));
+    const otherMod = (code: string, e: KeyboardEvent) => {
+      if (code === 'ControlRight') return e.altKey || e.shiftKey || e.metaKey || heldSides.ControlLeft;
+      if (code === 'AltRight') return e.ctrlKey || e.shiftKey || e.metaKey || heldSides.AltLeft;
+      if (code === 'AltLeft') return e.ctrlKey || e.shiftKey || e.metaKey || heldSides.AltRight;
+      return e.ctrlKey || e.altKey || e.shiftKey || e.metaKey;
+    };
     const on = (e: KeyboardEvent) => {
-      if (e.code !== 'AltRight' && e.code !== 'AltLeft') return;
-      if (document.querySelector('.st-key.rec')) return; // a shortcut field is recording keys: Alt is part of the combo
-      if (e.code === 'AltRight') e.preventDefault(); // a lone right Alt would put the window in menu mode (the next key lost)
+      const down = e.type === 'keydown';
+      if (e.code === 'ControlLeft' || e.code === 'AltLeft' || e.code === 'AltRight') {
+        heldSides[e.code] = down;
+      }
+      const code = e.code === 'Fn' || e.key === 'Fn' ? 'Fn' : e.code;
+      const dk = dictKeyRef.current;
+      if (!matchesDictKey(code, dk)) {
+        if (down && forwardedDown) void api.dictationKey('Other', true).catch(() => {});
+        return;
+      }
+      if (document.querySelector('.st-key.rec')) return; // a shortcut field is recording keys
+      if (code === 'AltRight' && !e.ctrlKey) {
+        e.preventDefault(); // a lone right Alt would put the window in menu mode (the next key lost)
+      }
       if (document.querySelector('[data-key-probe]')) return; // the Welcome's key check: the press only checks the key
-      if (!e.repeat) void api.dictationKey(e.code, e.type === 'keydown').catch(() => {});
+      if (e.repeat) return;
+      if (down) {
+        if (forwardedDown && forwardedDown !== code) {
+          void api.dictationKey('Other', true).catch(() => {});
+          return;
+        }
+        if (otherMod(code, e)) return; // chord with another modifier already held (e.g. Shift+RightCtrl)
+        forwardedDown = code;
+        void api.dictationKey(code, true).catch(() => {});
+      } else {
+        if (forwardedDown === code) forwardedDown = null;
+        void api.dictationKey(code, false).catch(() => {});
+      }
+    };
+    const onMouse = () => {
+      if (forwardedDown) void api.dictationKey('Other', true).catch(() => {});
+    };
+    const onBlur = () => {
+      forwardedDown = null;
+      heldSides.ControlLeft = false;
+      heldSides.AltLeft = false;
+      heldSides.AltRight = false;
     };
     window.addEventListener('keydown', on, true);
     window.addEventListener('keyup', on, true);
+    window.addEventListener('mousedown', onMouse, true);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', on, true);
       window.removeEventListener('keyup', on, true);
+      window.removeEventListener('mousedown', onMouse, true);
+      window.removeEventListener('blur', onBlur);
     };
   }, []);
 

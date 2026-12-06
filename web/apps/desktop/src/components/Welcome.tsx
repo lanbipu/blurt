@@ -4,7 +4,7 @@
 //   1. welcome — what do you want to use: the five capabilities (docs/design/capabilities.md), each with what it does,
 //      its keys as keycaps and its switch, all on until one is turned off (the Mac's OnboardingFlow step 0). With
 //      Dictation off, its three steps below don't come (and setup's first model download stops);
-//   2. dictation — the key (right Alt; a "press it" check from the hook's own events) and the microphone (the
+//   2. dictation — the key (right Ctrl by default; a "press it" check from the hook's own events) and the microphone (the
 //      default input, Windows' privacy switches, Open Settings… while they are off);
 //   3. speech model — the recommended model and its one download (setup.rs starts it at the first launch: that one is
 //      shown, never a second, with Stop), the cloud model as an optional row (Add… opens Settings' Add Cloud Model);
@@ -19,6 +19,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Icon, Mascot, type IconName } from '@blurt/icons';
 import { api, listen, type CloudSummary, type HotkeyRow, type LoginItem, type MicState, type Onboarding } from '../api';
 import { i18n, t } from '../i18n';
+import { DICTATION_KEYS, DICTATION_KEY_LOCALE, normDictationKey } from '../dictation';
 import { keyInText } from '../util';
 import { Popup, Switch } from '../settings/kit';
 import { CAPS, SHOWN_KEYS, type Capability } from '../capabilities';
@@ -196,9 +197,14 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
   // [data-key-probe] and doesn't pass it on, so no take starts and the island stays out of the way
   useEffect(() => {
     if (step !== 'dictation') return;
-    const either = onb.dictation.key === 'either_option';
+    const dk = normDictationKey(onb.dictation.key);
     const on = (e: KeyboardEvent) => {
-      if (e.code !== 'AltRight' && !(either && e.code === 'AltLeft')) return;
+      const match =
+        (dk === 'right_ctrl' && e.code === 'ControlRight') ||
+        (dk === 'fn' && (e.code === 'Fn' || e.key === 'Fn')) ||
+        (dk === 'right_option' && e.code === 'AltRight') ||
+        (dk === 'either_option' && (e.code === 'AltRight' || e.code === 'AltLeft'));
+      if (!match) return;
       if ((e.target as HTMLElement | null)?.closest?.('.mw-menu')) return;
       const down = e.type === 'keydown';
       setKeyDown(down);
@@ -244,6 +250,9 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
   }, [ms, win, onb.uv]);
 
   const setKey = async (key: string) => {
+    setHeard(false);
+    setKeyDown(false);
+    window.dispatchEvent(new CustomEvent('blurt:dictation-key', { detail: key }));
     try {
       const d = (await api.settings()).config.record?.dictation ?? {};
       await api.setSettings({ record: { dictation: { ...d, key } } });
@@ -269,8 +278,9 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
     if (step === 'try') pressedHere.current = false;
   }, [step]);
 
-  const keyName = t(onb.dictation.key === 'either_option' ? 'dictation.key.either_alt' : 'dictation.key.right_alt');
-  const keyCaps = [onb.dictation.key === 'either_option' ? 'Alt' : t('dictation.key.right_alt')];
+  const dk = normDictationKey(onb.dictation.key);
+  const keyName = t(DICTATION_KEY_LOCALE[dk]);
+  const keyCaps = [dk === 'either_option' ? 'Alt' : keyName];
   const mode = ['auto', 'tap', 'hold'].includes(onb.dictation.mode) ? onb.dictation.mode : 'auto';
   const micBlocked = !!mic?.supported && (!mic.device || mic.access === 'denied');
 
@@ -368,13 +378,13 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
     <div className="wl-rows">
       <Row icon="text-cursor" first title={t('welcome.key.title')} detail={t(`welcome.gesture.${mode}`)} testid="welcome-key">
         {/* the key, chosen here (the Mac's ChoicePopup on this step) */}
-        <Popup label={t('welcome.key.title')} value={onb.dictation.key === 'either_option' ? 'either_option' : 'right_option'}
-          choices={[['right_option', t('dictation.key.right_alt')], ['either_option', t('dictation.key.either_alt')]]}
-          hints={[undefined, t('welcome.key.either_hint')]} onChange={setKey} />
+        <Popup label={t('welcome.key.title')} value={dk}
+          choices={DICTATION_KEYS.map((k) => [k, t(DICTATION_KEY_LOCALE[k])] as [string, string])}
+          hints={[undefined, t('welcome.key.fn_hint'), undefined, t('welcome.key.either_hint')]} onChange={setKey} />
       </Row>
       {/* the check: a row of its own (the Mac's "Fn key in macOS" row), its status at the trailing edge */}
       <div className={`wl-rowwrap${keyDown ? ' down' : ''}`} data-testid="welcome-press">
-        <Row icon="keyboard" title={t('welcome.key.try')} detail={t('welcome.key.press', { key: keyName })}>
+        <Row icon="keyboard" title={t('welcome.key.try')} detail={t('welcome.key.press', { key: keyInText(keyName, i18n().lang).trimEnd() })}>
           {heard ? <State tone="good" text={t('welcome.key.heard')} /> : <State tone="wait" text={t('welcome.key.waiting')} />}
         </Row>
       </div>
@@ -508,7 +518,7 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
   };
 
   const hint = listening && !tried
-    ? t(mode === 'hold' ? 'welcome.try.listening.hold' : 'welcome.try.listening', { key: keyName })
+    ? t(mode === 'hold' ? 'welcome.try.listening.hold' : 'welcome.try.listening', { key: keyInText(keyName, i18n().lang) })
     : t(mode === 'hold' ? 'welcome.try.how.hold' : 'welcome.try.how');
   const tryIt = (
     <div className="wl-rows">
@@ -544,7 +554,7 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
           {tried && (
             <div className="wl-checks">
               <span className="wl-works"><OkMark size={15} />{t('welcome.try.works')}</span>
-              <span className="dim wl-sub">{sent ? t('welcome.try.sent') : t('welcome.try.send_next', { key: keyName })}</span>
+              <span className="dim wl-sub">{sent ? t('welcome.try.sent') : t('welcome.try.send_next', { key: keyInText(keyName, i18n().lang).trimEnd() })}</span>
             </div>
           )}
         </div>

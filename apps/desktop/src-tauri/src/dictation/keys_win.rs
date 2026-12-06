@@ -1,32 +1,50 @@
 //! The dictation key on Windows (TODO.md §Dictation, Windows): a low-level keyboard hook (`WH_KEYBOARD_LL`) on a
-//! thread of its own with a message loop, read like the Mac's DictationKeys reads its event tap. The key is right
-//! Alt (`VK_RMENU`) used alone, or either Alt (`record.dictation.key`, `DICTATION_KEY`). What the hook sees goes to the trigger (trigger.rs) as events stamped with their own
-//! time (the hook's `time`, ms since boot), never the time we got round to them.
+//! thread of its own with a message loop, plus a hidden `HWND_MESSAGE` Raw Input HID listener on the same thread for
+//! keyboards whose Fn / Globe key reaches Windows via HID (`0x000C:0x029D` Consumer AC Next Keyboard Layout Select, or
+//! Apple TopCase `0x00FF/0xFF00/0xFF01:0x0003`). The key is right Ctrl (`VK_RCONTROL`, default), Fn (`vk::FN`), right
+//! Alt (`VK_RMENU`), or either Alt (`record.dictation.key`, `DICTATION_KEY`). What the hook sees goes to the trigger
+//! (trigger.rs) as events stamped with their own time (the hook's `time`, ms since boot), never the time we got round
+//! to them.
 //!
 //! * AltGr layouts send a fake left Ctrl (scan code 0x21D) before right Alt: ignored, so AltGr+key stays a shortcut.
 //! * Alt pressed and let go alone opens the menu bar of the app in front, and the caret leaves the field the words are
-//!   for. When the dictation key was used alone its release is swallowed and sent again behind the menu mask key (VK
-//!   0xE8, unassigned — AutoHotkey's `#MenuMaskKey`), so the app sees "Alt + something" and keeps its menu shut. That
-//!   is every key the setting names (trigger.rs `AltAlone`): with "either Alt", the left one too.
+//!   for. When an Alt dictation key was used alone its release is swallowed and sent again behind the menu mask key (VK
+//!   0xE8, unassigned — AutoHotkey's `#MenuMaskKey`), so the app sees "Alt + something" and keeps its menu shut. Right
+//!   Ctrl and Fn don't open menu bars and are never masked.
 //! * Our own injected input (the mask, Ctrl+V, Return) is marked with `INJECT_TAG` and never read back.
 //! * Every other key is reported, never eaten: the trigger reads Esc, Shift and Ctrl inside a take. Esc alone is
 //!   reported and kept from the app in front while a dictation listens (`ESC_DICTATION`) or in a voice note's first
 //!   seconds (`ESC_TAKEN`).
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::core::PCWSTR;
+use windows::Win32::Devices::HumanInterfaceDevice::{
+    HidP_GetButtonCaps, HidP_GetCaps, HidP_GetUsagesEx, HidP_Input, HidP_MaxUsageListLength,
+    HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_STATUS_BUFFER_TOO_SMALL, HIDP_STATUS_SUCCESS,
+    PHIDP_PREPARSED_DATA, USAGE_AND_PAGE,
+};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL, VK_RMENU,
 };
+use windows::Win32::UI::Input::{
+    GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices,
+    HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER, RIDEV_DEVNOTIFY,
+    RIDEV_INPUTSINK, RIDI_DEVICEINFO, RIDI_PREPARSEDDATA, RID_DEVICE_INFO, RID_INPUT, RIM_TYPEHID,
+};
 
-use super::trigger::{AltAlone, Key};
+use super::trigger::{vk, AltAlone, Key};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+    SetWindowsHookExW, TranslateMessage, GIDC_ARRIVAL, GIDC_REMOVAL, HWND_MESSAGE,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
 };
 
 /// dwExtraInfo of every key Blurt sends itself
@@ -34,7 +52,7 @@ pub const INJECT_TAG: usize = 0x424C_5254; // "BLRT"
 /// dwExtraInfo of every key Blurt on the phone presses (crates/blurt-remote, Windows backend): never the dictation trigger's,
 /// as the Mac's own key listener leaves RemoteInput's events alone — a key from the phone isn't one "joined" into push-to-talk
 const PHONE_TAG: usize = 0x4252_4D54; // "BRMT"
-const VK_MASK: u16 = 0xE8;
+pub(super) const VK_MASK: u16 = 0xE8;
 const ALTGR_FAKE_CTRL_SCAN: u32 = 0x21D;
 
 /// One key down or up as the hook saw it: the sided virtual-key code and the hook's tick (ms since boot). The trigger
@@ -53,8 +71,43 @@ struct Hook {
 static HOOK: OnceLock<Hook> = OnceLock::new();
 /// a dictation key is down and nothing else was pressed with it (its release is then masked)
 static ALONE: std::sync::Mutex<AltAlone> = std::sync::Mutex::new(AltAlone { alone: None, held: [false; 2] });
-/// The dictation key is either Alt (record.dictation.key), not right Alt only: the left one is then masked too.
-pub static EITHER_ALT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The configured dictation key (`Key::to_u8`): decides which Alt keys (if any) are menu-masked.
+pub static DICTATION_KEY: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(Key::RightCtrl.to_u8());
+/// Which input sources currently report Fn down (bit 0 = WH_KEYBOARD_LL SC163, bit 1 = Raw Input HID).
+const FN_SRC_HOOK: u8 = 1 << 0;
+const FN_SRC_HID: u8 = 1 << 1;
+static FN_SOURCES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Known HID (UsagePage, Usage) pairs for a physical Fn / Globe key.
+const HID_FN_USAGES: &[(u16, u16)] = &[
+    (0x000C, 0x029D), // Consumer Control: AC Next Keyboard Layout Select (Globe / Fn)
+    (0x00FF, 0x0003), // Apple Vendor Top Case: Keyboard Fn
+    (0xFF00, 0x0003), // Apple Vendor Page: Keyboard Fn
+    (0xFF01, 0x0003), // Apple Vendor Keyboard: Fn
+];
+
+fn emit_fn_state(src: u8, down: bool, tick_ms: u32) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let prev = if down {
+        FN_SOURCES.fetch_or(src, SeqCst)
+    } else {
+        FN_SOURCES.fetch_and(!src, SeqCst)
+    };
+    let next = if down { prev | src } else { prev & !src };
+    if (prev != 0) != (next != 0) {
+        let is_down = next != 0;
+        let key = Key::from_u8(DICTATION_KEY.load(SeqCst));
+        let _ = ALONE.lock().map(|mut a| a.key(key, vk::FN, is_down));
+        if let Some(h) = HOOK.get() {
+            let _ = h.tx.send(KeyEvent {
+                code: vk::FN,
+                down: is_down,
+                tick_ms,
+            });
+        }
+    }
+}
 /// Esc is Blurt's (a voice note's first seconds, voice.rs): it is reported but never reaches the app in front
 pub static ESC_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Esc is Blurt's while a dictation listens (the Mac's Esc hotkey, held from the start to the stop): it cancels the
@@ -140,8 +193,11 @@ const VK_LMENU_CODE: u32 = 0xA4;
 const VK_RMENU_CODE: u32 = 0xA5;
 
 /// The key is down now, as the system says (GetAsyncKeyState; VK_CONTROL 0x11 / VK_SHIFT 0x10 for either side).
-pub fn held(vk: i32) -> bool {
-    unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+pub fn held(vk_code: i32) -> bool {
+    if vk_code as u32 == vk::FN {
+        return FN_SOURCES.load(std::sync::atomic::Ordering::SeqCst) != 0;
+    }
+    unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk_code) as u16 & 0x8000) != 0 }
 }
 
 fn cancel_esc_now() -> bool {
@@ -171,6 +227,7 @@ pub fn start(tx: Sender<KeyEvent>) -> Result<(), String> {
                     return;
                 }
             }
+            let _raw_hwnd = start_hid_fn_listener();
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -315,7 +372,14 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     // Still let Alt reach OS state (so Alt+Tab works if Tab follows), just don't forward to dictation!
                     return CallNextHookEx(None, code, wparam, lparam);
                 }
-                let key = if EITHER_ALT.load(SeqCst) { Key::EitherAlt } else { Key::RightAlt };
+                // Some Windows keyboards (e.g. ThinkPad/Surface/BootCamp remaps) emit Fn as unmapped VK 0xFF with
+                // scanCode 0x63 (SC163). Translate only that scan code to our synthetic vk::FN so unrelated OEM 0xFF
+                // keys (brightness/media) never masquerade as Fn.
+                if k.vkCode == 0xFF && k.scanCode == 0x63 {
+                    emit_fn_state(FN_SRC_HOOK, down, k.time);
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
+                let key = Key::from_u8(DICTATION_KEY.load(SeqCst));
                 let lone_release = ALONE.lock().map(|mut a| a.key(key, k.vkCode, down)).unwrap_or(false);
                 if let Some(h) = HOOK.get() {
                     let _ = h.tx.send(KeyEvent {
@@ -341,6 +405,332 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
+}
+
+// ------------------------------------------------------------------ Raw Input HID Fn / Globe listener
+
+#[derive(Clone, Copy)]
+struct FnTarget {
+    report_id: u8,
+    usage_page: u16,
+    usage: u16,
+    down: bool,
+}
+
+struct HidDeviceSpec {
+    /// Aligned buffer holding the device's HID preparsed data (`PHIDP_PREPARSED_DATA`).
+    preparsed: Vec<u64>,
+    targets: Vec<FnTarget>,
+    max_usages: usize,
+}
+
+#[derive(Default)]
+struct HidState {
+    devices: HashMap<isize, HidDeviceSpec>,
+    registered_tlcs: HashSet<(u16, u16)>,
+}
+
+thread_local! {
+    static HID_STATE: RefCell<HidState> = RefCell::new(HidState::default());
+}
+
+unsafe fn start_hid_fn_listener() -> Option<HWND> {
+    let class_name: Vec<u16> = "BlurtDictationRawInput\0".encode_utf16().collect();
+    let hmod = GetModuleHandleW(PCWSTR::null()).ok()?;
+    let hinst = HINSTANCE(hmod.0);
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(raw_wnd_proc),
+        hInstance: hinst,
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    let _ = RegisterClassW(&wc);
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        PCWSTR(class_name.as_ptr()),
+        PCWSTR::null(),
+        WINDOW_STYLE(0),
+        0,
+        0,
+        0,
+        0,
+        Some(HWND_MESSAGE),
+        None,
+        Some(hinst),
+        None,
+    )
+    .ok()?;
+    // Register standard Consumer Control (Globe/Fn 0x0C:0x029D) and common Apple vendor TLCs up front, plus scan any
+    // connected HID devices whose input button caps advertise a known Fn/Globe usage.
+    register_tlc(hwnd, 0x000C, 0x0001);
+    register_tlc(hwnd, 0x00FF, 0x0003);
+    register_tlc(hwnd, 0x00FF, 0x0001);
+    register_tlc(hwnd, 0xFF00, 0x0001);
+    register_tlc(hwnd, 0xFF01, 0x0001);
+    scan_hid_devices(hwnd);
+    Some(hwnd)
+}
+
+unsafe fn register_tlc(hwnd: HWND, usage_page: u16, usage: u16) {
+    let already = HID_STATE.with(|s| s.borrow().registered_tlcs.contains(&(usage_page, usage)));
+    if already {
+        return;
+    }
+    let rid = [RAWINPUTDEVICE {
+        usUsagePage: usage_page,
+        usUsage: usage,
+        dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
+        hwndTarget: hwnd,
+    }];
+    if RegisterRawInputDevices(&rid, std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok() {
+        HID_STATE.with(|s| {
+            s.borrow_mut().registered_tlcs.insert((usage_page, usage));
+        });
+    }
+}
+
+unsafe fn inspect_hid_device(hdevice: HANDLE) -> Option<HidDeviceSpec> {
+    let mut size: u32 = 0;
+    if GetRawInputDeviceInfoW(Some(hdevice), RIDI_PREPARSEDDATA, None, &mut size) == u32::MAX || size == 0 {
+        return None;
+    }
+    let mut preparsed = vec![0u64; (size as usize).div_ceil(8)];
+    if GetRawInputDeviceInfoW(
+        Some(hdevice),
+        RIDI_PREPARSEDDATA,
+        Some(preparsed.as_mut_ptr().cast()),
+        &mut size,
+    ) == u32::MAX
+    {
+        return None;
+    }
+    let ppd = PHIDP_PREPARSED_DATA(preparsed.as_ptr() as isize);
+    let mut caps = HIDP_CAPS::default();
+    if HidP_GetCaps(ppd, &mut caps) != HIDP_STATUS_SUCCESS || caps.NumberInputButtonCaps == 0 {
+        return None;
+    }
+    let mut cap_len = caps.NumberInputButtonCaps;
+    let mut bcaps = vec![HIDP_BUTTON_CAPS::default(); cap_len as usize];
+    if HidP_GetButtonCaps(HidP_Input, bcaps.as_mut_ptr(), &mut cap_len, ppd) != HIDP_STATUS_SUCCESS {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for cap in &bcaps[..cap_len as usize] {
+        for &(page, usage) in HID_FN_USAGES {
+            if cap.UsagePage != page {
+                continue;
+            }
+            let hit = if cap.IsRange {
+                let r = cap.Anonymous.Range;
+                usage >= r.UsageMin && usage <= r.UsageMax
+            } else {
+                cap.Anonymous.NotRange.Usage == usage
+            };
+            if hit && !targets.iter().any(|t: &FnTarget| t.report_id == cap.ReportID && t.usage_page == page && t.usage == usage) {
+                targets.push(FnTarget {
+                    report_id: cap.ReportID,
+                    usage_page: page,
+                    usage,
+                    down: false,
+                });
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Some(HidDeviceSpec {
+            preparsed: Vec::new(),
+            targets,
+            max_usages: 32,
+        });
+    }
+    let max_usages = (HidP_MaxUsageListLength(HidP_Input, None, ppd) as usize).clamp(32, 4096);
+    Some(HidDeviceSpec { preparsed, targets, max_usages })
+}
+
+unsafe fn scan_hid_devices(hwnd: HWND) {
+    let mut count: u32 = 0;
+    let item_size = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
+    if GetRawInputDeviceList(None, &mut count, item_size) == u32::MAX || count == 0 {
+        return;
+    }
+    let mut list = vec![RAWINPUTDEVICELIST::default(); count as usize];
+    let n = GetRawInputDeviceList(Some(list.as_mut_ptr()), &mut count, item_size);
+    if n == u32::MAX {
+        return;
+    }
+    let debug = std::env::var_os("BLURT_DEBUG_KEYS").is_some();
+    for dev in &list[..n as usize] {
+        if dev.dwType != RIM_TYPEHID {
+            continue;
+        }
+        let key_id = dev.hDevice.0 as isize;
+        if HID_STATE.with(|s| s.borrow().devices.contains_key(&key_id)) {
+            continue;
+        }
+        let mut info = RID_DEVICE_INFO {
+            cbSize: std::mem::size_of::<RID_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        let mut info_size = info.cbSize;
+        if GetRawInputDeviceInfoW(
+            Some(dev.hDevice),
+            RIDI_DEVICEINFO,
+            Some((&mut info as *mut RID_DEVICE_INFO).cast()),
+            &mut info_size,
+        ) == u32::MAX
+            || info.dwType != RIM_TYPEHID
+        {
+            continue;
+        }
+        let Some(spec) = inspect_hid_device(dev.hDevice) else {
+            continue;
+        };
+        if !spec.targets.is_empty() {
+            let hid = info.Anonymous.hid;
+            if debug {
+                eprintln!(
+                    "dictation: hid fn device vid={:#06x} pid={:#06x} tlc=({:#06x},{:#06x}) targets={}",
+                    hid.dwVendorId,
+                    hid.dwProductId,
+                    hid.usUsagePage,
+                    hid.usUsage,
+                    spec.targets.len()
+                );
+            }
+            register_tlc(hwnd, hid.usUsagePage, hid.usUsage);
+        }
+        HID_STATE.with(|s| {
+            s.borrow_mut().devices.entry(key_id).or_insert(spec);
+        });
+    }
+}
+
+unsafe extern "system" fn raw_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_INPUT => {
+            handle_raw_input(HRAWINPUT(lparam.0 as _));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_INPUT_DEVICE_CHANGE => {
+            let hdev = lparam.0;
+            if wparam.0 as u32 == GIDC_REMOVAL {
+                let any_down = HID_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.devices.remove(&hdev);
+                    st.devices.values().any(|d| d.targets.iter().any(|t| t.down))
+                });
+                emit_fn_state(
+                    FN_SRC_HID,
+                    any_down,
+                    windows::Win32::System::SystemInformation::GetTickCount(),
+                );
+            } else if wparam.0 as u32 == GIDC_ARRIVAL {
+                scan_hid_devices(hwnd);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn handle_raw_input(hraw: HRAWINPUT) {
+    let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let mut size: u32 = 0;
+    if GetRawInputData(hraw, RID_INPUT, None, &mut size, header_size) == u32::MAX || size < header_size {
+        return;
+    }
+    let mut words = vec![0u64; (size as usize).div_ceil(8)];
+    let got = GetRawInputData(hraw, RID_INPUT, Some(words.as_mut_ptr().cast()), &mut size, header_size);
+    if got == u32::MAX || got < header_size {
+        return;
+    }
+    let raw = &*(words.as_ptr() as *const RAWINPUT);
+    if raw.header.dwType != RIM_TYPEHID.0 {
+        return;
+    }
+    let hdev = raw.header.hDevice;
+    let key_id = hdev.0 as isize;
+    let hid = &raw.data.hid;
+    let rep_len = hid.dwSizeHid as usize;
+    let rep_count = hid.dwCount as usize;
+    if rep_len == 0 || rep_count == 0 {
+        return;
+    }
+    let base = words.as_ptr() as *const u8;
+    let data_ptr = hid.bRawData.as_ptr();
+    let offset = data_ptr as usize - base as usize;
+    let total = match rep_len.checked_mul(rep_count).and_then(|n| offset.checked_add(n)) {
+        Some(end) if end <= got as usize => rep_len * rep_count,
+        _ => return,
+    };
+    let reports = std::slice::from_raw_parts(data_ptr, total);
+
+    let transitions: Vec<bool> = HID_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if !st.devices.contains_key(&key_id) {
+            let spec = inspect_hid_device(hdev).unwrap_or(HidDeviceSpec {
+                preparsed: Vec::new(),
+                targets: Vec::new(),
+                max_usages: 32,
+            });
+            st.devices.insert(key_id, spec);
+        }
+        let others_down = st
+            .devices
+            .iter()
+            .any(|(&id, d)| id != key_id && d.targets.iter().any(|t| t.down));
+        let Some(spec) = st.devices.get_mut(&key_id) else {
+            return Vec::new();
+        };
+        if spec.targets.is_empty() {
+            return Vec::new();
+        }
+        let mut prev_any = others_down || spec.targets.iter().any(|t| t.down);
+        let mut out = Vec::new();
+        let ppd = PHIDP_PREPARSED_DATA(spec.preparsed.as_ptr() as isize);
+        let mut usages = vec![USAGE_AND_PAGE::default(); spec.max_usages.max(32)];
+        for report in reports.chunks_exact(rep_len) {
+            let rep_id = report[0];
+            if !spec.targets.iter().any(|t| t.report_id == 0 || t.report_id == rep_id) {
+                continue;
+            }
+            let mut len = usages.len() as u32;
+            let mut status = HidP_GetUsagesEx(HidP_Input, None, usages.as_mut_ptr(), &mut len, ppd, report);
+            if status == HIDP_STATUS_BUFFER_TOO_SMALL && (len as usize) > usages.len() && (len as usize) <= 4096 {
+                usages.resize(len as usize, USAGE_AND_PAGE::default());
+                status = HidP_GetUsagesEx(HidP_Input, None, usages.as_mut_ptr(), &mut len, ppd, report);
+            }
+            if status != HIDP_STATUS_SUCCESS {
+                continue;
+            }
+            let active = &usages[..(len as usize).min(usages.len())];
+            let mut changed = false;
+            for t in &mut spec.targets {
+                if t.report_id != 0 && t.report_id != rep_id {
+                    continue;
+                }
+                let now_down = active.iter().any(|u| u.UsagePage == t.usage_page && u.Usage == t.usage);
+                if now_down != t.down {
+                    t.down = now_down;
+                    changed = true;
+                }
+            }
+            if changed {
+                let now_any = others_down || spec.targets.iter().any(|t| t.down);
+                if now_any != prev_any {
+                    prev_any = now_any;
+                    out.push(now_any);
+                }
+            }
+        }
+        out
+    });
+    if !transitions.is_empty() {
+        let tick = windows::Win32::System::SystemInformation::GetTickCount();
+        for down in transitions {
+            emit_fn_state(FN_SRC_HID, down, tick);
+        }
+    }
 }
 
 /// Send (vk, key_up, extended) presses, tagged so the hook skips them.

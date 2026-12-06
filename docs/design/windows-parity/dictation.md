@@ -29,7 +29,7 @@
 
 | # | Mac | Windows 之前 | 处理 | 结果 |
 |---|-----|-------------|------|------|
-| 1 | 键：Fn / 右 Option / 任一 Option | 右 Alt / 任一 Alt，只在启动时读 | 保留不同：Windows 读不到 Fn，键是右 Alt / 任一 Alt（同一个配置值 `right_option` / `either_option`）。对齐：设置改了立刻生效（`prefs.rs`，配置文件变了就重读；Mac 的 `reloadIfChanged`），正在听的那段键变了就当键抬起结束（`keyChangeEndsTake`），方式变了等这段结束再换 | 已做 |
+| 1 | 键：Fn / 右 Option / 任一 Option | 右 Alt / 任一 Alt，只在启动时读 | 2026-12-06 改默认键为右 Ctrl（`right_ctrl`），并新增 Fn 选项（`fn`），保留右 Alt（`right_option`）/ 任一 Alt（`either_option`）。右 Ctrl 不触发菜单栏，也不与原位翻译的按住 Alt 对比原文冲突；听写时若听写键为右 Ctrl，翻译切换改由左 Ctrl 响应。Windows 的 Fn 监听覆盖 Raw Input HID（标准 Consumer `0x000C:0x029D` 地球/Fn 键与 Apple TopCase `0x00FF/0xFF00/0xFF01:0x0003`）及 `WH_KEYBOARD_LL` 的 `vk=0xFF, scanCode=0x63`（SC163），Linux evdev 映射 `KEY_FN`（464）；其余把 Fn 留在键盘固件内的 PC 键盘无法上报给系统。设置热更新（`prefs.rs`）与切键收尾（`keyChangeEndsTake`）同 Mac | 已做 |
 | 2 | 方式：自动 / 按一下 / 按住 | 有 | 对齐（同上，热更新） | 已做 |
 | 3 | 按两下发送（`double_tap_send`），只在刚输入过一段、且还是那个 App 时按回车（DictationSendRule，60 s） | 写死开；任何时候都按回车 | 对齐 | 已做 |
 | 4 | Esc 取消正在听的一段，听的时候 Esc 不传给前台 App（系统热键） | 取消，但 Esc 也传给了 App | 对齐：听的时候钩子吞掉 Esc（`keys_win::ESC_DICTATION`），停了就还给 App | 已做 |
@@ -264,3 +264,9 @@ dogfood 的发现在 `promo/cases/dogfood-win-2026-11-02/dictation/`（修复前
 - **终端上下文隔离与 TUI 净化**：`context.rs` 移植 `sanitize_context`（清理 ANSI 转义、制表符/方块/盲文框线、零宽字符）与 `terminal_tail(6000, 500)`；`insert_win.rs`（UIA `MoveEndpointByUnit(-6000)`）和 `insert_linux.rs`（`ROLE_TERMINAL` 读末尾 6000 字）避免超大终端整屏读取；终端屏幕内容仅存 `Context.screen`（只当 `keep_audio` 开启时记入 `history.jsonl` 调试，从不送入 ASR 或润色）。
 - **遥测与 `dictation_lab.py` 兼容**：`history.jsonl` 对齐写入 `pieces[]`、`windows[]` 数组（修复 `dictation_lab.py stats` 对整数 `windows` 崩溃，并在 `dictation_lab.py` 同步加防御检查）、`asr_req`（仅 `keep_audio` 开启）、`polish_path`、`cloud_error`、`terms_applied`、`repaired`、`unspoken`、`structure_ms`、`cloud`；`history::retry` 同样补写这些字段。
 - **缓存与内存修复**：`cloud.rs` 内存缓存凭据（写入/删除失效）；`history.rs` 按文件 `(path, len, mtime)` 缓存条目列表；`engine.rs` 与 `voice.rs` 写完 WAV / 切完最后一片后立刻释放 `audio` 缓冲，并在 `drop_take` / `recognition_failed` 清理 `LOOPED`；`capture/snap.rs` 取消选区时清空 `STILL` 位图；`server.rs` 新增 `stop_all()`（退出清理 `POLISH` / `ASR` / `SCREEN_OCR`）及 Windows 低内存监听（`CreateMemoryResourceNotification`）。
+
+## 2026-12-06 默认听写键改为右 Ctrl，新增 Fn 键选项
+
+- **默认键改为右 Ctrl（`right_ctrl`，`VK_RCONTROL` / `0xA3`）**：右 Alt 在 Windows 上会与菜单栏焦点及原位翻译的按住 Alt 对比原文产生冲突。现默认键改为右 Ctrl，选项顺序为「右 Ctrl / Fn / 右 Alt / 任一 Alt」；仅当听写键为右 Alt 或任一 Alt 时才做菜单栏掩码（`AltAlone`、`DICTATION_KEY`）。
+- **听写中翻译切换协调**：当听写键为右 Ctrl 时，`trigger.rs` 先判听写键再判翻译键，听写中由**左 Ctrl**（`B_LCTRL`）负责切换翻译（包括按住右 Ctrl 说话时双击左 Ctrl 不中断、不误判），且设置说明与岛上提示相应写明「左 Ctrl」。
+- **新增 Fn 选项（`fn`，内部码 `vk::FN = 0x1_00FF`）**：`keys_win.rs` 在已有的 `dictation-keys` 消息循环线程上挂一个隐藏的 `HWND_MESSAGE` 窗口，注册 Raw Input（`RIDEV_INPUTSINK | RIDEV_DEVNOTIFY`），通过 `HidP_GetButtonCaps` / `HidP_GetUsagesEx` 按 Report ID 精确识别支持向系统上报 Fn/Globe 的键盘（Consumer `0x000C:0x029D` 与 Apple TopCase `0x00FF/0xFF00/0xFF01:0x0003`），并在 `WH_KEYBOARD_LL` 捕获 `vk=0xFF, scanCode=0x63`（SC163），两路以位掩码去重；`keys_linux.rs` 映射 evdev `KEY_FN`（464）。UI 中选择 Fn 时注明部分键盘不会将 Fn 键发送给系统。

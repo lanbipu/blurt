@@ -26,7 +26,7 @@ The Mac app does the most. Blurt also runs on Windows, Linux, iPhone, iPad and A
 | **Record** | `⌥R` | Talk while you use your product. Your agent turns the recording into items, each with a screenshot, the spot marked on it, steps to reproduce and the related code. Review them, then hand them to your agent or send a teammate a `.zip`. |
 | **Remote Control** | | Use your phone as the computer's trackpad, keyboard and microphone, and see its screen. One computer can control another too. [More below](#remote-control). |
 
-Keys shown are the Mac's. On Windows, ⌥ is Alt+Shift and dictation is Right Alt; on Linux you pick the dictation key the first time. Every
+Keys shown are the Mac's. On Windows, ⌥ is Alt+Shift and dictation is Right Ctrl; on Linux you pick the dictation key the first time. Every
 shortcut can be changed in Settings.
 
 ## Install

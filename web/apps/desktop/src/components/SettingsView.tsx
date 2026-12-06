@@ -18,6 +18,7 @@ import {
 import { CAPS, landing, owner, paneShown, rowShown, type Capability, type Off } from '../capabilities';
 import type { Place } from '../places';
 import { setCapability, useOff } from './useCapabilities';
+import { normDictationKey } from '../dictation';
 import { Group, Line, Page, Popup, requestFlash, Row, S, Switch, TextLink, Toggle, lang, setPlatform } from '../settings/kit';
 import { Menu, type MenuAt, type MenuEntry } from './Menu';
 import { ProjectGlyph } from './glyphs';
@@ -139,7 +140,7 @@ export function SettingsView({ status: given, onToast, onLang, onWelcome, onBack
 
   // titles that name a hotkey ("Alt+Shift+T translates into"): the user's key, else the action's name
   const hk = useCallback((a: string) => s?.hotkeys.find((r) => r.action === a && r.spec !== 'off')?.label ?? '', [s]);
-  // the dictation key's name, for Dictation's line in General ("Press Right Alt and speak…")
+  // the dictation key's name, for Dictation's line in General ("Press Right Ctrl and speak…")
   const dictKeyName = dictationKeyName(status, s?.config);
   useEffect(() => {
     setArguments((k): Record<string, string> | undefined => {
@@ -248,7 +249,7 @@ export function SettingsView({ status: given, onToast, onLang, onWelcome, onBack
       </nav>
       {searching ? (
         <SearchResults query={query} groups={groups} stops={stops} sel={sel} setSel={setSel} open={open} clear={() => setQuery('')} setQuery={setQuery} hotkeys={s.hotkeys}
-          counts={counts} dictKey={portal ? portalKey || S('dictation.key.portal.unset') : S(`dictation.key.${s.config.record?.dictation?.key === 'either_option' ? 'either_option' : 'right_option'}`)} />
+          counts={counts} dictKey={portal ? portalKey || S('dictation.key.portal.unset') : S(`dictation.key.${normDictationKey(s.config.record?.dictation?.key)}`)} />
       ) : cur === 'general' ? (
         <GeneralPane status={status} cfg={cfg} save={save} onToast={onToast} onLang={onLang} onWelcome={onWelcome} checkUpdates={checkUpdates} off={off} shown={shown} />
       ) : cur === 'cards' ? (
@@ -302,7 +303,7 @@ function SearchResults({ query, groups, stops, sel, setSel, open, clear, setQuer
   hotkeys: HotkeyRow[];
   /** each pane's hits, as the sidebar shows them: the lead's total is their sum, so the three never disagree */
   counts: Map<PaneId, number>;
-  /** the dictation key's name ("Right Alt"): the Dictation › Shortcut hit shows it, as the Mac shows Fn */
+  /** the dictation key's name ("Right Ctrl"): the Dictation › Shortcut hit shows it, as the Mac shows Fn */
   dictKey: string;
 }) {
   const [more, setMore] = useState<Set<string>>(new Set());
@@ -400,11 +401,11 @@ function SearchResults({ query, groups, stops, sel, setSel, open, clear, setQuer
 
 // ------------------------------------------------------------------ General
 
-/** The dictation key's short name as Settings and Home write it ("Right Alt"; GNOME's own shortcut when it bound one). */
+/** The dictation key's short name as Settings and Home write it ("Right Ctrl"; GNOME's own shortcut when it bound one). */
 export function dictationKeyName(status: AppStatus, cfg: Record<string, any> | undefined): string {
   const { portalKey } = builds(status);
   if (portalKey !== null) return portalKey || S('dictation.key.portal.unset');
-  return S(`dictation.key.${cfg?.record?.dictation?.key === 'either_option' ? 'either_option' : 'right_option'}`);
+  return S(`dictation.key.${normDictationKey(cfg?.record?.dictation?.key)}`);
 }
 
 /** A capability's glyph (the sidebar's, Home's, the Welcome's). */
@@ -732,7 +733,7 @@ function ShortcutsPane({ s, status, reload, goDictation, off }: { s: Settings; s
     await reload();
   };
   const d = s.config.record?.dictation ?? {};
-  const dkey = d.key === 'either_option' ? 'either_option' : 'right_option';
+  const dkey = normDictationKey(d.key);
   const win = status.platform === 'win';
   const { dictation, screenText, portalKey } = builds(status);
   return (

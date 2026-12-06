@@ -208,7 +208,7 @@ impl Prefs {
         let tap = s("modifier_tap").and_then(ModifierTap::from_config).unwrap_or(super::trigger::DictationTrigger::SHIPPED_MODIFIER_TAP);
         Prefs {
             enabled: b("enabled", true),
-            key: s("key").and_then(Key::from_config).unwrap_or(Key::RightAlt),
+            key: s("key").and_then(Key::from_config).unwrap_or_default(),
             mode: s("mode").and_then(Mode::from_config).unwrap_or(Mode::Auto),
             cancel_key: s("cancel_key").and_then(CancelKey::from_config).unwrap_or_default(),
             double_tap_send: b("double_tap_send", true),
@@ -327,7 +327,10 @@ mod tests {
         // "Don't keep": no history, and so no recording kept with it
         let off = Prefs::from_json(&json!({"retention_days": 0, "keep_audio": true}));
         assert!(!off.keep_history && !off.keep_audio);
-        assert_eq!((p.key, p.mode, p.cancel_key), (Key::RightAlt, Mode::Auto, CancelKey::Esc));
+        assert_eq!((p.key, p.mode, p.cancel_key), (Key::RightCtrl, Mode::Auto, CancelKey::Esc));
+        assert_eq!(Prefs::from_json(&json!({"key": "fn"})).key, Key::Fn);
+        assert_eq!(Prefs::from_json(&json!({"key": "right_option"})).key, Key::RightAlt);
+        assert_eq!(Prefs::from_json(&json!({"key": "right_ctrl"})).key, Key::RightCtrl);
         assert_eq!(p.mic, None);
         assert_eq!(p.styles.base(Some("WeChat.exe")), Style::Light);
     }

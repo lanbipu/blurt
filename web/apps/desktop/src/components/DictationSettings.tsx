@@ -13,7 +13,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, builds, listen, type AgentSetupState, type AgentSetupStep, type AppStatus, type AsrModel, type CloudSummary, type CuratedOption, type DictationHistory, type VoiceprintEvent, type VoiceprintStatus } from '../api';
 import { plural, t } from '../i18n';
-import { wouldPrune } from '../dictation';
+import { DICTATION_KEYS, normDictationKey, wouldPrune, type DictationKeyId } from '../dictation';
 import { nextScreenTextTranslate } from '../screentext';
 import { Icon } from '@blurt/icons';
 import { Group, lang, Line, Page, Popup, Row, S, Switch, TextLink, Toggle } from '../settings/kit';
@@ -101,17 +101,18 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
   goTranslate: () => void;
   /** a capture action's key as the Shortcuts page shows it ("Alt+Shift+V"); "" when it is off */
   keyOf?: (action: string) => string;
-  /** Linux without /dev/input: the one GNOME shortcut that dictates ("" before it is bound); null: right / either Alt */
+  /** Linux without /dev/input: the one GNOME shortcut that dictates ("" before it is bound); null: right Ctrl / Fn / Alt */
   portalKey?: string | null;
 }) {
   const d = cfg.record?.dictation ?? {};
   const pair = useAutoPair(cfg.lang);
   const set = (patch: Record<string, unknown>) => save({ record: { dictation: { ...d, ...patch } } });
   // record.dictation.* as dictation/prefs.rs reads it (the Mac's keys; the engine reloads them when the file changes)
-  const key = d.key === 'either_option' ? 'either_option' : 'right_option';
+  const key = normDictationKey(d.key);
   const portal = portalKey !== null;
-  // the key as a sentence names it ("the right Alt key", or GNOME's "Menu")
+  // the key as a sentence names it ("the right Ctrl key", "the Fn key", or GNOME's "Menu")
   const keyInline = portal ? S('dictation.key.portal.inline', portalKey || S('dictation.key.portal.unset')) : S(`dictation.key.${key}.inline`);
+  const keyDetail = key === 'either_option' ? S('dictation.settings.either_hint') : key === 'fn' ? S('dictation.settings.fn_hint') : undefined;
   const keyCap = portalKey || S('dictation.key.portal.unset');
   const mode: string = ['auto', 'tap', 'hold'].includes(d.mode) ? d.mode : 'auto';
   const styles: Record<string, any> = d.styles ?? {};
@@ -198,9 +199,13 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
                 <span className="st-key static"><KeyCaps label={keyCap} /></span>
               </Row>
             ) : (
-              <Row id="dictation.key" detail={key === 'either_option' ? S('dictation.settings.either_hint') : undefined}>
-                <Popup label={S('dictation.settings.key')} value={key} choices={[['right_option', S('dictation.key.right_option')], ['either_option', S('dictation.key.either_option')]]}
-                  onChange={(v) => set({ key: v })} />
+              <Row id="dictation.key" detail={keyDetail}>
+                <Popup label={S('dictation.settings.key')} value={key}
+                  choices={DICTATION_KEYS.map((k) => [k, S(`dictation.key.${k}`)] as [DictationKeyId, string])}
+                  onChange={(v) => {
+                    window.dispatchEvent(new CustomEvent('blurt:dictation-key', { detail: v }));
+                    set({ key: v });
+                  }} />
               </Row>
             )}
             <Row id="dictation.mode" detail={S(`dictation.mode.${mode}.detail`, keyInline)} help={modeHelp}>
@@ -216,7 +221,7 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
             <Row id="dictation.double_tap" detail={S('dictation.settings.double_tap.key', keyInline)} help={S('dictation.settings.double_tap.help')}>
               <Switch on={doubleTap} label={S('dictation.settings.double_tap')} set={(v) => set({ double_tap_send: v ? undefined : false })} />
             </Row>
-            {!portal && <Row id="dictation.modifier_tap">
+            {!portal && <Row id="dictation.modifier_tap" detail={key === 'right_ctrl' ? S('dictation.settings.modifier_tap.left_ctrl') : undefined}>
               <Popup label={S('dictation.settings.modifier_tap')} value={tap} choices={[['double', S('dictation.mode.modifier.double')], ['single', S('dictation.mode.modifier.single')]]}
                 onChange={(v) => set({ modifier_tap: v === 'double' ? undefined : v, modifier_tap_shift: undefined, modifier_tap_command: undefined })} />
             </Row>}
@@ -300,7 +305,7 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
 
       <Group id="dictation.translation">
         <div className={`st-set ${on ? '' : 'off'}`} inert={!on}>
-          <Row id="dictation.translate" detail={autoNote(normTarget(d.translate_target), pair)}>
+          <Row id="dictation.translate" detail={autoNote(normTarget(d.translate_target), pair) ?? (key === 'right_ctrl' ? S('dictation.translate.settings.detail.left_ctrl') : undefined)}>
             <Popup label={S('dictation.translate.settings.title')} value={normTarget(d.translate_target)} wide dividers={[1]} choices={targetChoices(pair)}
               onChange={(v) => set({ translate_target: v === 'auto' ? undefined : v })} />
           </Row>

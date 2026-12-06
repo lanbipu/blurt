@@ -3,6 +3,38 @@
 import type { DictationEntry } from './api';
 import { i18n } from './i18n';
 
+export type DictationKeyId = 'right_ctrl' | 'fn' | 'right_option' | 'either_option';
+
+/** All dictation key choices on Windows / Linux, default first (trigger.rs Key::ALL). */
+export const DICTATION_KEYS: readonly DictationKeyId[] = ['right_ctrl', 'fn', 'right_option', 'either_option'];
+
+/** Normalise `record.dictation.key` from config.json to its canonical choice id (default: right_ctrl). */
+export function normDictationKey(v: unknown): DictationKeyId {
+  switch (v) {
+    case 'right_ctrl':
+    case 'right_control':
+      return 'right_ctrl';
+    case 'fn':
+      return 'fn';
+    case 'right_option':
+    case 'right_alt':
+      return 'right_option';
+    case 'either_option':
+    case 'either_alt':
+      return 'either_option';
+    default:
+      return 'right_ctrl';
+  }
+}
+
+/** `en.json` / `zh-Hans.json` key name for a DictationKeyId. */
+export const DICTATION_KEY_LOCALE: Record<DictationKeyId, string> = {
+  right_ctrl: 'dictation.key.right_ctrl',
+  fn: 'dictation.key.fn',
+  right_option: 'dictation.key.right_alt',
+  either_option: 'dictation.key.either_alt',
+};
+
 /** The text as it stands: the user's correction when there is one, else what was typed. */
 export const finalText = (e: DictationEntry) => e.corrected ?? e.text;
 

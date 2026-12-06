@@ -489,14 +489,18 @@ pub(crate) fn cloud_check(app: &AppHandle, preset: &str, key: &str, base_url: Op
     .ok_or_else(|| "no answer".into())
 }
 
-/// The dictation key seen by Blurt's own window (App.tsx): "AltRight" / "AltLeft" (engine.rs `forward_key`).
+/// The dictation key seen by Blurt's own window (App.tsx): "ControlRight" / "Fn" / "AltRight" / "AltLeft", or "Other"
+/// when another key or click joins a forwarded press (engine.rs `forward_key`).
 #[tauri::command]
 pub fn dictation_key_forward(code: String, down: bool) {
     #[cfg(dict)]
     {
         let vk = match code.as_str() {
-            "AltRight" => 0xA5,
-            "AltLeft" => 0xA4,
+            "ControlRight" => super::trigger::vk::RCONTROL,
+            "Fn" => super::trigger::vk::FN,
+            "AltRight" => super::trigger::vk::RMENU,
+            "AltLeft" => super::trigger::vk::LMENU,
+            "Other" => 0,
             _ => return,
         };
         super::engine::forward_key(vk, down);

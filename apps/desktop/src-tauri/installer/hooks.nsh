@@ -46,8 +46,8 @@ LangString BlurtFolderText 1033 "Blurt goes in this folder, for your account onl
 LangString BlurtFolderText 2052 "Blurt 会装在这个文件夹里，只给当前账户用。"
 LangString BlurtFinishTitle 1033 "Blurt is installed"
 LangString BlurtFinishTitle 2052 "Blurt 已装好"
-LangString BlurtFinishText 1033 "It runs from the top of the screen and the notification area. Right Alt starts dictation."
-LangString BlurtFinishText 2052 "它在屏幕顶部和任务栏通知区域里运行。按右 Alt 开始听写。"
+LangString BlurtFinishText 1033 "It runs from the top of the screen and the notification area. Right Ctrl starts dictation."
+LangString BlurtFinishText 2052 "它在屏幕顶部和任务栏通知区域里运行。按右 Ctrl 开始听写。"
 LangString BlurtRunText 1033 "Open Blurt"
 LangString BlurtRunText 2052 "打开 Blurt"
 

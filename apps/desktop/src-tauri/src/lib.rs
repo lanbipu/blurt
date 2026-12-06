@@ -292,8 +292,8 @@ fn app_status(app: AppHandle, state: tauri::State<'_, AppState>) -> Value {
         "features": {"dictation": cfg!(dict), "screen_text": cfg!(any(windows, target_os = "linux"))},
         // the dictation key the GlobalShortcuts portal bound (Linux without /dev/input), else null
         "dictation_key": hotkeys::dictate_label(),
-        // where the dictation key comes from: "hook" (Windows: right / either Alt), "evdev" (Linux, the input group:
-        // the same choice), "portal" (Linux otherwise: one shortcut, set in GNOME's dialog)
+        // where the dictation key comes from: "hook" (Windows: right Ctrl / Fn / right or either Alt), "evdev" (Linux,
+        // the input group: the same choice), "portal" (Linux otherwise: one shortcut, set in GNOME's dialog)
         "dictation_keys": dictation_keys(),
         // test hook (smoke screenshots): open on this view — inbox | items | project:<id> | settings | …
         "start_view": std::env::var("BLURT_START_VIEW").ok(),

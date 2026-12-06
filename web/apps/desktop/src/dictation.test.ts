@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DictationEntry } from './api';
-import { appName, byDay, CANCELLED_REASON, changes, exception, failedNotCancelled, marked, matches, onHome, preview, stats, units, wouldPrune } from './dictation';
+import { appName, byDay, CANCELLED_REASON, changes, DICTATION_KEYS, exception, failedNotCancelled, marked, matches, normDictationKey, onHome, preview, stats, units, wouldPrune } from './dictation';
 import EN from './locales/en.json';
 import ZH from './locales/zh-Hans.json';
 import { checkCatalogs } from '@blurt/i18n';
@@ -93,5 +93,20 @@ describe('wouldPrune', () => {
     // Don't keep: a take waiting for Retry still gets a day
     const retry = e({ id: 'r', t: ago(0.5), text: '', reason: 'asr_failed:timeout', audio_path: '/x.wav' });
     expect(wouldPrune([retry], 0, now)).toBe(0);
+  });
+});
+
+describe('dictation key normalisation', () => {
+  it('defaults to right_ctrl and recognises fn and Alt choices', () => {
+    expect(DICTATION_KEYS).toEqual(['right_ctrl', 'fn', 'right_option', 'either_option']);
+    expect(normDictationKey(undefined)).toBe('right_ctrl');
+    expect(normDictationKey('')).toBe('right_ctrl');
+    expect(normDictationKey('right_ctrl')).toBe('right_ctrl');
+    expect(normDictationKey('right_control')).toBe('right_ctrl');
+    expect(normDictationKey('fn')).toBe('fn');
+    expect(normDictationKey('right_option')).toBe('right_option');
+    expect(normDictationKey('right_alt')).toBe('right_option');
+    expect(normDictationKey('either_option')).toBe('either_option');
+    expect(normDictationKey('either_alt')).toBe('either_option');
   });
 });

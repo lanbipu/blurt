@@ -1,7 +1,8 @@
 //! Dictation's trigger (docs/design/dictation.md §Trigger), ported from the Mac's
 //! `skills/blurt/recorder/macos/Sources/BlurtCore/DictationTrigger.swift` (its tests, `DictationTriggerTests.swift`, are
-//! ported below). A modifier key alone — right Alt (the default here: Windows has no Fn) or either Alt — which a
-//! registered hotkey can't be, read from a low-level keyboard hook (key down / up) and a mouse hook (button down). This
+//! ported below). A modifier key alone — right Ctrl (the default on Windows/Linux), Fn (on keyboards that send it to
+//! the OS), right Alt, or either Alt — which a
+//! registered hotkey can't be, read from a low-level keyboard hook (key down / up), Raw Input HID (Fn) and a mouse hook (button down). This
 //! is the pure part: events with timestamps in, start / stop / cancel out. No Win32, no timers — the caller asks for a
 //! tick at `deadline` (hold's 250 ms, auto's 300 ms) — so every sequence is unit-testable.
 //!
@@ -61,7 +62,7 @@
 //! right Alt is never "alone" there. The Windows-only trait of a lone Alt tap (it focuses the menu bar of a Win32 app) is
 //! the hook layer's to mask, as is the Start menu for the Win key.
 
-/// Windows virtual-key codes the trigger knows (the sided ones WH_KEYBOARD_LL reports).
+/// Windows virtual-key codes the trigger knows (the sided ones WH_KEYBOARD_LL reports, plus our synthetic Fn code).
 pub mod vk {
     pub const ESCAPE: u32 = 0x1B;
     pub const LWIN: u32 = 0x5B;
@@ -72,6 +73,9 @@ pub mod vk {
     pub const RCONTROL: u32 = 0xA3;
     pub const LMENU: u32 = 0xA4;
     pub const RMENU: u32 = 0xA5;
+    /// Synthetic key code for Fn / Globe (Windows Raw Input HID 0x0C/0x029D or Apple TopCase 0x00FF/0x0003,
+    /// WH_KEYBOARD_LL vk=0xFF scanCode=0x63, or Linux evdev KEY_FN 464). Outside Win32's 0..=0xFF range.
+    pub const FN: u32 = 0x1_00FF;
 }
 
 // The modifiers held, one bit per physical key (the Mac's flags: device bits for the sides, device-independent masks
@@ -84,9 +88,12 @@ const B_LWIN: u32 = 1 << 4;
 const B_RWIN: u32 = 1 << 5;
 const B_LALT: u32 = 1 << 6;
 const B_RALT: u32 = 1 << 7;
+const B_FN: u32 = 1 << 8;
 const M_SHIFT: u32 = B_LSHIFT | B_RSHIFT;
 const M_CTRL: u32 = B_LCTRL | B_RCTRL;
 const M_WIN: u32 = B_LWIN | B_RWIN;
+const M_ALT: u32 = B_LALT | B_RALT;
+const M_ALL: u32 = M_SHIFT | M_CTRL | M_WIN | M_ALT | B_FN;
 
 fn mod_bit(code: u32) -> Option<u32> {
     match code {
@@ -98,6 +105,7 @@ fn mod_bit(code: u32) -> Option<u32> {
         vk::RWIN => Some(B_RWIN),
         vk::LMENU => Some(B_LALT),
         vk::RMENU => Some(B_RALT),
+        vk::FN => Some(B_FN),
         _ => None,
     }
 }
@@ -105,8 +113,12 @@ fn mod_bit(code: u32) -> Option<u32> {
 /// The dictation key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Key {
-    /// right Alt (the default: Windows keyboards have no Fn the system reports)
+    /// right Ctrl (the default on Windows / Linux)
     #[default]
+    RightCtrl,
+    /// Fn / Globe (on keyboards whose Fn key reaches the OS)
+    Fn,
+    /// right Alt
     RightAlt,
     /// either Alt — left or right, whichever is tapped alone
     EitherAlt,
@@ -114,13 +126,14 @@ pub enum Key {
 
 impl Key {
     /// Pickers list the default first.
-    pub const ALL: [Key; 2] = [Key::RightAlt, Key::EitherAlt];
+    pub const ALL: [Key; 4] = [Key::RightCtrl, Key::Fn, Key::RightAlt, Key::EitherAlt];
 
-    /// `record.dictation.key`, in the Mac's words so one settings file reads the same on both: `right_option`,
-    /// `either_option` (`right_alt` / `either_alt` too). `fn`, the Mac's default, is right Alt here.
+    /// `record.dictation.key`: `right_ctrl` (default), `fn`, `right_option` (`right_alt`), `either_option` (`either_alt`).
     pub fn from_config(s: &str) -> Option<Key> {
         match s {
-            "right_option" | "right_alt" | "fn" => Some(Key::RightAlt),
+            "right_ctrl" | "right_control" => Some(Key::RightCtrl),
+            "fn" => Some(Key::Fn),
+            "right_option" | "right_alt" => Some(Key::RightAlt),
             "either_option" | "either_alt" => Some(Key::EitherAlt),
             _ => None,
         }
@@ -128,14 +141,37 @@ impl Key {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Key::RightCtrl => "right_ctrl",
+            Key::Fn => "fn",
             Key::RightAlt => "right_option",
             Key::EitherAlt => "either_option",
         }
     }
 
-    /// VK_RMENU; VK_LMENU and VK_RMENU
+    /// Compact atomic encoding for the hook layer (`keys_win` / `keys_linux`).
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Key::RightCtrl => 0,
+            Key::Fn => 1,
+            Key::RightAlt => 2,
+            Key::EitherAlt => 3,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Key {
+        match v {
+            1 => Key::Fn,
+            2 => Key::RightAlt,
+            3 => Key::EitherAlt,
+            _ => Key::RightCtrl,
+        }
+    }
+
+    /// Virtual-key codes belonging to this dictation key.
     pub fn codes(self) -> &'static [u32] {
         match self {
+            Key::RightCtrl => &[vk::RCONTROL],
+            Key::Fn => &[vk::FN],
             Key::RightAlt => &[vk::RMENU],
             Key::EitherAlt => &[vk::LMENU, vk::RMENU],
         }
@@ -146,21 +182,15 @@ impl Key {
         mod_bit(code).unwrap_or(0)
     }
 
-    /// Other modifiers that make a press of `code` "not alone": Ctrl, Shift, Win and the other Alt.
+    /// Other modifiers that make a press of `code` "not alone": every tracked modifier except `code` itself.
     fn other_mods(code: u32) -> u32 {
-        let common = M_CTRL | M_SHIFT | M_WIN;
-        if code == vk::LMENU {
-            common | B_RALT
-        } else {
-            common | B_LALT
-        }
+        M_ALL & !Self::down_mask(code)
     }
 }
 
 /// Which Alt releases the hook layer hides from the app in front. An Alt pressed and let go alone puts a Windows app into
 /// its menu bar (and some Linux apps), which takes the caret out of the field the dictation is for — so the release of a
-/// dictation key used alone is masked. Every key the setting names counts: with "either Alt", the left one too (it was
-/// the right one only, so a left-Alt tap started the take and sent the app into its menu).
+/// dictation Alt key used alone is masked. Right Ctrl and Fn don't open menu bars and are never masked.
 #[derive(Default)]
 pub struct AltAlone {
     /// the dictation Alt that is down with nothing else pressed since, if any
@@ -169,9 +199,20 @@ pub struct AltAlone {
 }
 
 impl AltAlone {
-    /// One key down or up as the hook saw it. True when it is the release of a dictation key that was used alone: the
-    /// app must not see it bare.
+    /// One key down or up as the hook saw it. True when it is the release of a dictation Alt key that was used alone:
+    /// the app must not see it bare.
     pub fn key(&mut self, key: Key, code: u32, down: bool) -> bool {
+        if !matches!(key, Key::RightAlt | Key::EitherAlt) {
+            if !down {
+                if code == vk::LMENU {
+                    self.held[0] = false;
+                } else if code == vk::RMENU {
+                    self.held[1] = false;
+                }
+            }
+            self.alone = None;
+            return false;
+        }
         let side = (code == vk::RMENU) as usize;
         if !key.codes().contains(&code) {
             if down {
@@ -619,15 +660,6 @@ impl DictationTrigger {
 
     /// A modifier changed: the Mac's flagsChanged.
     fn flags_changed(&mut self, code: u32, t: f64) -> Vec<Output> {
-        if code == vk::LSHIFT || code == vk::RSHIFT {
-            return self.shift_changed(self.held & M_SHIFT != 0, t);
-        }
-        if (code == vk::LCONTROL || code == vk::RCONTROL)
-            && self.active
-            && (self.state == State::Holding || self.state == State::Idle)
-        {
-            return self.command_changed(self.held & M_CTRL != 0, t);
-        }
         if self.key.codes().contains(&code) {
             // either Alt: the other side going down or up while one is held is another key, not this one
             if let State::Down { code: held, .. } = self.state {
@@ -643,6 +675,18 @@ impl DictationTrigger {
             } else {
                 self.key_up(t)
             };
+        }
+        if code == vk::LSHIFT || code == vk::RSHIFT {
+            return self.shift_changed(self.held & M_SHIFT != 0, t);
+        }
+        // When Right Ctrl is the dictation key, Left Ctrl alone toggles Translate (so holding Right Ctrl in
+        // push-to-talk doesn't mask Left Ctrl's release).
+        let ctrl_mask = if self.key == Key::RightCtrl { B_LCTRL } else { M_CTRL };
+        if (code == vk::LCONTROL || code == vk::RCONTROL)
+            && self.active
+            && (self.state == State::Holding || self.state == State::Idle)
+        {
+            return self.command_changed(self.held & ctrl_mask != 0, t);
         }
         self.other_input(t)
     }
@@ -1062,6 +1106,7 @@ impl DictationTrigger {
                         "rctrl" => vk::RCONTROL,
                         "win" => vk::LWIN,
                         "rwin" => vk::RWIN,
+                        "fn" => vk::FN,
                         _ => continue,
                     };
                     out.push(Event::Key {
@@ -1133,6 +1178,9 @@ mod tests {
     fn auto(script: &str) -> Vec<Output> {
         run_with(script, Key::RightAlt, Mode::Auto)
     }
+    fn ralt_auto() -> DictationTrigger {
+        DictationTrigger::new(Key::RightAlt, Mode::Auto)
+    }
 
     // MARK: tap mode
 
@@ -1195,6 +1243,20 @@ mod tests {
         // and the next lone tap counts again
         assert!(!a.key(Key::EitherAlt, l, true));
         assert!(a.key(Key::EitherAlt, l, false));
+        // right Ctrl and Fn never mask Alt or themselves (only Alt opens a menu bar)
+        for key in [Key::RightCtrl, Key::Fn] {
+            let mut a = AltAlone::default();
+            for c in [l, r, vk::RCONTROL, vk::FN] {
+                assert!(!a.key(key, c, true));
+                assert!(!a.key(key, c, false));
+            }
+        }
+        // Fn joining an Alt dictation key clears alone, like any other non-Alt key
+        let mut a = AltAlone::default();
+        assert!(!a.key(Key::RightAlt, r, true));
+        assert!(!a.key(Key::RightAlt, vk::FN, true));
+        assert!(!a.key(Key::RightAlt, vk::FN, false));
+        assert!(!a.key(Key::RightAlt, r, false));
     }
 
     #[test]
@@ -1245,29 +1307,80 @@ mod tests {
         ); // left Alt held
     }
 
-    // MARK: the default: right Alt, auto
+    // MARK: the default: right Ctrl, auto
 
     #[test]
-    fn default_is_right_alt_auto() {
-        assert_eq!(DictationTrigger::default().key, Key::RightAlt);
+    fn default_is_right_ctrl_auto() {
+        assert_eq!(DictationTrigger::default().key, Key::RightCtrl);
         assert_eq!(DictationTrigger::default().mode, Mode::Auto);
-        assert_eq!(Key::ALL[0], Key::RightAlt); // the default first in every picker
+        assert_eq!(Key::ALL, [Key::RightCtrl, Key::Fn, Key::RightAlt, Key::EitherAlt]); // the default first in every picker
         assert_eq!(Mode::ALL[0], Mode::Auto);
+        assert_eq!(Key::from_config("right_ctrl"), Some(Key::RightCtrl));
+        assert_eq!(Key::from_config("right_control"), Some(Key::RightCtrl));
+        assert_eq!(Key::from_config("fn"), Some(Key::Fn));
         assert_eq!(Key::from_config("either_option"), Some(Key::EitherAlt));
         assert_eq!(Key::from_config("right_option"), Some(Key::RightAlt)); // an explicit choice stays
-        assert_eq!(Key::from_config("fn"), Some(Key::RightAlt)); // the Mac's default: no Fn here
-        assert_eq!(
-            Key::from_config(Key::EitherAlt.as_str()),
-            Some(Key::EitherAlt)
-        );
+        for k in Key::ALL {
+            assert_eq!(Key::from_config(k.as_str()), Some(k));
+            assert_eq!(Key::from_u8(k.to_u8()), k);
+        }
         assert_eq!(Mode::from_config("hold"), Some(Mode::Hold));
+    }
+
+    #[test]
+    fn right_ctrl_starts_stops_sends_and_leaves_left_ctrl_for_translate() {
+        // default trigger is Right Ctrl + Auto
+        let mut t = DictationTrigger::default();
+        t.modifier_tap_command = ModifierTap::Double;
+        // tap Right Ctrl starts hands-free; Left Ctrl alone when idle does nothing
+        assert_eq!(t.run("ctrl-down@0 ctrl-up@80"), []);
+        assert_eq!(t.run("rctrl-down@1000 rctrl-up@1080"), [Arm, Start]);
+        // while dictating: Left Ctrl double-tap toggles Translate; Right Ctrl stops (never triggers Translate)
+        assert_eq!(t.run("ctrl-down@2000 ctrl-up@2060 ctrl-down@2150 ctrl-up@2210"), [Translate]);
+        assert!(t.active());
+        assert_eq!(t.run("rctrl-down@3000 rctrl-up@3080"), [Stop]);
+        assert!(!t.active());
+        // double-tap Right Ctrl right after stop sends
+        assert_eq!(t.run("rctrl-down@3200 rctrl-up@3270"), [Send]);
+        // Right Ctrl + C is a shortcut, never starts dictation
+        assert_eq!(t.run("rctrl-down@5000 key:67@5040 rctrl-up@5090"), [Arm]);
+        assert!(!t.active());
+        // Left Ctrl held + Right Ctrl: not alone
+        assert_eq!(t.run("ctrl-down@6000 rctrl-down@6020 rctrl-up@6080 ctrl-up@6100"), []);
+        // push-to-talk with Right Ctrl: holding Right Ctrl and double-tapping Left Ctrl toggles Translate without cancelling
+        let mut h = DictationTrigger::default();
+        h.modifier_tap_command = ModifierTap::Double;
+        assert_eq!(h.run("rctrl-down@0 tick@300"), [Arm, Start]);
+        assert!(h.push_to_talk());
+        assert_eq!(h.run("ctrl-down@600 ctrl-up@660 ctrl-down@750 ctrl-up@810"), [Translate]);
+        assert!(h.active());
+        assert_eq!(h.run("rctrl-up@1500"), [Stop]);
+        assert!(!h.active());
+        // single-tap Left Ctrl translate during Right Ctrl push-to-talk
+        let mut hs = DictationTrigger::default();
+        assert_eq!(hs.run("rctrl-down@0 tick@300 ctrl-down@600 ctrl-up@660 rctrl-up@1500"), [Arm, Start, Translate, Stop]);
+    }
+
+    #[test]
+    fn fn_key_starts_stops_holds_and_ignores_chords() {
+        let mut t = DictationTrigger::new(Key::Fn, Mode::Auto);
+        assert_eq!(t.run("fn-down@0 fn-up@90"), [Arm, Start]);
+        // both Left and Right Ctrl toggle Translate when Fn is the dictation key
+        assert_eq!(t.run("ctrl-down@500 ctrl-up@560 rctrl-down@800 rctrl-up@860"), [Translate, Translate]);
+        assert_eq!(t.run("fn-down@1500 fn-up@1580"), [Stop]);
+        assert_eq!(t.run("fn-down@1700 fn-up@1770"), [Send]);
+        // Fn + key (e.g. Fn + arrow) is a shortcut, not dictation
+        assert_eq!(t.run("fn-down@3000 key:37@3040 fn-up@3090"), [Arm]);
+        assert!(!t.active());
+        // hold push-to-talk
+        assert_eq!(t.run("fn-down@4000 tick@4310 fn-up@5000"), [Arm, Start, Stop]);
     }
 
     // MARK: auto mode (tap = hands-free, hold = push-to-talk)
 
     #[test]
     fn auto_tap_is_hands_free() {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("ralt-down@0"), [Arm]);
         assert_eq!(t.deadline(), Some(0.3)); // asks for a tick at the hold threshold
         assert_eq!(t.run("ralt-up@120"), [Start]);
@@ -1281,7 +1394,7 @@ mod tests {
 
     #[test]
     fn auto_hold_is_push_to_talk() {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("ralt-down@0 tick@300"), [Arm, Start]);
         assert!(t.push_to_talk());
         assert_eq!(t.run("ralt-up@2500"), [Stop]);
@@ -1381,7 +1494,7 @@ mod tests {
 
     #[test]
     fn reset_ends_push_to_talk() {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("ralt-down@0 tick@300"), [Arm, Start]);
         t.reset(false, false); // the app ended it (time limit)
         assert!(!t.push_to_talk());
@@ -1581,7 +1694,7 @@ mod tests {
 
     #[test]
     fn double_tap_while_dictating_stops_then_sends() {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("ralt-down@0 ralt-up@100"), [Arm, Start]);
         // dictating… the first tap stops (the paste starts at once), the second sends — no mic for it
         assert_eq!(t.run("ralt-down@5000 ralt-up@5080"), [Stop]);
@@ -1688,7 +1801,7 @@ mod tests {
 
     #[test]
     fn double_tap_off() {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         t.double_tap = false;
         assert_eq!(
             t.run("ralt-down@0 ralt-up@90 ralt-down@210 ralt-up@290"),
@@ -1704,7 +1817,7 @@ mod tests {
 
     #[test]
     fn reset_forgets_the_first_tap() {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("ralt-down@0 ralt-up@90"), [Arm, Start]);
         t.reset(false, false); // the app ended it itself
         assert_eq!(t.run("ralt-down@200 ralt-up@280"), [Arm, Start]);
@@ -1714,7 +1827,7 @@ mod tests {
     fn refused_start_keeps_the_double_tap() {
         // the app couldn't start (a recording has the mic, the mic failed): the second tap still sends — Return needs
         // no mic (dict031)
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("ralt-down@0 ralt-up@90"), [Arm, Start]);
         t.reset(false, true);
         assert!(!t.active());
@@ -1727,7 +1840,7 @@ mod tests {
         assert_eq!(DictationTrigger::window(0.4), 0.4);
         assert_eq!(DictationTrigger::window(0.15), 0.3); // never under 0.3 s
         assert_eq!(DictationTrigger::window(5.0), 0.5); // never over 0.5 s
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         t.double_tap_window = 0.3;
         assert_eq!(
             t.run("ralt-down@0 ralt-up@90 ralt-down@420 ralt-up@500"),
@@ -1741,7 +1854,7 @@ mod tests {
     fn tap_while_pending_starts_the_next_take() {
         // dogfood: stop, then a tap 650 ms later (past the double-tap window) to say the next thought - it starts a
         // new take at once (the app pastes in order), instead of being swallowed while the last one is still typed
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("ralt-down@0 ralt-up@80"), [Arm, Start]);
         assert_eq!(t.run("ralt-down@10000 ralt-up@10070"), [Stop]);
         t.pending = true; // the app: transcribing
@@ -1750,7 +1863,7 @@ mod tests {
         assert_eq!(t.run("ralt-up@10800"), [Start]);
         assert!(t.active());
         // held instead: push-to-talk, also while pending
-        let mut h = DictationTrigger::default();
+        let mut h = ralt_auto();
         h.pending = true;
         assert_eq!(
             h.run("ralt-down@0 tick@310 ralt-up@2000"),
@@ -1765,7 +1878,7 @@ mod tests {
     #[test]
     fn double_tap_after_stop_still_sends_while_pending() {
         // the stop tap, then a tap within the window: the double tap's second one - Return once the paste is in
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(
             t.run("ralt-down@0 ralt-up@90 ralt-down@42500 ralt-up@42580"),
             [Arm, Start, Stop]
@@ -1775,7 +1888,7 @@ mod tests {
         assert!(!t.active());
         // two quick taps while pending, outside the stop's window: a take starts and the second tap cancels it and
         // sends (the app queues Return after the paste)
-        let mut s = DictationTrigger::default();
+        let mut s = ralt_auto();
         assert_eq!(
             s.run("ralt-down@0 ralt-up@90 ralt-down@42500 ralt-up@42580"),
             [Arm, Start, Stop]
@@ -1791,7 +1904,7 @@ mod tests {
     #[test]
     fn third_tap_of_a_double_tap_is_a_bounce() {
         // dict019: the double tap's second press, then a third 120 ms later - the third never starts a take
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(
             t.run("ralt-down@0 ralt-up@90 ralt-down@42500 ralt-up@42580"),
             [Arm, Start, Stop]
@@ -1800,7 +1913,7 @@ mod tests {
         assert_eq!(t.run("ralt-down@43100 ralt-up@43180"), []);
         assert!(!t.active());
         // idle: tap, tap (send), tap -> nothing; a tap once the window has passed starts as usual
-        let mut i = DictationTrigger::default();
+        let mut i = ralt_auto();
         assert_eq!(
             i.run("ralt-down@0 ralt-up@80 ralt-down@200 ralt-up@280 ralt-down@400 ralt-up@480"),
             [Arm, Start, Cancel, Send]
@@ -1810,7 +1923,7 @@ mod tests {
 
     #[test]
     fn esc_cancels_the_take_on_its_way() {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(
             t.run("ralt-down@0 ralt-up@90 ralt-down@5000 ralt-up@5080"),
             [Arm, Start, Stop]
@@ -1820,7 +1933,7 @@ mod tests {
         assert_eq!(t.run("esc@5300"), [Cancel]);
         assert!(!t.active());
         // a dictation listening: Esc cancels that one, as before
-        let mut l = DictationTrigger::default();
+        let mut l = ralt_auto();
         l.pending = true;
         assert_eq!(
             l.run("ralt-down@0 ralt-up@90 esc@900"),
@@ -1831,7 +1944,7 @@ mod tests {
     #[test]
     fn tap_right_after_an_automatic_end_does_nothing() {
         // the 5-minute limit ended the take; the user's "stop" tap a moment later must not start a new one
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("ralt-down@0 ralt-up@90"), [Arm, Start]);
         t.ended_by_itself(300.0);
         assert!(!t.active());
@@ -1841,18 +1954,18 @@ mod tests {
         assert_eq!(t.run("ralt-down@302000 ralt-up@302080"), [Arm, Start]);
         // the late stop 3.5 s after the end, while the island still says the take ended, is a stop too (v0.9
         // dogfood: with a 2 s grace it started a new take under that line)
-        let mut e = DictationTrigger::default();
+        let mut e = ralt_auto();
         e.run("ralt-down@0 ralt-up@90");
         e.ended_by_itself(300.0);
         assert_eq!(DictationTrigger::LIMIT_GRACE, 4.0);
         assert_eq!(e.run("ralt-down@303500 ralt-up@303580"), []);
         // after the grace a tap starts again
-        let mut g = DictationTrigger::default();
+        let mut g = ralt_auto();
         g.run("ralt-down@0 ralt-up@90");
         g.ended_by_itself(300.0);
         assert_eq!(g.run("ralt-down@304500 ralt-up@304580"), [Arm, Start]);
         // a quick double tap right after the end still sends
-        let mut d = DictationTrigger::default();
+        let mut d = ralt_auto();
         d.run("ralt-down@0 ralt-up@90");
         d.ended_by_itself(300.0);
         assert_eq!(
@@ -1896,7 +2009,7 @@ mod tests {
         assert_eq!(held.run("ralt-up@1500"), []);
         assert_eq!(held.miss(), None);
         // auto mode uses both: never a miss
-        let mut a = DictationTrigger::default();
+        let mut a = ralt_auto();
         a.run("ralt-down@0 ralt-up@90 ralt-down@900 ralt-up@990");
         assert_eq!(a.miss(), None);
     }
@@ -1918,33 +2031,33 @@ mod tests {
     fn near_miss_double_tap_is_a_quick_stop() {
         // the second press 520 ms after the first release: outside the window, so the first tap's dictation stops —
         // but it was a near miss, and the app sends instead of "nothing heard" when nothing was
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(
             t.run("ralt-down@0 ralt-up@120 ralt-down@640 ralt-up@760"),
             [Arm, Start, Stop]
         );
         assert!(t.quick_stop());
         // a real stop seconds later is not
-        let mut s = DictationTrigger::default();
+        let mut s = ralt_auto();
         assert_eq!(
             s.run("ralt-down@0 ralt-up@120 ralt-down@3000 ralt-up@3080"),
             [Arm, Start, Stop]
         );
         assert!(!s.quick_stop());
         // nor one with a key between, nor a long stop press, nor with double tap off
-        let mut k = DictationTrigger::default();
+        let mut k = ralt_auto();
         assert_eq!(
             k.run("ralt-down@0 ralt-up@120 key:72@300 ralt-down@640 ralt-up@760"),
             [Arm, Start, Stop]
         );
         assert!(!k.quick_stop());
-        let mut l = DictationTrigger::default();
+        let mut l = ralt_auto();
         assert_eq!(
             l.run("ralt-down@0 ralt-up@120 ralt-down@640 ralt-up@1400"),
             [Arm, Start, Stop]
         );
         assert!(!l.quick_stop());
-        let mut o = DictationTrigger::default();
+        let mut o = ralt_auto();
         o.double_tap = false;
         assert_eq!(
             o.run("ralt-down@0 ralt-up@120 ralt-down@640 ralt-up@760"),
@@ -1983,7 +2096,7 @@ mod tests {
     /// Windows only: a held Shift auto-repeats its key-down; the repeats are not a second tap.
     #[test]
     fn a_held_modifier_repeating_is_not_a_double_tap() {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         t.modifier_tap_shift = ModifierTap::Double;
         assert_eq!(t.run("ralt-down@0 ralt-up@90 shift-down@1000 shift-down@1250 shift-down@1283 shift-up@1300"), [Arm, Start]);
         assert!(t.active());
@@ -1993,7 +2106,7 @@ mod tests {
     /// from the system's own state.
     #[test]
     fn sync_modifiers_clears_a_stuck_key() {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("win-down@0"), []); // … Win+L: the up never comes
         assert_eq!(t.run("ralt-down@5000 ralt-up@5080"), []); // Win "held": not alone
         t.sync_modifiers(&[]);
@@ -2017,7 +2130,7 @@ mod tests {
         assert_eq!(event_time_seconds(now - 0.2, now), now - 0.2);
         assert_eq!(event_time_seconds(12.0, now), now);
         // a double tap whose second press was handled 400 ms late still reads as one with the events' own times
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         t.handle(Event::Key {
             code: vk::RMENU,
             down: true,
@@ -2119,7 +2232,7 @@ mod tests {
 
     #[test]
     fn ctrl_in_push_to_talk_toggles_without_cancelling() {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("ralt-down@0 tick@300"), [Arm, Start]);
         assert_eq!(t.run("ctrl-down@800 ctrl-up@870"), [Translate]);
         assert!(t.active());
@@ -2137,7 +2250,7 @@ mod tests {
     #[test]
     fn shift_in_push_to_talk_toggles_without_cancelling() {
         // auto held past 300 ms: push-to-talk; a lone Shift while held is the toggle, and letting go still stops
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         assert_eq!(t.run("ralt-down@0 tick@300"), [Arm, Start]);
         assert!(t.push_to_talk());
         assert_eq!(t.run("shift-down@800 shift-up@870"), [Style]);
@@ -2273,7 +2386,7 @@ mod tests {
 
     /// a trigger with the default key/mode but modifier tap modes overridden
     fn mod_tap(script: &str, shift: ModifierTap, command: ModifierTap) -> Vec<Output> {
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         t.modifier_tap_shift = shift;
         t.modifier_tap_command = command;
         t.run(script)
@@ -2395,7 +2508,7 @@ mod tests {
     #[test]
     fn shipped_default_is_double_for_both_keys() {
         assert_eq!(DictationTrigger::SHIPPED_MODIFIER_TAP, ModifierTap::Double);
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         t.modifier_tap_shift = DictationTrigger::SHIPPED_MODIFIER_TAP;
         t.modifier_tap_command = DictationTrigger::SHIPPED_MODIFIER_TAP;
         assert_eq!(t.run("ralt-down@0 ralt-up@90"), [Arm, Start]);
@@ -2408,7 +2521,7 @@ mod tests {
     #[test]
     fn modifier_tap_per_key_override() {
         // Shift double, Ctrl single: each key keeps its own mode (the way back for a user who liked one tap)
-        let mut t = DictationTrigger::default();
+        let mut t = ralt_auto();
         t.modifier_tap_shift = ModifierTap::Double;
         t.modifier_tap_command = ModifierTap::Single;
         assert_eq!(t.run("ralt-down@0 ralt-up@90"), [Arm, Start]);

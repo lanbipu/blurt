@@ -18,7 +18,7 @@ import { api, inTauri, listen, type DictationEntry, type DictationHistory } from
 import * as D from '../dictation';
 import { i18n, plural, t } from '../i18n';
 import { isImeKey } from '../ime';
-import { inField, nextSelection } from '../util';
+import { inField, keyInText, nextSelection } from '../util';
 import { S } from '../settings/kit';
 import { FeedbackSheet } from './FeedbackSheet';
 import { EmptyState } from './EmptyState';
@@ -440,7 +440,7 @@ export function DictationView({ project, onShowItem, onSettings, onToast }: {
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  const keyName = cfg.record?.dictation?.key === 'either_option' ? t('dictation.key.either_alt') : t('dictation.key.right_alt');
+  const keyName = t(D.DICTATION_KEY_LOCALE[D.normDictationKey(cfg.record?.dictation?.key)]);
   const blocked = data ? (!data.enabled ? 'off' : data.ready === false ? 'no_model' : null) : null;
 
   // what stands in dictation's way, in one line: the fact, then the one way out (off: neutral, a ring; no model: the
@@ -573,7 +573,7 @@ export function DictationView({ project, onShowItem, onSettings, onToast }: {
       ) : !entries.length ? (
         // history set to "Don't keep" (issue #36): empty on purpose, and it says so
         <EmptyState testId="dictation-empty" title={t(data.retention_days === 0 ? 'dictation_page.empty.off_title' : 'dictation_page.empty.title')}
-          body={data.retention_days === 0 ? t('dictation_page.empty.off_body') : t('dictation_page.empty.body', { key: keyName })}>
+          body={data.retention_days === 0 ? t('dictation_page.empty.off_body') : t('dictation_page.empty.body', { key: keyInText(keyName, i18n().lang) })}>
           {/* the state, one shape per meaning (a filled dot: on; a ring: off; "!": needs a model), then its one way on */}
           {blocked ? (
             <div className="dict-empty-acts">
