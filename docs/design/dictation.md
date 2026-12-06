@@ -1726,7 +1726,10 @@ polish above — stays the default everywhere and never restructures. Which styl
   then the structuring call (~0.8 s), median 2.3 s from key-up to text, long takes 5–6 s. Now, in explicit Structured
   with a cloud model, windows polished after key-up skip their Light call and the structuring call does Light's job
   too (the cloud Light prompt's rules, then the structuring prompt's; the speaker's words, the app, the field and the
-  recent dictations go with it). Windows closed while talking still get Light then (out of sight). If the one call
+  recent dictations go with it). Windows closed while talking still get Light then (out of sight). When the single call
+  succeeds, its output is recorded in `polished` as well as `structured` (with `hasLight = false` so `⌥⇧L` makes a pure
+  Light version on demand rather than reusing raw text; `DictationEntryReport.ranPolish` also treats earlier
+  `cloud_structure_light` history rows where `model` was set while `polished` was `null` as polished). If the one call
   fails, the skipped Light runs on the text as before; the local fall-back runs Light then structure. Auto is
   unchanged (it may make no structure at all). Measured: 53 of the founder's Structured takes, same recognizer text,
   key-up time median 1.83 → 0.93 s, p90 4.29 → 2.36 s (through the real path with the guard: 0.91 s, no fall-backs);

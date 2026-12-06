@@ -215,6 +215,8 @@ final class DictationStream {
         var translation: DictationTranslateRecord?
         /// per-call cloud polish timings (numbers, booleans, service names only)
         var cloud: [DictationCloudTiming] = []
+        /// false when `lightInStructure` skipped window-level Light so `text` is still raw (reformat-last makes Light on demand)
+        var hasLight = true
         var empty: Bool { raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
@@ -1122,6 +1124,7 @@ final class DictationStream {
         if let ct = (s?["cloud_timing"] as? [String: Any]).flatMap(DictationCloudTiming.init(json:)) {
             r.cloud.append(ct)
         }
+        if light { r.hasLight = false }
         if light, s?["fell_back"] as? Bool != false {
             // the one call failed: the text whose Light was skipped still gets it, as without the shortcut
             let l = Dictation.polish(r.text, timeout: opt.polishTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab,
@@ -1130,14 +1133,22 @@ final class DictationStream {
             if let ct = (l?["cloud_timing"] as? [String: Any]).flatMap(DictationCloudTiming.init(json:)) {
                 r.cloud.append(ct)
             }
-            if let t = l?["text"] as? String, !t.isEmpty, l?["fell_back"] as? Bool != true {
+            if l?["reason"] as? String == "short" {
+                if r.reason == nil { r.reason = "short" }
+            } else if let t = l?["text"] as? String, !t.isEmpty, l?["fell_back"] as? Bool != true {
                 r.text = t
+                r.polished = (l?["polished"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? t
+                r.hasLight = true
                 if r.model == nil { r.model = l?["model"] as? String }
                 if l?["context"] as? Bool == true { r.contextUsed = true }
                 for term in (l?["terms"] as? [String] ?? []) where !r.terms.contains(term) { r.terms.append(term) }
                 r.repaired.append(contentsOf: l?["repaired"] as? [String] ?? [])
                 r.unspoken.append(contentsOf: l?["unspoken"] as? [String] ?? [])
                 r.polishPath = l?["cloud"] as? Bool == true ? "cloud_light" : (l?["model"] != nil ? "local" : "none")
+            } else {
+                r.fellBack = true
+                r.reason = (l?["reason"] as? String) ?? (s?["reason"] as? String) ?? "error"
+                if r.model == nil { r.model = (l?["model"] as? String) ?? (s?["model"] as? String) }
             }
         }
         let ms: Int
@@ -1149,12 +1160,18 @@ final class DictationStream {
         r.timing["structure_ms"] = ms
         r.timing["total_ms"] = Int((CACurrentMediaTime() - keyUp) * 1000)
         r.structureReason = s?["fell_back"] as? Bool == true ? (s?["reason"] as? String ?? "error") : nil
-        if let t = s?["text"] as? String, !t.isEmpty, s?["fell_back"] as? Bool != true {
+        if s?["reason"] as? String == "short" {
+            if light, r.reason == nil { r.reason = "short" }
+        } else if let t = s?["text"] as? String, !t.isEmpty, s?["fell_back"] as? Bool != true {
             r.structured = t
             let used = !onlyForLists || s?["list"] as? Bool == true
             if used {
                 // oneCall (`light == true`) skips window-level Light, so this single call IS the polish pass: propagate
-                // its model, terms, context, repaired/unspoken metadata so history doesn't log model: null.
+                // its polished text, model, terms, context, repaired/unspoken metadata so history doesn't log polished/model: null.
+                if light || r.polished == nil {
+                    r.polished = ((s?["polished"] as? String) ?? (s?["structured"] as? String)).flatMap { $0.isEmpty ? nil : $0 } ?? t
+                }
+                if light || wasParallel { r.fellBack = false; r.reason = nil }
                 if light || r.model == nil, let m = s?["model"] as? String { r.model = m }
                 if s?["context"] as? Bool == true { r.contextUsed = true }
                 for term in (s?["terms"] as? [String] ?? []) where !r.terms.contains(term) { r.terms.append(term) }

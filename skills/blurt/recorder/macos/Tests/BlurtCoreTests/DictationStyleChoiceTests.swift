@@ -49,11 +49,20 @@ final class DictationStyleChoiceTests: XCTestCase {
         XCTAssertEqual(DictationEntryReport.styleRan(entry(style: "auto", polished: "你好。", rendered: true)), .structured)
         XCTAssertEqual(DictationEntryReport.styleRan(entry(style: "structured", polished: "你好。")), .light)  // no pass
         XCTAssertEqual(DictationEntryReport.styleRan(entry(style: "structured", polished: "你好。", timing: ["structure_ms": 800])), .structured)
+        // historical cloud_structure_light entries where `model` was recorded while `polished` stayed nil
+        XCTAssertEqual(DictationEntryReport.styleRan(entry(style: "structured", polished: nil, model: "deepseek:deepseek-flash",
+                                                           timing: ["structure_ms": 291])), .structured)
         XCTAssertNil(DictationEntryReport.styleRan(entry(style: nil, polished: "你好。")))
     }
 
     func testWhatPolishDid() {
         XCTAssertEqual(DictationEntryReport.polish(entry(style: "light", polished: "你好。", model: "gemma4-e2b"), hasModel: true), .model("gemma4-e2b"))
+        XCTAssertEqual(DictationEntryReport.polish(entry(style: "structured", polished: nil, model: "deepseek:deepseek-flash",
+                                                         timing: ["structure_ms": 291]), hasModel: true),
+                       .model("deepseek:deepseek-flash"))
+        XCTAssertTrue(DictationEntryReport.ranPolish(entry(style: "structured", polished: nil, model: "deepseek:deepseek-flash")))
+        XCTAssertFalse(DictationEntryReport.ranPolish(entry(style: "structured", polished: nil, reason: "short")))
+        XCTAssertFalse(DictationEntryReport.ranPolish(entry(style: "light", polished: "x", fellBack: true, reason: "timeout", model: "g")))
         XCTAssertEqual(DictationEntryReport.polish(entry(style: "light", polished: "x", fellBack: true, reason: "timeout", model: "g"), hasModel: true), .fellBack("g"))
         XCTAssertEqual(DictationEntryReport.polish(entry(style: "light", polished: nil, reason: "short"), hasModel: true), .short)
         XCTAssertEqual(DictationEntryReport.polish(entry(style: "verbatim", polished: nil), hasModel: false), .off)

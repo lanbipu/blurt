@@ -190,7 +190,8 @@ extension Dictation {
         // light's text: what polish gave (a fall-back is the transcript, as typed); a take polish didn't run on gets it
         // on demand
         let lp = DictationLastPaste(id: id, bundle: bundle, app: AppNames.name(for: bundle, running: app), category: cat,
-                                    original: original, raw: r.raw, light: r.polished != nil || r.fellBack ? r.text : nil,
+                                    original: original, raw: r.raw,
+                                    light: (r.polished != nil && r.hasLight) || r.fellBack ? r.text : nil,
                                     typed: typed, currentVersion: "", field: field, location: location)
         lp.structured = r.structured
         lp.structuredTried = style.structures && (r.structured != nil || r.structureReason != nil)

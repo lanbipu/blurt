@@ -4019,7 +4019,7 @@ fn polish_full(
                 .or(out.reason.as_deref().filter(|r| out.fell_back && r.starts_with("cloud_")))
                 .map(|e| e.trim_start_matches("cloud_").to_string());
             out.model = v["model"].as_str().map(String::from);
-            out.polish_path = Some(if out.fell_back { "none" } else { path_name }.into());
+            out.polish_path = Some(if out.fell_back || out.reason.as_deref() == Some("short") { "none" } else { path_name }.into());
             out.terms_applied = str_vec(v, "terms");
             out.repaired = str_vec(v, "repaired");
             out.unspoken = str_vec(v, "unspoken");
@@ -4057,19 +4057,25 @@ fn polish_full(
                 if let Some(sv) = struct_ok {
                     apply_meta(&mut out, sv, "cloud_structure_light");
                     text = picked;
-                    out.polished = Some(text.clone());
+                    if out.reason.as_deref() != Some("short") {
+                        out.polished = Some(text.clone());
+                    }
                 }
             } else {
                 let light_healthy = light_res.as_ref().ok().filter(|v| v["fell_back"] != json!(true));
                 if let Some(lv) = light_healthy {
                     apply_meta(&mut out, lv, "cloud_light");
                     text = lv["text"].as_str().unwrap_or("").to_string();
-                    out.polished = Some(text.clone());
+                    if out.reason.as_deref() != Some("short") {
+                        out.polished = Some(text.clone());
+                    }
                 } else if let Some(sv) = struct_ok {
                     // Light failed or fell back; Structure succeeded with polished prose, so use it rather than raw.
                     apply_meta(&mut out, sv, "cloud_structure_light");
                     text = sv["text"].as_str().unwrap_or("").to_string();
-                    out.polished = Some(text.clone());
+                    if out.reason.as_deref() != Some("short") {
+                        out.polished = Some(text.clone());
+                    }
                 } else {
                     match light_res {
                         Ok(lv) => {
@@ -4098,7 +4104,7 @@ fn polish_full(
                     let (picked, list) = style.pick(raw, (!out.fell_back).then(|| v["text"].as_str()).flatten());
                     out.list = list;
                     text = picked;
-                    if !out.fell_back {
+                    if !out.fell_back && out.reason.as_deref() != Some("short") {
                         out.polished = Some(text.clone());
                     }
                 }
@@ -4120,7 +4126,7 @@ fn polish_full(
                     record_timing(&mut out.cloud_timings, &v, light_ms);
                     apply_meta(&mut out, &v, "cloud_light");
                     text = v["text"].as_str().unwrap_or("").to_string();
-                    if !out.fell_back {
+                    if !out.fell_back && out.reason.as_deref() != Some("short") {
                         out.polished = Some(text.clone());
                     }
                 }

@@ -38,8 +38,12 @@ export const DICTATION_KEY_LOCALE: Record<DictationKeyId, string> = {
 /** The text as it stands: the user's correction when there is one, else what was typed. */
 export const finalText = (e: DictationEntry) => e.corrected ?? e.text;
 
+/** Polish ran and its text went in (including single-call cloud_structure_light entries where `model` was recorded while `polished` stayed null). */
+export const ranPolish = (e: DictationEntry) =>
+  !e.fell_back && e.reason !== 'short' && (e.polished != null || !!(e.model && e.model.length > 0));
+
 /** Polish changed it (so there are two texts to tell apart). */
-export const differs = (e: DictationEntry) => e.polished != null && e.text !== e.raw;
+export const differs = (e: DictationEntry) => ranPolish(e) && e.text !== e.raw;
 
 /** A take the speech model couldn't recognise. */
 export const isFailed = (e: DictationEntry) => !e.text && (e.reason ?? '').startsWith('asr_failed');

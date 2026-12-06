@@ -718,10 +718,10 @@ export function DictationView({ project, onShowItem, onSettings, onToast }: {
     const x = outcome(e);
     const line = outcomeLine(e);
     const busy = working.has(e.id);
-    const ran = !failed && !e.fell_back && e.polished != null; // polish ran and its text went in
+    const ran = !failed && D.ranPolish(e); // polish ran and its text went in
     const styleName = ran && e.style && i18n().has(`dictation_page.style.${e.style}`) ? t(`dictation_page.style.${e.style}`) : null;
     // the Polish row says only which model polished it (or Off): why it didn't is the line under the text
-    const polishInfo = failed ? null : e.polished == null && !e.fell_back ? t('dictation_page.info.polish.off') : e.model ? modelName(e.model) : t('dictation_page.info.polished');
+    const polishInfo = failed ? null : !e.fell_back && !ran ? t('dictation_page.info.polish.off') : e.model ? modelName(e.model) : t('dictation_page.info.polished');
     // a speech model the list knows and this PC no longer has
     const asrGone = !!(e.asr_model && installed && modelNames[e.asr_model] !== undefined && !installed.has(e.asr_model));
     let language: string | null = null;

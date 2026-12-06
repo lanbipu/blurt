@@ -38,11 +38,17 @@ public enum DictationEntryReport {
         case noModel
     }
 
+    /// Polish ran and its text went in (including single-call cloud_structure_light entries written before `polished`
+    /// was populated on that shortcut, where `model` was recorded while `polished` stayed nil).
+    public static func ranPolish(_ e: DictationEntry) -> Bool {
+        !e.fellBack && e.reason != "short" && (e.polished != nil || !(e.model ?? "").isEmpty)
+    }
+
     /// `hasModel`: a polish model is on this Mac now — an older take that wasn't polished, with no style saying why,
     /// is put down to polish being off then.
     public static func polish(_ e: DictationEntry, hasModel: Bool) -> Polish {
         if e.fellBack { return .fellBack(e.model) }
-        if e.polished != nil { return .model(e.model ?? "") }
+        if ranPolish(e) { return .model(e.model ?? "") }
         if e.reason == "short" { return .short }
         if let s = e.style, DictationStyle(rawValue: s.style) == .verbatim { return .off }
         return hasModel ? .off : .noModel
@@ -54,7 +60,7 @@ public enum DictationEntryReport {
     public static func styleRan(_ e: DictationEntry) -> DictationStyle? {
         guard let rec = e.style else { return nil }
         let asked = DictationStyle(rawValue: rec.style) ?? .light
-        if asked == .verbatim || e.fellBack || e.polished == nil { return .verbatim }
+        if asked == .verbatim || !ranPolish(e) { return .verbatim }
         switch asked {
         case .auto: return rec.rendered ? .structured : .light
         case .structured: return rec.rendered || e.timing?["structure_ms"] != nil ? .structured : .light

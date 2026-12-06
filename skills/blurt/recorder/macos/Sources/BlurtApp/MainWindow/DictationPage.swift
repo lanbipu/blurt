@@ -174,7 +174,7 @@ final class DictationHistoryModel: ObservableObject {
     var current: DictationEntry? { selection.count == 1 ? entries.first { $0.id == selection.first } : nil }
 
     /// Polish changed it (so there are two texts to tell apart).
-    static func differs(_ e: DictationEntry) -> Bool { e.polished != nil && e.text != e.raw }
+    static func differs(_ e: DictationEntry) -> Bool { DictationEntryReport.ranPolish(e) && e.text != e.raw }
 
     func select(_ id: String?) { selection = id.map { [$0] } ?? [] }
 

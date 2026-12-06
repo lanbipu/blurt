@@ -489,14 +489,18 @@ extension Dictation {
 
     private func deliver(_ take: DictationTake, _ r: DictationStream.Result) {
         let id = take.id
-        // the words this dictation wrote: by polish, or (when the speech model was told the words) by the model itself
-        var terms = r.terms
-        if r.biased { for t in DictationVocabulary.shared.active().map(\.term) where r.text.contains(t) && !terms.contains(t) { terms.append(t) } }
         // the take's style: the structured text when Structured asked for it (the model's pass at key-up), the
         // category's variant of light (DictationStyles.swift)
         let styled = styleText(r, take: take)
         var text = styled.text
         let styleRecord = styled.record
+        // the words this dictation wrote: by polish, or (when the speech model was told the words) by the model itself
+        var terms = r.terms
+        if r.biased {
+            for t in DictationVocabulary.shared.active().map(\.term) where (text.contains(t) || r.text.contains(t)) && !terms.contains(t) {
+                terms.append(t)
+            }
+        }
         // the user is in another app than the one the take started in: the text goes there all the same, the way it
         // goes into any app in front (2026-10-31, the founder: people speak in A meaning to type into B), and a double
         // tap's Return follows it there (by then the user is in that app and sees what was recognised). A switch only

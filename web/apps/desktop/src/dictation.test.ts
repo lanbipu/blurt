@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DictationEntry } from './api';
-import { appName, byDay, CANCELLED_REASON, changes, DICTATION_KEYS, exception, failedNotCancelled, marked, matches, normDictationKey, onHome, preview, stats, units, wouldPrune } from './dictation';
+import { appName, byDay, CANCELLED_REASON, changes, DICTATION_KEYS, differs, exception, failedNotCancelled, marked, matches, normDictationKey, onHome, preview, ranPolish, stats, units, wouldPrune } from './dictation';
 import EN from './locales/en.json';
 import ZH from './locales/zh-Hans.json';
 import { checkCatalogs } from '@blurt/i18n';
@@ -74,6 +74,21 @@ describe('dictation page rules', () => {
 
   it('keeps a list typed on several lines as one paragraph in the row', () => {
     expect(preview('Three things:\n1. A\n2. B')).toBe('Three things: 1. A 2. B');
+  });
+
+  it('treats single-call cloud_structure_light entries with model set as polished', () => {
+    const same = e({ raw: '报告一下进度。', polished: null, text: '报告一下进度。', model: 'deepseek:deepseek-flash' });
+    const edited = e({ raw: '呃，报告一下进度。', polished: null, text: '报告一下进度。', model: 'deepseek:deepseek-flash' });
+    const unpolishedFitted = e({ raw: 'G O S E P H I N E。', polished: null, text: ' G O S E P H I N E。', model: null });
+    const fellBack = e({ raw: 'um hi', polished: 'Hi.', text: ' um hi', model: 'deepseek:deepseek-flash', fell_back: true, reason: 'timeout' });
+    expect(ranPolish(same)).toBe(true);
+    expect(differs(same)).toBe(false);
+    expect(ranPolish(edited)).toBe(true);
+    expect(differs(edited)).toBe(true);
+    expect(ranPolish(unpolishedFitted)).toBe(false);
+    expect(differs(unpolishedFitted)).toBe(false);
+    expect(ranPolish(fellBack)).toBe(false);
+    expect(differs(fellBack)).toBe(false);
   });
 
   it('has every dictation_page string in both languages', () => {
