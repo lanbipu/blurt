@@ -20,6 +20,7 @@ import AppKit
 import ApplicationServices
 import BlurtCore
 import Carbon.HIToolbox
+import IOKit.hidsystem
 import WebKit
 
 enum DictationInsert {
@@ -85,6 +86,33 @@ enum DictationInsert {
         if pasteboard.changeCount == ours { h.saved.restore() }
     }
 
+    /// Active external pasteboard-bridge pastes per command (`record.dictation.paste_bridges`), main queue only.
+    private static let bridgeQueue = DispatchQueue(label: "dev.blurt.dictation.paste-bridge", qos: .userInteractive)
+    private static var heldBridges: [String: (count: Int, latestToken: String?)] = [:]
+    private static func holdBridge(_ command: String) {
+        var entry = heldBridges[command] ?? (0, nil)
+        entry.count += 1
+        heldBridges[command] = entry
+    }
+    private static func updateBridgeToken(_ command: String, token: String) {
+        guard var entry = heldBridges[command] else { return }
+        entry.latestToken = token
+        heldBridges[command] = entry
+    }
+    private static func releaseBridge(_ command: String, restore: Bool) {
+        guard var entry = heldBridges[command] else { return }
+        entry.count -= 1
+        if entry.count > 0 {
+            heldBridges[command] = entry
+            return
+        }
+        heldBridges.removeValue(forKey: command)
+        guard restore, let token = entry.latestToken, !token.isEmpty else { return }
+        bridgeQueue.async {
+            _ = runBridge(command: command, args: ["restore", token], stdinText: nil)
+        }
+    }
+
     /// Puts `text` where the user is typing: the app in front now, whichever it is. `copyOnly`: copied, never pasted,
     /// with this reason (a failed take retried from the history: its app is long gone, and Blurt's own window — the
     /// history's search field — is in front). `done` gets what happened (on the main queue) — for a paste, once it
@@ -139,31 +167,84 @@ enum DictationInsert {
             return done(.held)
         case .paste(let confirmed):
             lastPasteConfirmed = confirmed
+            let bundle = front?.bundleIdentifier
+            let targetPID = front?.processIdentifier
+            if let bridge = now.bridge {
+                holdBridge(bridge.command)
+                bridgeQueue.async {
+                    let res = runBridge(command: bridge.command, args: ["put", "--transient"], stdinText: text)
+                    DispatchQueue.main.async {
+                        guard res.ok else {
+                            releaseBridge(bridge.command, restore: true)
+                            copy(text)
+                            lastCopyReason = "bridge_failed"
+                            emit(["event": "dictation_insert", "result": "copied", "why": "bridge_failed",
+                                  "app": bundle ?? "", "role": focus.role ?? ""])
+                            return done(.copied)
+                        }
+                        updateBridgeToken(bridge.command, token: res.stdout)
+                        // Re-check after the async bridge call (~70 ms): if secure input turned on or the user
+                        // switched away from the VM window meanwhile, roll back the guest pasteboard instead of
+                        // firing ⌘V into the new host app with a stale host clipboard.
+                        if IsSecureEventInputEnabled() {
+                            releaseBridge(bridge.command, restore: true)
+                            lastCopyReason = "secure_input"
+                            emit(["event": "dictation_insert", "result": "held", "why": "secure_input"])
+                            return done(.held)
+                        }
+                        if let pid = targetPID, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+                            releaseBridge(bridge.command, restore: true)
+                            copy(text)
+                            lastCopyReason = "app_changed_during_bridge"
+                            emit(["event": "dictation_insert", "result": "copied", "why": "app_changed_during_bridge",
+                                  "app": bundle ?? ""])
+                            return done(.copied)
+                        }
+                        postCommandV(explicitCommandKey: bridge.explicitCommandKey) {
+                            lastPasted = (CACurrentMediaTime(), bundle)
+                            emit(["event": "dictation_insert", "result": "pasted", "via": "bridge", "app": bundle ?? "",
+                                  "role": focus.role ?? "", "confirmed": confirmed, "no_field": lastNoField])
+                            landBridge(command: bridge.command, done: done)
+                        }
+                    }
+                }
+                return
+            }
+            let explicitCmd = DictationPasteBridge.needsExplicitCommandKey(bundle: bundle)
             hold()
             put(text, transient: true)
             let ours = pasteboard.changeCount
-            postCommandV()
-            lastPasted = (CACurrentMediaTime(), front?.bundleIdentifier)
-            emit(["event": "dictation_insert", "result": "pasted", "app": front?.bundleIdentifier ?? "", "role": focus.role ?? "",
-                  "confirmed": confirmed, "no_field": lastNoField])
-            // the dictated text stays in the history (and "Copy again" on the island); the user's clipboard comes back
-            // once the paste has landed
-            land(text, field: field, before: before, ours: ours, done: done)
+            postCommandV(explicitCommandKey: explicitCmd) {
+                lastPasted = (CACurrentMediaTime(), bundle)
+                emit(["event": "dictation_insert", "result": "pasted", "app": bundle ?? "", "role": focus.role ?? "",
+                      "confirmed": confirmed, "no_field": lastNoField])
+                // the dictated text stays in the history (and "Copy again" on the island); the user's clipboard comes back
+                // once the paste has landed
+                land(text, field: field, before: before, ours: ours, done: done)
+            }
         }
     }
 
     /// What DictationPastePolicy needs to know now: the app in front, secure input, Accessibility and the focused
     /// element (read only for another app). Dictation's paste and ⌥C / ⌥T's (ScreenTextPaste) decide from the same.
-    static func situation() -> (situation: DictationPastePolicy.Situation, focus: Focus, front: NSRunningApplication?) {
+    static func situation() -> (situation: DictationPastePolicy.Situation, focus: Focus, front: NSRunningApplication?,
+                                bridge: DictationPasteBridge.Rule?) {
         let front = NSWorkspace.shared.frontmostApplication
         let me = ProcessInfo.processInfo.processIdentifier
         let trusted = AXIsProcessTrusted()
+        let otherFront = trusted && front != nil && front?.processIdentifier != me
         // the focused element only says whether the paste is confirmed (and catches a password field); it no longer
         // decides: WeChat's input box and many Electron / web editors aren't an Accessibility text role
-        let focus = trusted && front != nil && front?.processIdentifier != me ? focusedElement() : Focus()
-        let isText: Bool? = focus.role == nil && focus.pid == nil ? nil : focus.editable && (focus.pid == nil || focus.pid == front?.processIdentifier)
+        let focus = otherFront ? focusedElement() : Focus()
+        let rawBridges = otherFront ? Config.shared["record.dictation.paste_bridges"] : nil
+        let needTitle = otherFront && DictationPasteBridge.needsWindowTitle(from: rawBridges, bundle: front?.bundleIdentifier)
+        let windowTitle = needTitle ? front.flatMap { focusedWindowTitle(of: $0.processIdentifier) } : nil
+        let bridge = otherFront ? DictationPasteBridge.resolve(from: rawBridges, bundle: front?.bundleIdentifier, windowTitle: windowTitle) : nil
+        let opaqueGuest = DictationPasteBridge.isOpaqueGuest(bundle: front?.bundleIdentifier, hasBridge: bridge != nil)
+        let rawIsText: Bool? = focus.role == nil && focus.pid == nil ? nil : focus.editable && (focus.pid == nil || focus.pid == front?.processIdentifier)
+        let isText: Bool? = opaqueGuest && rawIsText == false ? nil : rawIsText
         return (.init(hasFrontApp: front != nil, frontIsBlurt: front?.processIdentifier == me, secureInput: IsSecureEventInputEnabled(),
-                      accessibility: trusted, focusSecure: focus.secure, focusIsText: isText), focus, front)
+                      accessibility: trusted, focusSecure: focus.secure, focusIsText: isText), focus, front, bridge)
     }
 
     /// Reads `field` every 30 ms (another app's off the main thread) until it shows `text` where `before` had the
@@ -218,6 +299,17 @@ enum DictationInsert {
         confirmLanding(text, field: f, before: b) { t in
             if t != nil { giveReturn("seen") }
             releaseAt(t)
+        }
+    }
+
+    private static func landBridge(command: String, done: @escaping (Result) -> Void) {
+        let t0 = CACurrentMediaTime()
+        DispatchQueue.main.asyncAfter(deadline: .now() + DictationPasteLanding.returnAfter(seen: nil)) {
+            emit(["event": "dictation_landed", "how": "bridge", "ms": Int((CACurrentMediaTime() - t0) * 1000)])
+            done(.pasted)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + DictationPasteLanding.restoreAfter(seen: nil)) {
+            releaseBridge(command, restore: true)
         }
     }
 
@@ -307,7 +399,21 @@ enum DictationInsert {
             guard let tv = DictationTestPad.textView else { return false }
             return tv.readSelection(from: pb, type: .string)
         }
-        postCommandV()
+        let now = situation()
+        if let bridge = now.bridge {
+            let targetPID = now.front?.processIdentifier
+            bridgeQueue.async {
+                let res = runBridge(command: bridge.command, args: ["put"], stdinText: text)
+                guard res.ok else { return }
+                DispatchQueue.main.async {
+                    guard !IsSecureEventInputEnabled(),
+                          targetPID == nil || NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return }
+                    postCommandV(explicitCommandKey: bridge.explicitCommandKey)
+                }
+            }
+            return true
+        }
+        postCommandV(explicitCommandKey: DictationPasteBridge.needsExplicitCommandKey(bundle: now.front?.bundleIdentifier))
         return true
     }
 
@@ -338,15 +444,82 @@ enum DictationInsert {
     }
 
     /// ⌘V as a keyboard would send it (HID level: it goes to the frontmost app's key window).
-    private static func postCommandV() {
-        guard !testMode else { return }          // belt and braces: a test build never posts an event
+    /// `Virtualization.framework`'s `VZVirtualMachineView` (`_VZKeyEvent(event:)`) ignores `modifierFlags` on
+    /// `keyDown` / `keyUp` and only sends a guest Command press on `flagsChanged` of `kVK_Command` carrying the
+    /// left-Command device bit (`NX_DEVICELCMDKEYMASK`, 0x08); without it the guest types a bare `v`.
+    private static func postCommandV(explicitCommandKey: Bool = false, done: (() -> Void)? = nil) {
+        guard !testMode else { done?(); return }          // belt and braces: a test build never posts an event
         let src = CGEventSource(stateID: .hidSystemState)
-        let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true)
-        let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
-        down?.flags = .maskCommand
-        up?.flags = .maskCommand
-        down?.post(tap: .cghidEventTap)
-        up?.post(tap: .cghidEventTap)
+        guard explicitCommandKey else {
+            let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true)
+            let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
+            down?.flags = .maskCommand
+            up?.flags = .maskCommand
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+            done?()
+            return
+        }
+        let cmdFlags = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | UInt64(NX_DEVICELCMDKEYMASK))
+        let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Command), keyDown: true)
+        cmdDown?.flags = cmdFlags
+        cmdDown?.post(tap: .cghidEventTap)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
+            let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true)
+            let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
+            down?.flags = cmdFlags
+            up?.flags = cmdFlags
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
+                let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Command), keyDown: false)
+                cmdUp?.flags = []
+                cmdUp?.post(tap: .cghidEventTap)
+                done?()
+            }
+        }
+    }
+
+    private static func runBridge(command: String, args: [String], stdinText: String?,
+                                  timeout: TimeInterval = 3.0) -> (ok: Bool, stdout: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: command)
+        proc.arguments = args
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        var inPipe: Pipe?
+        if stdinText != nil {
+            let p = Pipe()
+            proc.standardInput = p
+            inPipe = p
+        } else {
+            proc.standardInput = FileHandle.nullDevice
+        }
+        do {
+            try proc.run()
+        } catch {
+            return (false, "")
+        }
+        let watchdog = DispatchWorkItem {
+            if proc.isRunning { proc.terminate() }
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        if let text = stdinText, let p = inPipe {
+            let data = text.data(using: .utf8) ?? Data()
+            DispatchQueue.global(qos: .userInitiated).async {
+                if !data.isEmpty {
+                    try? p.fileHandleForWriting.write(contentsOf: data)
+                }
+                try? p.fileHandleForWriting.close()
+            }
+        }
+        let outData = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+        proc.waitUntilExit()
+        watchdog.cancel()
+        let ok = proc.terminationReason == .exit && proc.terminationStatus == 0
+        let out = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (ok, out)
     }
 
     // MARK: a double tap: Return
@@ -416,5 +589,21 @@ enum DictationInsert {
         let inEditable = AXUIElementCopyAttributeValue(el, "AXEditableAncestor" as CFString, &editableAncestor) == .success
         f.editable = Focus.text.contains(f.role ?? "") || hasRange || inEditable || (canSetValue && f.role != "AXSlider")
         return f
+    }
+
+    private static func focusedWindowTitle(of pid: pid_t) -> String? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            var win: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, attr as CFString, &win) == .success, let w = win,
+                  CFGetTypeID(w) == AXUIElementGetTypeID() else { continue }
+            var title: CFTypeRef?
+            if AXUIElementCopyAttributeValue(w as! AXUIElement, kAXTitleAttribute as CFString, &title) == .success, // swiftlint:disable:this force_cast
+               let s = title as? String, !s.isEmpty {
+                return s
+            }
+        }
+        return nil
     }
 }

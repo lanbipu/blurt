@@ -147,4 +147,39 @@ final class DictationPastePolicyTests: XCTestCase {
         XCTAssertEqual(D.decide(hasFrontApp: true, frontIsBlurt: false, secureInput: false, accessibility: false), .skip(reason: "no_accessibility"))
         XCTAssertEqual(D.decide(hasFrontApp: false, frontIsBlurt: false, secureInput: false, accessibility: true), .skip(reason: "no_front_app"))
     }
+
+    /// Virtual-machine windows need explicit Command key press/release and opaque focus; optional paste_bridges match
+    /// by bundle id and window title.
+    func testVirtualMachineAndPasteBridgeResolution() {
+        typealias B = DictationPasteBridge
+        XCTAssertTrue(B.isVirtualMachine(bundle: "com.parallels.macvm"))
+        XCTAssertTrue(B.isVirtualMachine(bundle: "com.utmapp.UTM"))
+        XCTAssertFalse(B.isVirtualMachine(bundle: "com.anthropic.claudefordesktop"))
+        XCTAssertTrue(B.isOpaqueGuest(bundle: "com.parallels.macvm"))
+        XCTAssertTrue(B.isOpaqueGuest(bundle: "com.example.custom", hasBridge: true))
+        XCTAssertFalse(B.isOpaqueGuest(bundle: "com.mitchellh.ghostty"))
+        XCTAssertTrue(B.needsExplicitCommandKey(bundle: "com.parallels.macvm"))
+        XCTAssertFalse(B.needsExplicitCommandKey(bundle: "com.mitchellh.ghostty"))
+
+        let mapCfg: [String: Any] = ["com.parallels.macvm": "/usr/local/bin/vm-bridge"]
+        XCTAssertEqual(B.resolve(from: mapCfg, bundle: "com.parallels.macvm", windowTitle: "macOS-Dev-VM"),
+                       B.Rule(command: "/usr/local/bin/vm-bridge", explicitCommandKey: true))
+        XCTAssertNil(B.resolve(from: mapCfg, bundle: "com.mitchellh.ghostty", windowTitle: "agy"))
+
+        let listCfg: [[String: Any]] = [
+            ["bundle": "com.parallels.macvm", "window": "macOS-Dev-VM", "command": "/opt/bridge-dev.sh"],
+            ["bundle": "com.parallels.macvm", "window": "macOS-Test-VM", "command": "/opt/bridge-test.sh", "explicit_command": false],
+        ]
+        XCTAssertTrue(B.needsWindowTitle(from: listCfg, bundle: "com.parallels.macvm"))
+        XCTAssertFalse(B.needsWindowTitle(from: listCfg, bundle: "com.mitchellh.ghostty"))
+        XCTAssertFalse(B.needsWindowTitle(from: mapCfg, bundle: "com.parallels.macvm"))
+        XCTAssertFalse(B.needsWindowTitle(from: nil, bundle: "com.parallels.macvm"))
+        XCTAssertFalse(B.isVirtualMachine(bundle: "com.parallels.desktop.console"))
+        XCTAssertEqual(B.resolve(from: listCfg, bundle: "com.parallels.macvm", windowTitle: "macOS-Dev-VM"),
+                       B.Rule(command: "/opt/bridge-dev.sh", explicitCommandKey: true))
+        XCTAssertEqual(B.resolve(from: listCfg, bundle: "com.parallels.macvm", windowTitle: "macOS-Test-VM — Running"),
+                       B.Rule(command: "/opt/bridge-test.sh", explicitCommandKey: false))
+        XCTAssertNil(B.resolve(from: listCfg, bundle: "com.parallels.macvm", windowTitle: "Other-VM"))
+        XCTAssertNil(B.resolve(from: listCfg, bundle: "com.parallels.macvm", windowTitle: nil))
+    }
 }

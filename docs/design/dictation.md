@@ -1045,6 +1045,18 @@ piece is all still to do), interim decodes on and off alternately, 4 takes each 
      §1c).
    Test builds compare a simulated front app (`dictation front NAME`) and use a private pasteboard
    (`BLURT_TEST_PASTEBOARD`, else one of their own): a test never touches the user's clipboard.
+6. **Virtual-machine windows and isolated guest clipboards** (`DictationPasteBridge`, `DictationPastePolicyTests`).
+   `Virtualization.framework`'s `VZVirtualMachineView` (`com.parallels.macvm`, `com.utmapp.UTM`, `com.tart.Tart`)
+   exposes only its outer `AXWindow` to host Accessibility and translates host key events through `_VZKeyEvent(event:)`,
+   which ignores `modifierFlags` on `keyDown` / `keyUp` and only presses Command in the guest on `flagsChanged` of
+   `kVK_Command` carrying `NX_DEVICELCMDKEYMASK` (`0x100008`, disassembled and verified against `_VZKeyEvent` on macOS
+   15.8.3; a bare `kVK_ANSI_V` with `.maskCommand` typed a plain `v`). For those bundles `DictationInsert` treats an
+   uneditable host focus as unreadable (`focusIsText = nil`, so a double tap's Return and ⌥C / ⌥T aren't refused as
+   `no_field`) and brackets `kVK_ANSI_V` with `kVK_Command` down / up (`12 ms` apart). When host↔guest clipboard sync
+   is turned off for isolation, `record.dictation.paste_bridges` maps a bundle id (and optional window title) to a
+   local helper (`<cmd> put [--transient]` with UTF-8 on `stdin` → prints a token, ~84 ms over a warm SSH
+   `ControlMaster`; `<cmd> restore <token>` after `unconfirmedRestore` = 1.5 s); if the helper fails (e.g. a suspended
+   VM), `DictationInsert` falls back to copying onto the host clipboard (`why: "bridge_failed"`).
 
 **Fitting at the cursor** (before step 1; BlurtCore `DictationFit`, `DictationFitTests`), like Typeless. The field
 holds 「我知道你就是▮的。」 and the user says 「就是从老家回来的。」: pasted as it came, the field became

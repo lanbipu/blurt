@@ -182,6 +182,130 @@ public enum DictationSendPolicy {
     }
 }
 
+/// Virtual-machine apps and optional external pasteboard bridges (`record.dictation.paste_bridges`).
+///
+/// Two things differ when the frontmost app is a macOS virtual-machine window (`VZVirtualMachineView`):
+///   1. Accessibility on the host sees only the outer `AXWindow`, never the focused control inside the guest OS —
+///      that focus is unreadable (`focusIsText = nil`, like WeChat), not "known to have no text field" (`false`,
+///      which would hold back a double tap's Return and ⌥C / ⌥T's paste).
+///   2. `VZVirtualMachineView` (`_VZKeyEvent(event:)`) ignores `modifierFlags` on `keyDown` / `keyUp` and only sends
+///      a guest Command press on `flagsChanged` of `kVK_Command` with the left-Command device bit (`0x100008`); a bare
+///      `kVK_ANSI_V` with `.maskCommand` types a plain `v` in the guest.
+/// When host↔guest clipboard sync is intentionally turned off for isolation, `record.dictation.paste_bridges` routes
+/// the pasteboard put / restore to an external command (matched by bundle identifier and optional window title) before
+/// ⌘V goes in.
+public enum DictationPasteBridge {
+    /// Apple `Virtualization.framework` (`VZVirtualMachineView`) guest runners. Excludes `com.parallels.desktop.console`
+    /// (Parallels Control Center / preferences on the host) so host dialogs keep native fast-path behaviour.
+    public static let virtualMachineBundles: Set<String> = [
+        "com.parallels.macvm",
+        "com.utmapp.utm",
+        "com.tart.tart",
+    ]
+
+    public struct Rule: Equatable {
+        public var command: String
+        public var explicitCommandKey: Bool
+
+        public init(command: String, explicitCommandKey: Bool = true) {
+            self.command = command
+            self.explicitCommandKey = explicitCommandKey
+        }
+    }
+
+    public static func isVirtualMachine(bundle: String?) -> Bool {
+        guard let b = bundle?.lowercased(), !b.isEmpty else { return false }
+        return virtualMachineBundles.contains(b)
+    }
+
+    public static func isOpaqueGuest(bundle: String?, hasBridge: Bool = false) -> Bool {
+        hasBridge || isVirtualMachine(bundle: bundle)
+    }
+
+    public static func needsExplicitCommandKey(bundle: String?, bridge: Rule? = nil) -> Bool {
+        bridge?.explicitCommandKey ?? isVirtualMachine(bundle: bundle)
+    }
+
+    /// True only when `raw` has at least one candidate rule for `bundle` that filters by `window`: avoids an extra
+    /// Accessibility window-title query on every ordinary host app when `paste_bridges` is configured for a VM.
+    public static func needsWindowTitle(from raw: Any?, bundle: String?) -> Bool {
+        guard let raw else { return false }
+        let b = bundle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        func entryNeedsWindow(_ dict: [String: Any], defaultBundle: String? = nil) -> Bool {
+            let wantBundle = ((dict["bundle"] as? String) ?? defaultBundle)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let wantWindow = (dict["window"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !wantWindow.isEmpty else { return false }
+            if !wantBundle.isEmpty && wantBundle != "*" {
+                guard !b.isEmpty && b.caseInsensitiveCompare(wantBundle) == .orderedSame else { return false }
+            }
+            return true
+        }
+
+        if let list = raw as? [[String: Any]] {
+            return list.contains { entryNeedsWindow($0) }
+        }
+        if let map = raw as? [String: Any], !b.isEmpty {
+            for (k, v) in map where k.caseInsensitiveCompare(b) == .orderedSame {
+                if let d = v as? [String: Any], entryNeedsWindow(d, defaultBundle: k) { return true }
+            }
+        }
+        return false
+    }
+
+    /// Resolves `record.dictation.paste_bridges` for `bundle` and `windowTitle`. Accepts either:
+    ///   • `{"com.parallels.macvm": "/path/to/bridge.sh"}` (or `{..., "com.parallels.macvm": {"command": ..., "window": ...}}`), or
+    ///   • `[{"bundle": "com.parallels.macvm", "window": "macOS-Dev-VM", "command": "/path/to/bridge.sh"}]`.
+    public static func resolve(from raw: Any?, bundle: String?, windowTitle: String? = nil) -> Rule? {
+        guard let raw else { return nil }
+        let b = bundle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = windowTitle ?? ""
+
+        func expand(_ cmd: String) -> String {
+            (cmd.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+        }
+
+        func matchWindow(_ want: String?) -> Bool {
+            guard let w = want?.trimmingCharacters(in: .whitespacesAndNewlines), !w.isEmpty else { return true }
+            return !title.isEmpty && title.range(of: w, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+
+        func parseEntry(_ dict: [String: Any], defaultBundle: String? = nil) -> Rule? {
+            let wantBundle = ((dict["bundle"] as? String) ?? defaultBundle)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let wantWindow = (dict["window"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !wantBundle.isEmpty || !wantWindow.isEmpty else { return nil }
+            if !wantBundle.isEmpty && wantBundle != "*" {
+                guard !b.isEmpty && b.caseInsensitiveCompare(wantBundle) == .orderedSame else { return nil }
+            }
+            guard matchWindow(wantWindow) else { return nil }
+            guard let rawCmd = dict["command"] as? String else { return nil }
+            let cmd = expand(rawCmd)
+            guard !cmd.isEmpty else { return nil }
+            let explicit = dict["explicit_command"] as? Bool ?? true
+            return Rule(command: cmd, explicitCommandKey: explicit)
+        }
+
+        if let list = raw as? [[String: Any]] {
+            for item in list {
+                if let r = parseEntry(item) { return r }
+            }
+            return nil
+        }
+        if let map = raw as? [String: Any], !b.isEmpty {
+            for (k, v) in map where k.caseInsensitiveCompare(b) == .orderedSame {
+                if let s = v as? String {
+                    let cmd = expand(s)
+                    return cmd.isEmpty ? nil : Rule(command: cmd, explicitCommandKey: true)
+                }
+                if let d = v as? [String: Any], let r = parseEntry(d, defaultBundle: k) {
+                    return r
+                }
+            }
+        }
+        return nil
+    }
+}
+
 /// Which microphone dictation opens (`record.dictation.builtin_mic`). AirPods and other Bluetooth headsets switch to
 /// their call profile (HFP) when their mic opens: ~1 s with no audio — the start of what was said is lost — and the
 /// music in them drops to call quality while dictating. The Mac's own mic is ready at once, at the price of being
