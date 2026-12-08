@@ -187,9 +187,11 @@ final class Dictation {
     /// the paste is under way (⌘V posted, the clipboard not back yet)
     var inserting = false { didSet { updatePhase() } }
 
-    /// The app in front now, as the paste check compares it with the take's start.
+    /// The app the keyboard goes to now (the one in front, or a panel's over it: DictationFrontApp.keyboardApp), as the
+    /// paste check compares it with the take's start.
     var currentFrontKey: String {
-        DictationInsert.testMode ? testFront : NSWorkspace.shared.frontmostApplication.map { "\($0.processIdentifier)" } ?? ""
+        DictationInsert.testMode ? testFront
+            : DictationFrontApp.keyboardApp(front: NSWorkspace.shared.frontmostApplication).map { "\($0.processIdentifier)" } ?? ""
     }
 
     // the style of this take (DictationStyles.swift; docs/design/dictation-styles.md)
@@ -1471,7 +1473,8 @@ final class Dictation {
             return
         }
         // Return is a dictation's send: not with nothing dictated just before, in this app (DictationSendRule)
-        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        // the app the keyboard goes to, as the last paste recorded it (a panel's over the app in front: DictationInsert)
+        let front = DictationFrontApp.keyboardApp(front: NSWorkspace.shared.frontmostApplication)?.bundleIdentifier
         guard DictationInsert.testMode || DictationSendRule.decide(pending: false, lastPaste: DictationInsert.lastPasted, front: front,
                                                                    now: CACurrentMediaTime()) == .send else {
             sendAttempts += 1           // the setup's Try-it step counts the gesture, Return or not

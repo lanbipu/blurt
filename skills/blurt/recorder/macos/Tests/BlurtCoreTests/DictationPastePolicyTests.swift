@@ -107,6 +107,50 @@ final class DictationPastePolicyTests: XCTestCase {
         } } } }
     }
 
+    /// The system-wide focus decides "a text field" also when it is another app's: a non-activating panel (Things'
+    /// Quick Entry over Ghostty, 2026-12-08) has the keyboard while Ghostty stays in front — ⌘V lands in the panel, so
+    /// no 「未找到输入框」 and a double tap's Return goes; another app's focus that isn't a field says nothing (nil).
+    func testFocusIsTextFollowsTheKeyboardFocus() {
+        let f = DictationPastePolicy.focusIsText
+        let front: Int32 = 100, panel: Int32 = 200, me: Int32 = 300
+        XCTAssertNil(f(false, false, nil, front, me, false))                 // nothing read
+        XCTAssertEqual(f(true, true, front, front, me, false), true)         // the front app's field
+        XCTAssertEqual(f(true, false, front, front, me, false), false)       // the desktop, a page with no field
+        XCTAssertEqual(f(true, true, nil, front, me, false), true)           // pid unknown: as the front app's
+        XCTAssertEqual(f(true, false, nil, front, me, false), false)
+        XCTAssertEqual(f(true, true, panel, front, me, false), true)         // Things' Quick Entry over Ghostty
+        XCTAssertNil(f(true, false, panel, front, me, false))                // another app's non-field: unknown, never no_field
+        XCTAssertNil(f(true, false, front, front, me, true))                 // a VM window: its host focus is opaque
+        XCTAssertEqual(f(true, true, front, front, me, true), true)
+        // Blurt's own non-activating panel (the island) with the keyboard: no field of another app, as before
+        XCTAssertEqual(f(true, true, me, front, me, false), false)
+        XCTAssertEqual(f(true, false, me, front, me, false), false)
+        // the panel case end to end: ⌥C / ⌥T paste, the paste is a confirmed one's
+        let isText = f(true, true, panel, front, me, false)
+        XCTAssertEqual(P.decide(s(text: isText)), .paste(confirmed: true))
+        XCTAssertEqual(ScreenTextPaste.decide(s(text: isText)), .paste)
+    }
+
+    /// Another app's focus is believed only once its field shows the text: Accessibility can report a focus the
+    /// keyboard isn't at (a moment after a switch) — a double tap's Return there could rename the file selected on the
+    /// desktop. Seen in the panel → Return; never seen → no Return.
+    func testForeignFocusReturnsOnlyOnceSeen() {
+        typealias F = DictationPastePolicy
+        let front: Int32 = 100, panel: Int32 = 200, me: Int32 = 300
+        XCTAssertTrue(F.isForeign(focusPID: panel, frontPID: front, selfPID: me))
+        XCTAssertFalse(F.isForeign(focusPID: front, frontPID: front, selfPID: me))
+        XCTAssertFalse(F.isForeign(focusPID: nil, frontPID: front, selfPID: me))
+        XCTAssertFalse(F.isForeign(focusPID: me, frontPID: front, selfPID: me))     // Blurt's own panel
+        typealias S = DictationSendPolicy
+        XCTAssertEqual(S.queued(pasted: true, noField: false, unseen: false), .press)   // seen in Things' Quick Entry
+        XCTAssertEqual(S.queued(pasted: true, noField: false, unseen: true), .skip(reason: "not_seen"))
+        XCTAssertEqual(S.queued(pasted: true, noField: true, unseen: true), .skip(reason: "no_field"))
+        XCTAssertEqual(S.queued(pasted: false, noField: false, unseen: true), .skip(reason: "not_pasted"))
+        // never seen: not a confirmed paste — "Copy again", not 「未找到输入框」
+        XCTAssertEqual(DictationDeliveredLine.line(result: "pasted", sendAsked: true, confirmed: false, noField: false),
+                       .pastedUnsure)
+    }
+
     /// "Pasted" only once the field shows it; ⌘V that can't be confirmed says the text is on the clipboard.
     func testScreenTextSaysPastedOnlyWhenSeen() {
         typealias T = ScreenTextPaste

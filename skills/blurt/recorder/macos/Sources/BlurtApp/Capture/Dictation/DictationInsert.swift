@@ -123,6 +123,7 @@ enum DictationInsert {
                        before: (text: String, selection: NSRange)? = nil, done: @escaping (Result) -> Void) {
         guard !text.isEmpty else { return done(.none) }
         lastNoField = testMode && testNoField
+        lastUnseen = false
         if let why = copyOnly {
             copy(text)
             lastCopyReason = why
@@ -166,8 +167,13 @@ enum DictationInsert {
             emit(["event": "dictation_insert", "result": "held", "why": why])
             return done(.held)
         case .paste(let confirmed):
-            lastPasteConfirmed = confirmed
-            let bundle = front?.bundleIdentifier
+            // another app's field than the front one's (a non-activating panel): confirmed — and a double tap's Return
+            // let through — only once that field shows the text (land `verify`)
+            let verify = now.foreign && isText == true
+            lastPasteConfirmed = confirmed && !verify
+            // the app the keyboard went to: the panel's (DictationFrontApp.keyboardApp, as the send rule compares)
+            let bundle = now.foreign ? focus.pid.flatMap { NSRunningApplication(processIdentifier: $0) }?.bundleIdentifier
+                                : front?.bundleIdentifier
             let targetPID = front?.processIdentifier
             if let bridge = now.bridge {
                 holdBridge(bridge.command)
@@ -210,25 +216,30 @@ enum DictationInsert {
                 }
                 return
             }
-            let explicitCmd = DictationPasteBridge.needsExplicitCommandKey(bundle: bundle)
+            let explicitCmd = DictationPasteBridge.needsExplicitCommandKey(bundle: front?.bundleIdentifier)
+            // verifying needs the field and its text before ⌘V: read here when the caller didn't (learning and context off)
+            let vField = verify ? field ?? DictationField.focused() : field
+            let vBefore = verify ? before ?? vField?.read() : before
             hold()
             put(text, transient: true)
             let ours = pasteboard.changeCount
             postCommandV(explicitCommandKey: explicitCmd) {
                 lastPasted = (CACurrentMediaTime(), bundle)
                 emit(["event": "dictation_insert", "result": "pasted", "app": bundle ?? "", "role": focus.role ?? "",
-                      "confirmed": confirmed, "no_field": lastNoField])
+                      "confirmed": confirmed, "no_field": lastNoField, "foreign": verify])
                 // the dictated text stays in the history (and "Copy again" on the island); the user's clipboard comes back
                 // once the paste has landed
-                land(text, field: field, before: before, ours: ours, done: done)
+                land(text, field: vField, before: vBefore, ours: ours, verify: verify, done: done)
             }
         }
     }
 
     /// What DictationPastePolicy needs to know now: the app in front, secure input, Accessibility and the focused
     /// element (read only for another app). Dictation's paste and ⌥C / ⌥T's (ScreenTextPaste) decide from the same.
+    /// `foreign`: the focus is another app's than the one in front (DictationPastePolicy.isForeign) — a non-activating
+    /// panel such as Things' Quick Entry has the keyboard.
     static func situation() -> (situation: DictationPastePolicy.Situation, focus: Focus, front: NSRunningApplication?,
-                                bridge: DictationPasteBridge.Rule?) {
+                                bridge: DictationPasteBridge.Rule?, foreign: Bool) {
         let front = NSWorkspace.shared.frontmostApplication
         let me = ProcessInfo.processInfo.processIdentifier
         let trusted = AXIsProcessTrusted()
@@ -236,15 +247,19 @@ enum DictationInsert {
         // the focused element only says whether the paste is confirmed (and catches a password field); it no longer
         // decides: WeChat's input box and many Electron / web editors aren't an Accessibility text role
         let focus = otherFront ? focusedElement() : Focus()
-        let rawBridges = otherFront ? Config.shared["record.dictation.paste_bridges"] : nil
+        let foreign = DictationPastePolicy.isForeign(focusPID: focus.pid, frontPID: front?.processIdentifier, selfPID: me)
+        // a panel over a VM window has the keyboard: ⌘V goes to the panel, so the host clipboard, never the guest's
+        let rawBridges = otherFront && !foreign ? Config.shared["record.dictation.paste_bridges"] : nil
         let needTitle = otherFront && DictationPasteBridge.needsWindowTitle(from: rawBridges, bundle: front?.bundleIdentifier)
         let windowTitle = needTitle ? front.flatMap { focusedWindowTitle(of: $0.processIdentifier) } : nil
-        let bridge = otherFront ? DictationPasteBridge.resolve(from: rawBridges, bundle: front?.bundleIdentifier, windowTitle: windowTitle) : nil
-        let opaqueGuest = DictationPasteBridge.isOpaqueGuest(bundle: front?.bundleIdentifier, hasBridge: bridge != nil)
-        let rawIsText: Bool? = focus.role == nil && focus.pid == nil ? nil : focus.editable && (focus.pid == nil || focus.pid == front?.processIdentifier)
-        let isText: Bool? = opaqueGuest && rawIsText == false ? nil : rawIsText
+        let bridge = otherFront && !foreign ? DictationPasteBridge.resolve(from: rawBridges, bundle: front?.bundleIdentifier, windowTitle: windowTitle) : nil
+        let opaqueGuest = !foreign && DictationPasteBridge.isOpaqueGuest(bundle: front?.bundleIdentifier, hasBridge: bridge != nil)
+        // the focus can be another app's: a non-activating panel (Things' Quick Entry) has the keyboard, ⌘V goes there
+        let isText = DictationPastePolicy.focusIsText(read: focus.role != nil || focus.pid != nil, editable: focus.editable,
+                                                      focusPID: focus.pid, frontPID: front?.processIdentifier, selfPID: me,
+                                                      opaqueGuest: opaqueGuest)
         return (.init(hasFrontApp: front != nil, frontIsBlurt: front?.processIdentifier == me, secureInput: IsSecureEventInputEnabled(),
-                      accessibility: trusted, focusSecure: focus.secure, focusIsText: isText), focus, front, bridge)
+                      accessibility: trusted, focusSecure: focus.secure, focusIsText: isText), focus, front, bridge, foreign)
     }
 
     /// Reads `field` every 30 ms (another app's off the main thread) until it shows `text` where `before` had the
@@ -275,9 +290,11 @@ enum DictationInsert {
 
     /// After ⌘V: `done(.pasted)` (a double tap's Return) once the field shows the text — read every 30 ms, off the main
     /// thread — or after 0.6 s at the latest; the user's clipboard back 0.15 s after the text was seen, else after
-    /// 1.5 s (DictationPasteLanding.returnAfter / restoreAfter).
+    /// 1.5 s (DictationPasteLanding.returnAfter / restoreAfter). `verify` (another app's field than the front one's):
+    /// `done` waits until the field shows the text or confirmTimeout goes by; seen → confirmed, else `lastUnseen` (no
+    /// double tap's Return, "Copy again").
     private static func land(_ text: String, field: DictationField?, before: (text: String, selection: NSRange)?, ours: Int,
-                             done: @escaping (Result) -> Void) {
+                             verify: Bool = false, done: @escaping (Result) -> Void) {
         let t0 = CACurrentMediaTime()
         var returned = false, released = false
         let giveReturn = { (how: String) in
@@ -291,6 +308,21 @@ enum DictationInsert {
             released = true
             let after = DictationPasteLanding.restoreAfter(seen: seen)
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0, t0 + after - CACurrentMediaTime())) { release(ours: ours) }
+        }
+        if verify {
+            guard let f = field, let b = before else {
+                lastPasteConfirmed = false
+                lastUnseen = true
+                giveReturn("unread")
+                return releaseAt(nil)
+            }
+            confirmLanding(text, field: f, before: b) { t in
+                lastPasteConfirmed = t != nil
+                lastUnseen = t == nil
+                giveReturn(t != nil ? "seen" : "unseen")
+                releaseAt(t)
+            }
+            return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + DictationPasteLanding.returnAfter(seen: nil)) {
             giveReturn(field == nil || before == nil ? "unread" : "not_yet")
@@ -325,6 +357,9 @@ enum DictationInsert {
     /// The last ⌘V went to a focus Accessibility could read and it isn't a text field (the desktop, a web page with
     /// nothing focused): the island keeps the text with Copy, and a double tap's Return isn't pressed there.
     static var lastNoField = false
+    /// The last ⌘V went to another app's field than the front one's (a non-activating panel) and that field never
+    /// showed the text: the keyboard may have been elsewhere, so a queued Return isn't pressed (DictationSendPolicy.queued).
+    static var lastUnseen = false
     /// Tests: the test pad's paste counts as one into a focus that isn't a text field (`dictation no-field on`).
     static var testNoField = false
 

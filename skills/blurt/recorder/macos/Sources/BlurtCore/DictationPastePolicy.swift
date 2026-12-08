@@ -94,6 +94,33 @@ public enum DictationPastePolicy {
         guard s.accessibility else { return .copy(reason: "no_accessibility") }
         return .paste(confirmed: s.focusIsText == true)
     }
+
+    /// `Situation.focusIsText` from the system-wide focused element. `read`: an element was read at all; `focusPID`:
+    /// its process (nil: unknown); `frontPID`: `NSWorkspace.frontmostApplication`'s. The system-wide focus is where the
+    /// keyboard — and so ⌘V — goes, and it can belong to another app than the one in front: a non-activating panel
+    /// (Things' Quick Entry, Raycast, Alfred) takes the keyboard while the app the user was in stays frontmost
+    /// (2026-12-08: dictating into Things' Quick Entry over Ghostty typed the text, then said 「未找到输入框」). Such a
+    /// focus, editable, is the field the text goes into (true) — the paste is confirmed and a double tap's Return goes
+    /// only once that field shows the text (`isForeign`, DictationSendPolicy.queued `unseen`); not editable, it says
+    /// nothing about the app in front (nil, never `no_field`). `selfPID`: Blurt's own non-activating panels (the
+    /// island) are no field of another app (false, as before; our own text fields take the text before this).
+    /// `opaqueGuest` (a VM window, DictationPasteBridge): an uneditable host focus is unreadable.
+    public static func focusIsText(read: Bool, editable: Bool, focusPID: Int32?, frontPID: Int32?, selfPID: Int32? = nil,
+                                   opaqueGuest: Bool = false) -> Bool? {
+        guard read else { return nil }
+        if let p = focusPID, p == selfPID { return false }
+        let ownFocus = focusPID == nil || focusPID == frontPID
+        let isText: Bool? = editable ? true : (ownFocus ? false : nil)
+        return opaqueGuest && isText == false ? nil : isText
+    }
+
+    /// The focus belongs to another app than the one in front (and isn't Blurt's own): a non-activating panel has the
+    /// keyboard — or Accessibility reported a focus the keyboard isn't at (a moment after a switch). Such a paste is
+    /// believed only once its field shows the text.
+    public static func isForeign(focusPID: Int32?, frontPID: Int32?, selfPID: Int32? = nil) -> Bool {
+        guard let p = focusPID else { return false }
+        return p != frontPID && p != selfPID
+    }
 }
 
 /// ⌥C / ⌥T (docs/design/screen-text.md §Paste): whether the text read from the screen (or its translation) is also
@@ -174,10 +201,13 @@ public enum DictationSendPolicy {
     /// (Return would send without it), not into a focus read as no text field (it would rename the selected file or
     /// follow a link). Also after a switch: the text went into the app in front and Return follows it there — by the
     /// double tap the user is in that app and sees what was recognised (2026-10-31, the founder). The checks of `decide`
-    /// (secure input, Blurt in front …) still come when Return is pressed.
-    public static func queued(pasted: Bool, noField: Bool) -> Decision {
+    /// (secure input, Blurt in front …) still come when Return is pressed. `unseen`: the text went to another app's
+    /// focus than the one in front (DictationPastePolicy.isForeign) and that field never showed it — the keyboard may
+    /// be elsewhere (a desktop where Return renames the selected file), so no Return.
+    public static func queued(pasted: Bool, noField: Bool, unseen: Bool = false) -> Decision {
         guard pasted else { return .skip(reason: "not_pasted") }
         if noField { return .skip(reason: "no_field") }
+        if unseen { return .skip(reason: "not_seen") }
         return .press
     }
 }

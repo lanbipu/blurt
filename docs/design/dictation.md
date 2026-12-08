@@ -1008,6 +1008,24 @@ piece is all still to do), interim decodes on and off alternately, 4 takes each 
      history and the island says "光标在密码框里，没有输入" with **复制** — what was said there by accident never
      lands on the clipboard by itself, where clipboard managers keep it (v0.9 dogfood);
    - Accessibility isn't granted (a posted ⌘V wouldn't arrive).
+   **Whether the focus is a text field** (`DictationPastePolicy.focusIsText`, `testFocusIsTextFollowsTheKeyboardFocus`)
+   only confirms the paste and decides `no_field` (「未找到输入框」, a double tap's Return held, ⌥C / ⌥T copy-only). It
+   follows the system-wide focused element, which is where the keyboard — and ⌘V — goes, also when it belongs to
+   another app than `frontmostApplication`: a non-activating panel (Things' Quick Entry on Ctrl+Space, Raycast,
+   Alfred) takes the keyboard while the app the user was in stays in front. Editable there → a text field; not
+   editable → unknown (`nil`), never `no_field`. Until 2026-12-08 such a focus counted as "no field" (its pid ≠ the
+   front app's): dictating into Things' Quick Entry over Ghostty typed the text and then said 「未找到输入框」.
+   - **Believed once seen** (`DictationPastePolicy.isForeign`, `testForeignFocusReturnsOnlyOnceSeen`): Accessibility
+     can also report a focus the keyboard isn't at (a moment after a switch). So a paste into another app's field is
+     confirmed only when that field shows the text (read before ⌘V, also with learning and context off; up to
+     `confirmTimeout`); never seen → "Copy again" and a double tap's Return is not pressed (`not_seen`: on a desktop
+     it would rename the selected file). No paste bridge for such a focus: ⌘V goes to the panel, not the VM guest.
+   - Blurt's own panels (the island) with the keyboard stay "no field" (`selfPID`).
+   - **The take's app is the panel's** (`DictationFrontApp.keyboardApp`): Accessibility's focused application when
+     it isn't the one in front. An ordinary app's panel (Things) gives the take its style, History row and ⌥L
+     (`DictationFrontApp.current`); an agent's (Raycast, Alfred) doesn't, as for Spotlight. The app-switch check
+     (`currentFrontKey`) and the double tap's "right after a take, in this app" (`DictationSendRule`) compare the
+     app the keyboard goes to.
 4. Restore the old pasteboard once the paste has landed — 0.15 s after the field shows the text, or 1.5 s after
    ⌘V when the field can't be read (WeChat, Electron) — unless something else has changed it since (before: a fixed
    0.6 s that a slow app could beat, then paste — and send — the user's old clipboard). A double tap's Return goes

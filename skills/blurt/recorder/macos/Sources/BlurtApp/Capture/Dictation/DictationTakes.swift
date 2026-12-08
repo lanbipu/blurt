@@ -562,7 +562,8 @@ extension Dictation {
                 // not pasted (a password field, Blurt in front …): Return would send without it; no field in focus: it
                 // would act on whatever is (rename the file selected on the desktop, follow a link). The one line
                 // below says so. Another app than the one the take started in gets Return as any app in front
-                switch DictationSendPolicy.queued(pasted: result == .pasted, noField: DictationInsert.lastNoField) {
+                switch DictationSendPolicy.queued(pasted: result == .pasted, noField: DictationInsert.lastNoField,
+                                                  unseen: DictationInsert.lastUnseen) {
                 case .press: self.pressReturn(after: "paste"); sent = true
                 case .skip(let why): emit(["event": "dictation_send", "result": "skipped", "why": why, "after": "paste"])
                 }
