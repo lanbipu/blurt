@@ -71,7 +71,15 @@
 }
 .pg-caps {
   display: inline-flex;
+  align-items: center;
   gap: 3px;
+  flex: none;
+}
+.pg-cap-sep {
+  color: var(--mute);
+  font-size: 11px;
+  padding: 0 2px;
+  user-select: none;
 }
 .app .pg-caps kbd {
   font: 500 11.5px var(--font);
@@ -83,6 +91,7 @@
   min-width: 20px;
   text-align: center;
   line-height: 18px;
+  white-space: nowrap;
 }
 .app button.pg-link {
   background: none;

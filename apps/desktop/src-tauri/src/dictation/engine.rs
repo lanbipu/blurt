@@ -439,14 +439,15 @@ struct Engine {
     next: u64,
     level_at: Instant,
     mic_name: String,
-    /// the dictation key's state as last reported (hook or window): a forwarded repeat of it is dropped
-    key_down: bool,
-    /// true when the current `key_down` originated from `Msg::Forwarded` rather than the hook (so forwarded `"Other"`
+    /// bitmask of dictation keys currently down (hook or window): a forwarded repeat of one already down is dropped
+    held_ours: u8,
+    /// bitmask of dictation keys currently down from `Msg::Forwarded` rather than the hook (so forwarded `"Other"`
     /// events cancel a chord without duplicating keys the hook already delivered)
-    forwarded_down: bool,
-    /// when `Msg::Key` last observed our dictation key (guards against a lagged WebView2 `Msg::Forwarded` keydown
-    /// arriving after `Msg::Key` already finished a quick tap, which would otherwise read as a phantom double tap)
-    last_hook_ours: Option<Instant>,
+    forwarded_ours: u8,
+    /// per-key timestamp when `Msg::Key` last observed each dictation key (guards against a lagged WebView2
+    /// `Msg::Forwarded` keydown for the same key arriving after `Msg::Key` already finished a quick tap, without
+    /// dropping cross-key taps from another dictation key within 150 ms)
+    last_hook_ours: [Option<Instant>; 4],
     /// the last key that went down (Esc or another key: a cancel's reason)
     last_key: u32,
     /// takes stopped on their way by Esc, kept for Undo: (when, what Undo needs)
@@ -505,25 +506,59 @@ fn audio_dir() -> PathBuf {
     paths::blurt_home().join("dictation").join("audio")
 }
 
-/// The dictation key's name in a line ("Right Ctrl to finish"). In Chinese, templates put a Chinese character
-/// directly before `{key}` and a space after it ("按{key} 结束"), so ASCII-initial names carry a leading space.
-fn key_label(k: Key) -> String {
-    let zh = crate::l10n::lang() == "zh-Hans";
-    match (k, zh) {
-        (Key::RightCtrl, false) => "Right Ctrl".into(),
-        (Key::RightCtrl, true) => "右 Ctrl".into(),
-        (Key::Fn, false) => "Fn".into(),
-        (Key::Fn, true) => " Fn".into(),
-        (Key::RightAlt, false) => "Right Alt".into(),
-        (Key::RightAlt, true) => "右 Alt".into(),
-        (Key::EitherAlt, false) => "Alt".into(),
-        (Key::EitherAlt, true) => " Alt".into(),
+/// Slot index (0..4) per dictation virtual-key code for `Engine::last_hook_ours`.
+fn code_slot(code: u32) -> Option<usize> {
+    match code {
+        vk::RCONTROL => Some(0),
+        vk::FN => Some(1),
+        vk::RMENU => Some(2),
+        vk::LMENU => Some(3),
+        _ => None,
     }
 }
 
-/// The translate toggle key's name ("Left Ctrl" when Right Ctrl is the dictation key, else "Ctrl").
-fn translate_key_label(k: Key) -> &'static str {
-    if k == Key::RightCtrl {
+/// Compact bit per dictation virtual-key code for `Engine::held_ours` / `forwarded_ours`.
+fn code_bit(code: u32) -> u8 {
+    code_slot(code).map_or(0, |i| 1 << i)
+}
+
+/// Bitmask of `code_bit` values active under `mask`.
+fn active_code_bits(mask: super::trigger::KeyMask) -> u8 {
+    (mask.uses_right_ctrl() as u8)
+        | ((mask.uses_fn() as u8) << 1)
+        | ((mask.uses_right_alt() as u8) << 2)
+        | ((mask.uses_left_alt() as u8) << 3)
+}
+
+fn single_key_label(k: Key, zh: bool) -> &'static str {
+    match (k, zh) {
+        (Key::RightCtrl, false) => "Right Ctrl",
+        (Key::RightCtrl, true) => "右 Ctrl",
+        (Key::Fn, false) => "Fn",
+        (Key::Fn, true) => " Fn",
+        (Key::RightAlt, false) => "Right Alt",
+        (Key::RightAlt, true) => "右 Alt",
+        (Key::EitherAlt, false) => "Alt",
+        (Key::EitherAlt, true) => " Alt",
+    }
+}
+
+/// The dictation key's name in a line ("Right Ctrl to finish", or "Right Ctrl or Fn" when a secondary key is set).
+/// In Chinese, templates put a Chinese character directly before `{key}` and a space after it ("按{key} 结束"), so
+/// ASCII-initial names carry a leading space.
+fn key_label(primary: Key, secondary: Option<Key>) -> String {
+    let zh = crate::l10n::lang() == "zh-Hans";
+    let a = single_key_label(primary, zh);
+    match Key::normalize_secondary(secondary, primary) {
+        Some(s) if zh => format!("{a} 或{}", single_key_label(s, zh)),
+        Some(s) => format!("{a} or {}", single_key_label(s, zh)),
+        None => a.into(),
+    }
+}
+
+/// The translate toggle key's name ("Left Ctrl" when Right Ctrl is either dictation key, else "Ctrl").
+fn translate_key_label(primary: Key, secondary: Option<Key>) -> &'static str {
+    if super::trigger::KeyMask::from_keys(primary, Key::normalize_secondary(secondary, primary)).uses_right_ctrl() {
         if crate::l10n::lang() == "zh-Hans" { "左 Ctrl" } else { "Left Ctrl" }
     } else {
         "Ctrl"
@@ -824,7 +859,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     let prefs = Prefs::from_json(&cfg());
     let t = make_trigger(&prefs);
     keys_win::CANCEL_MODS.store(cancel_mods(&prefs), SeqCst);
-    keys_win::DICTATION_KEY.store(prefs.key.to_u8(), SeqCst);
+    keys_win::DICTATION_KEY.store(prefs.key_mask().to_u8(), SeqCst);
     let mut e = Engine {
         app: app.clone(),
         tx: tx.clone(),
@@ -838,9 +873,9 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         next: 1,
         level_at: Instant::now(),
         mic_name: String::new(),
-        key_down: false,
-        forwarded_down: false,
-        last_hook_ours: None,
+        held_ours: 0,
+        forwarded_ours: 0,
+        last_hook_ours: [None; 4],
         last_key: 0,
         cancelled: vec![],
         failed: VecDeque::new(),
@@ -944,7 +979,7 @@ fn prewarm(runner: &crate::scripts::Runner) {
 
 /// The trigger as the settings say (key, mode, double-tap send, Shift / Ctrl single or double).
 fn make_trigger(p: &Prefs) -> DictationTrigger {
-    let mut t = DictationTrigger::new(p.key, p.mode);
+    let mut t = DictationTrigger::with_secondary(p.key, p.secondary_key, p.mode);
     t.double_tap_window = DictationTrigger::window(keys_win::double_tap_window());
     t.modifier_tap_shift = p.modifier_tap_shift;
     t.modifier_tap_command = p.modifier_tap_command;
@@ -984,12 +1019,19 @@ impl Engine {
                     if super::voice::key(k.code, k.down, time) {
                         continue;
                     }
-                    let ours = self.trigger.key.codes().contains(&k.code);
+                    let ours = self.trigger.matches_code(k.code);
                     if ours {
-                        self.key_down = k.down;
-                        self.forwarded_down = false;
-                        self.last_hook_ours = Some(Instant::now());
-                        crate::onboarding::dictation_key(&self.app, k.down); // the Welcome's "press it" check
+                        let bit = code_bit(k.code);
+                        if k.down {
+                            self.held_ours |= bit;
+                        } else {
+                            self.held_ours &= !bit;
+                        }
+                        self.forwarded_ours &= !bit;
+                        if let Some(slot) = code_slot(k.code) {
+                            self.last_hook_ours[slot] = Some(Instant::now());
+                        }
+                        crate::onboarding::dictation_key(&self.app, self.held_ours != 0); // the Welcome's "press it" check
                     } else if k.down {
                         self.last_key = k.code;
                         self.key_after_copy = true;
@@ -1021,22 +1063,33 @@ impl Engine {
                         continue;
                     }
                     if code == 0 {
-                        if down && self.forwarded_down {
+                        if down && self.forwarded_ours != 0 {
                             // Another key or click joined a forwarded press (e.g. Right Ctrl+C in Blurt's own window)
                             let out = self.trigger.handle(Event::Key { code: 0x00FF, down: true, time: keys_win::now() });
                             self.apply(out);
                         }
                         continue;
                     }
-                    if down == self.key_down || !self.trigger.key.codes().contains(&code) {
-                        continue; // the hook had it (or not the dictation key)
+                    let bit = code_bit(code);
+                    let was_down = self.held_ours & bit != 0;
+                    if down == was_down || !self.trigger.matches_code(code) {
+                        continue; // the hook had it (or not one of the dictation keys)
                     }
-                    if down && self.last_hook_ours.is_some_and(|t| t.elapsed() < Duration::from_millis(150)) {
-                        continue; // lagged WebView2 keydown after the hook already handled a quick tap
+                    if down
+                        && code_slot(code)
+                            .and_then(|s| self.last_hook_ours[s])
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(150))
+                    {
+                        continue; // lagged WebView2 keydown after the hook already handled a quick tap of this key
                     }
-                    self.key_down = down;
-                    self.forwarded_down = down;
-                    crate::onboarding::dictation_key(&self.app, down);
+                    if down {
+                        self.held_ours |= bit;
+                        self.forwarded_ours |= bit;
+                    } else {
+                        self.held_ours &= !bit;
+                        self.forwarded_ours &= !bit;
+                    }
+                    crate::onboarding::dictation_key(&self.app, self.held_ours != 0);
                     let out = self.trigger.handle(Event::Key { code, down, time: keys_win::now() });
                     self.apply(out);
                 }
@@ -1097,10 +1150,10 @@ impl Engine {
             return;
         }
         let rebuild = new.trigger_changed(&self.prefs);
-        let key_changed = new.key != self.prefs.key;
+        let key_changed = new.key != self.prefs.key || new.secondary_key != self.prefs.secondary_key;
         self.prefs = new;
         keys_win::CANCEL_MODS.store(cancel_mods(&self.prefs), SeqCst);
-        keys_win::DICTATION_KEY.store(self.prefs.key.to_u8(), SeqCst);
+        keys_win::DICTATION_KEY.store(self.prefs.key_mask().to_u8(), SeqCst);
         if rebuild {
             if self.take.is_some() && key_changed {
                 self.trigger.reset(false, false);
@@ -1117,12 +1170,23 @@ impl Engine {
         self.reload();
         if self.rebuild && self.take.is_none() && !self.trigger.armed_down() {
             self.rebuild = false;
-            let pending = self.trigger.pending;
-            self.trigger = make_trigger(&self.prefs);
-            self.trigger.pending = pending;
-            self.key_down = false;
-            self.forwarded_down = false;
-            self.last_hook_ours = None;
+            self.trigger.apply_prefs(
+                self.prefs.key,
+                self.prefs.secondary_key,
+                self.prefs.mode,
+                self.prefs.double_tap_send,
+                DictationTrigger::window(keys_win::double_tap_window()),
+                self.prefs.modifier_tap_shift,
+                self.prefs.modifier_tap_command,
+            );
+            let active = active_code_bits(self.prefs.key_mask());
+            self.held_ours &= active;
+            self.forwarded_ours &= active;
+            for (slot, ts) in self.last_hook_ours.iter_mut().enumerate() {
+                if active & (1 << slot) == 0 {
+                    *ts = None;
+                }
+            }
         }
         let out = self.trigger.handle(Event::Tick { time: keys_win::now() });
         if !out.is_empty() {
@@ -1135,7 +1199,7 @@ impl Engine {
                 let sent_since = self.last_send_at.is_some_and(|s| s > at);
                 if !sent_since && self.take.is_none() && !said_today("miss_hold") {
                     mark_said("miss_hold");
-                    say(&self.app, "dictation.toast.hold_mode", json!({"key": key_label(self.trigger.key)}), "dictation.miss", 4000, None, false);
+                    say(&self.app, "dictation.toast.hold_mode", json!({"key": key_label(self.trigger.key, self.trigger.secondary_key)}), "dictation.miss", 4000, None, false);
                 }
             }
         }
@@ -1147,6 +1211,7 @@ impl Engine {
         }
         // the oldest take still on its way 3 s after its stop: say so, with the way out
         let key = self.trigger.key;
+        let secondary_key = self.trigger.secondary_key;
         if let Some(t) = self.flight.front_mut() {
             if !t.slow_said && t.waiting() && t.stopped_at.is_some_and(|s| s.elapsed().as_secs_f64() >= flow::SLOW_AFTER) {
                 t.slow_said = true;
@@ -1200,7 +1265,7 @@ impl Engine {
                     *shown.entry(tip.as_str().into()).or_insert(0) += 1;
                     save_tips(&shown);
                     match tip {
-                        Tip::Send => say(&self.app, "dictation.tip.send", json!({"key": key_label(key)}), keys::TIP, 3000, None, true),
+                        Tip::Send => say(&self.app, "dictation.tip.send", json!({"key": key_label(key, secondary_key)}), keys::TIP, 3000, None, true),
                         Tip::List => say(&self.app, "dictation.tip.list", json!({}), keys::TIP, 3000, None, true),
                         Tip::Reformat => {
                             if let Some(k) = reformat_key() {
@@ -1219,7 +1284,7 @@ impl Engine {
     fn missed(&mut self) {
         match self.trigger.take_miss() {
             Some(Miss::HeldInTapMode) => {
-                say(&self.app, "dictation.toast.tap_mode", json!({"key": key_label(self.trigger.key)}), "dictation.miss", 4000, None, false)
+                say(&self.app, "dictation.toast.tap_mode", json!({"key": key_label(self.trigger.key, self.trigger.secondary_key)}), "dictation.miss", 4000, None, false)
             }
             Some(Miss::TappedInHoldMode) => self.miss_hold_at = Some(Instant::now()),
             None => {}
@@ -1291,7 +1356,7 @@ impl Engine {
     /// How the keys of remembered_line are pressed, as the settings say ("double-tap Shift").
     fn press_of(&self, keys: &str) -> String {
         let tap = if keys == "Ctrl" { self.prefs.modifier_tap_command } else { self.prefs.modifier_tap_shift };
-        let ctrl = translate_key_label(self.prefs.key);
+        let ctrl = translate_key_label(self.prefs.key, self.prefs.secondary_key);
         let label = match keys {
             "Ctrl" => ctrl.to_string(),
             "Shift / Ctrl" => format!("Shift / {ctrl}"),
@@ -1312,7 +1377,7 @@ impl Engine {
             return;
         }
         let _ = super::commands::set_dictation("translate_hint_shown", json!(shown + 1));
-        let press = modifier_press(translate_key_label(self.prefs.key), self.prefs.modifier_tap_command == super::trigger::ModifierTap::Double);
+        let press = modifier_press(translate_key_label(self.prefs.key, self.prefs.secondary_key), self.prefs.modifier_tap_command == super::trigger::ModifierTap::Double);
         let target = cfg().get("translate_target").and_then(Value::as_str).unwrap_or("auto").to_string();
         let into = target.split('|').next().unwrap_or("auto");
         if into == "auto" {
@@ -1382,7 +1447,12 @@ impl Engine {
                 }
                 let codes = self.trigger.key.codes();
                 let code = codes[codes.len() - 1];
-                self.key_down = down;
+                let bit = code_bit(code);
+                if down {
+                    self.held_ours |= bit;
+                } else {
+                    self.held_ours &= !bit;
+                }
                 let out = self.trigger.handle(Event::Key { code, down, time: keys_win::now() });
                 self.apply(out);
                 self.missed();
@@ -1592,7 +1662,7 @@ impl Engine {
             Some(RunawayNotice::StillListening) => say(
                 &self.app,
                 "dictation.toast.still_listening",
-                json!({"key": key_label(self.trigger.key), "cancel": self.prefs.cancel_key.label()}),
+                json!({"key": key_label(self.trigger.key, self.trigger.secondary_key), "cancel": self.prefs.cancel_key.label()}),
                 keys::LISTENING,
                 4000,
                 None,
@@ -2387,7 +2457,7 @@ impl Engine {
                         let size = model_size(&id);
                         match super::commands::model_download(self.app.clone(), id) {
                             Ok(()) => say(&self.app, if size.is_some() { "dictation.toast.model_started.size" } else { "dictation.toast.model_started" },
-                                          json!({"key": key_label(self.trigger.key), "size": size.unwrap_or_default()}), keys::MODEL, 5000,
+                                          json!({"key": key_label(self.trigger.key, self.trigger.secondary_key), "size": size.unwrap_or_default()}), keys::MODEL, 5000,
                                           Some(("dictation.models".to_string(), "dictation.toast.model_downloading.action")), false),
                             // one is coming down already: how far it is
                             Err(_) if super::commands::downloading() => say_no_model(&self.app, "dictation.toast.no_model", 4000),

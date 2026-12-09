@@ -7,7 +7,7 @@
 use serde_json::Value;
 
 use super::apps::{self, Category};
-use super::trigger::{Key, Mode, ModifierTap};
+use super::trigger::{Key, KeyMask, Mode, ModifierTap};
 
 /// The key that cancels a take (`cancel_key`): Esc, or Ctrl+Esc / Shift+Esc for people whose Esc means something in
 /// the app they dictate into (Claude Code: Esc stops the running turn). Plain Esc is then any other key.
@@ -180,6 +180,7 @@ impl Styles {
 pub struct Prefs {
     pub enabled: bool,
     pub key: Key,
+    pub secondary_key: Option<Key>,
     pub mode: Mode,
     pub cancel_key: CancelKey,
     pub double_tap_send: bool,
@@ -206,9 +207,12 @@ impl Prefs {
         let b = |k: &str, def: bool| d.get(k).and_then(Value::as_bool).unwrap_or(def);
         let s = |k: &str| d.get(k).and_then(Value::as_str);
         let tap = s("modifier_tap").and_then(ModifierTap::from_config).unwrap_or(super::trigger::DictationTrigger::SHIPPED_MODIFIER_TAP);
+        let key = s("key").and_then(Key::from_config).unwrap_or_default();
+        let secondary_key = Key::normalize_secondary(s("secondary_key").and_then(Key::from_config), key);
         Prefs {
             enabled: b("enabled", true),
-            key: s("key").and_then(Key::from_config).unwrap_or_default(),
+            key,
+            secondary_key,
             mode: s("mode").and_then(Mode::from_config).unwrap_or(Mode::Auto),
             cancel_key: s("cancel_key").and_then(CancelKey::from_config).unwrap_or_default(),
             double_tap_send: b("double_tap_send", true),
@@ -226,10 +230,15 @@ impl Prefs {
         }
     }
 
+    pub fn key_mask(&self) -> KeyMask {
+        KeyMask::from_keys(self.key, self.secondary_key)
+    }
+
     /// The key or how it starts changed: the trigger is made again (a take listening is stopped first when the key
     /// changed — the key it started with no longer stops it; the Mac's `DictationFnClash.keyChangeEndsTake`).
     pub fn trigger_changed(&self, before: &Prefs) -> bool {
         self.key != before.key
+            || self.secondary_key != before.secondary_key
             || self.mode != before.mode
             || self.double_tap_send != before.double_tap_send
             || self.modifier_tap_shift != before.modifier_tap_shift
@@ -419,5 +428,28 @@ mod tests {
         assert!(!translates(translate(false, 1, Some(&t), "slack").as_ref(), "slack"));
         assert!(translate(true, 0, None, "slack").is_none());
         assert!(remind(None) && remind(Some(4000.0)) && !remind(Some(60.0)));
+    }
+
+    #[test]
+    fn secondary_key_normalization_and_trigger_changed() {
+        let base = Prefs::from_json(&json!({}));
+        assert_eq!(base.key, Key::RightCtrl);
+        assert_eq!(base.secondary_key, None);
+
+        let dual = Prefs::from_json(&json!({"key": "right_ctrl", "secondary_key": "fn"}));
+        assert_eq!(dual.secondary_key, Some(Key::Fn));
+        assert!(dual.trigger_changed(&base));
+
+        // overlapping choices are dropped cleanly
+        let same = Prefs::from_json(&json!({"key": "right_ctrl", "secondary_key": "right_ctrl"}));
+        assert_eq!(same.secondary_key, None);
+        assert!(!same.trigger_changed(&base));
+
+        let alt_overlap = Prefs::from_json(&json!({"key": "right_option", "secondary_key": "either_option"}));
+        assert_eq!(alt_overlap.key, Key::RightAlt);
+        assert_eq!(alt_overlap.secondary_key, None);
+
+        let mask = dual.key_mask();
+        assert!(mask.uses_right_ctrl() && mask.uses_fn() && !mask.uses_right_alt());
     }
 }

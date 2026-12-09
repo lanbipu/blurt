@@ -233,6 +233,14 @@ final class Dictation {
     static var enabled: Bool { settings["enabled"] as? Bool ?? true }
     /// Fn unless the user picked another key (≤ 0.8 stored nothing for right ⌥, the old default: they get Fn now)
     static var key: DictationTrigger.Key { DictationTrigger.Key(rawValue: settings["key"] as? String ?? "") ?? .fn }
+    /// Optional second dictation key (record.dictation.secondary_key): normalized against `key` (nil when absent or overlapping).
+    static var secondaryKey: DictationTrigger.Key? {
+        DictationTrigger.Key.normalizedSecondary((settings["secondary_key"] as? String).flatMap(DictationTrigger.Key.init), primary: key)
+    }
+    /// Every active dictation key in order (primary, plus optional non-overlapping secondary).
+    static var activeKeys: [DictationTrigger.Key] { secondaryKey.map { [key, $0] } ?? [key] }
+    /// Whether Fn is configured as either the primary or secondary dictation key.
+    static var usesFn: Bool { activeKeys.contains(.fn) }
     static var mode: DictationTrigger.Mode { DictationTrigger.Mode(rawValue: settings["mode"] as? String ?? "") ?? .auto }
     /// With Fn: an active tap keeps the Fn press from macOS's own 🌐 action (needs Accessibility)
     static var fnCapture: Bool { settings["fn_capture"] as? Bool ?? true }
@@ -576,7 +584,7 @@ final class Dictation {
     private var applied: NSDictionary?
     private static var applySettings: NSDictionary {
         let s = settings
-        return ["enabled", "key", "mode", "double_tap_send", "retention_days", "fn_capture", "modifier_tap", "modifier_tap_shift", "modifier_tap_command",
+        return ["enabled", "key", "secondary_key", "mode", "double_tap_send", "retention_days", "fn_capture", "modifier_tap", "modifier_tap_shift", "modifier_tap_command",
                 "modifier_double_tap_window_s", "modifier_cooldown_s"].reduce(into: [String: Any]()) { $0[$1] = s[$1] } as NSDictionary
     }
 
@@ -596,8 +604,9 @@ final class Dictation {
         DictationFrontApp.watch()
         applied = Dictation.applySettings
         DictationHistory.shared.keepNothing = Dictation.retentionDays == 0
-        let keyBefore = trigger.key
+        let keysBefore = trigger.activeKeys
         trigger.key = Dictation.key
+        trigger.secondaryKey = Dictation.secondaryKey
         trigger.mode = Dictation.mode
         trigger.doubleTap = Dictation.doubleTapSend
         trigger.doubleTapWindow = DictationTrigger.sendWindow
@@ -605,38 +614,41 @@ final class Dictation {
         trigger.modifierTapCommand = Dictation.modifierTapCommand
         trigger.modifierDoubleTapWindow = Dictation.modifierDoubleTapWindow
         trigger.modifierCooldown = Dictation.modifierCooldown
-        keys.watchedKeyCodes = trigger.key.keyCodes
-        keys.wantsFilter = Dictation.enabled && trigger.key == .fn && Dictation.fnCapture
-        // another running Blurt (a release next to a dev build) already listens to this key: it keeps it — two
+        keys.watchedKeyCodes = trigger.keyCodes
+        keys.wantsFilter = Dictation.enabled && trigger.usesFn && Dictation.fnCapture
+        // another running Blurt (a release next to a dev build) already listens to an overlapping key: it keeps it — two
         // listeners would both type — and this one takes over when that one quits (App.otherInstancesChanged)
         let hk = Hotkeys.shared
         hk.testBuild = DictationInsert.testMode
-        deferredTo = Dictation.enabled && hk.resident ? hk.dictationOwner(trigger.key.rawValue) : nil
+        let rawKeys = trigger.activeKeys.map(\.rawValue)
+        deferredTo = Dictation.enabled && hk.resident ? hk.dictationOwner(rawKeys) : nil
         if Dictation.enabled && deferredTo == nil {
             // DictationKeys polls (and listens for Blurt being activated) until the key is heard everywhere; test
             // builds only simulate macOS, and only when a test says something about it
             keys.start()
-            hk.dictationKey = keys.installed ? trigger.key.rawValue : nil     // published only while it is heard
+            hk.dictationKeys = keys.installed ? rawKeys : []     // published only while heard
         } else {
             keys.stop()
-            hk.dictationKey = nil
+            hk.dictationKeys = []
             // a take still listening ends here as if its key came up (what was said goes in); the takes already on
             // their way finish and paste — they belong to the app they started in, whoever has the key now (v0.9
             // dogfood: another Blurt quitting threw a finished take away, its audio deleted under the CLI)
             if listening { trigger.reset(active: false); stop() }
         }
         // the key changed while a take listens (Settings, the Fn-clash notice's "Use Right Option"): the key it started
-        // with no longer stops it, so it ends here as if that key came up — what was said goes in (v0.9 review: a Fn
+        // with may no longer stop it, so it ends here as if that key came up — what was said goes in (v0.9 review: a Fn
         // take left listening with no key to stop it)
-        if DictationFnClash.keyChangeEndsTake(listening: listening, from: keyBefore, to: trigger.key) {
-            emit(["event": "dictation_key_changed_mid_take", "id": entryID, "from": keyBefore.rawValue, "to": trigger.key.rawValue])
+        if DictationFnClash.keyChangeEndsTake(listening: listening, from: keysBefore, to: trigger.activeKeys) {
+            emit(["event": "dictation_key_changed_mid_take", "id": entryID,
+                  "from": keysBefore.map(\.rawValue).joined(separator: "+"),
+                  "to": rawKeys.joined(separator: "+")])
             trigger.reset(active: false)
             stop()
         }
         lastAccess = access
         NotificationCenter.default.post(name: Dictation.settingsChanged, object: nil)
         emit(["event": "dictation_keys", "enabled": Dictation.enabled, "tap": keys.installed, "listener": keys.kind.rawValue,
-              "key": trigger.key.rawValue, "filter": keys.filtering,
+              "key": trigger.key.rawValue, "secondary_key": trigger.secondaryKey?.rawValue ?? NSNull(), "filter": keys.filtering,
               "mode": trigger.mode.rawValue, "double_tap": trigger.doubleTap, "double_tap_window": trigger.doubleTapWindow, "input_monitoring": DictationKeys.inputMonitoring, "accessibility": DictationKeys.accessibility,
               "test_mode": DictationInsert.testMode, "deferred_to": deferredTo.map { Int($0) } ?? NSNull()])
     }
@@ -673,9 +685,10 @@ final class Dictation {
         // listening), publish it; not heard any more: unpublish, so another instance that can hear it takes over
         let hk = Hotkeys.shared
         if Dictation.enabled, hk.resident, deferredTo == nil {
-            let heard = keys.installed ? trigger.key.rawValue : nil
-            if heard != nil, hk.dictationKey == nil, hk.dictationOwner(trigger.key.rawValue) != nil { return checkOwner(via: "heard") }
-            hk.dictationKey = heard
+            let rawKeys = trigger.activeKeys.map(\.rawValue)
+            let heard = keys.installed ? rawKeys : []
+            if !heard.isEmpty, hk.dictationKeys.isEmpty, hk.dictationOwner(rawKeys) != nil { return checkOwner(via: "heard") }
+            hk.dictationKeys = heard
         }
         let now = access
         if let before = lastAccess, DictationAccess.confirm(before: before, after: now) { confirmOn() }
@@ -694,7 +707,7 @@ final class Dictation {
     func checkOwner(via why: String) {
         guard Dictation.enabled else { return }
         let before = deferredTo
-        let owner = Hotkeys.shared.dictationOwner(trigger.key.rawValue)
+        let owner = Hotkeys.shared.dictationOwner(trigger.activeKeys.map(\.rawValue))
         guard owner != before else { return }
         apply()
         emit(["event": "dictation_owner", "via": why, "deferred_to": deferredTo.map { Int($0) } ?? NSNull(),
@@ -771,7 +784,7 @@ final class Dictation {
     /// the Fn take listened left it with no key to stop it.
     func fnClashNotice(via: String) {
         guard Dictation.enabled, deferredTo == nil else { return }
-        let apps = DictationFnClash.toMention(key: trigger.key, running: SystemAccess.fnClashApps,
+        let apps = DictationFnClash.toMention(keys: trigger.activeKeys, running: SystemAccess.fnClashApps,
                                              saidToday: { Dictation.saidToday("fn_clash_\($0)") })
         switch DictationFnClash.moment(apps: apps, listening: listening) {
         case .none: return
@@ -781,10 +794,18 @@ final class Dictation {
         for a in apps { _ = Dictation.onceADay("fn_clash_\(a)") }
         emit(["event": "dictation_fn_clash", "apps": apps, "via": via])
         var t = Island.Toast(text: Loc.t("dictation.toast.fn_clash", table: "Dictation", apps.joined(separator: T("settings.perm.list_sep"))),
-                             actionTitle: Loc.t("dictation.toast.fn_clash.switch", table: "Dictation"), action: {
-            Dictation.set("key", DictationTrigger.Key.rightOption.rawValue)
+                             actionTitle: Loc.t(Dictation.secondaryKey == nil ? "dictation.toast.fn_clash.switch" : "dictation.toast.fn_clash.drop_fn",
+                                                table: "Dictation"), action: {
+            if Dictation.key == .fn {
+                let next = Dictation.secondaryKey ?? .rightOption
+                Dictation.set("key", next.rawValue)
+                Dictation.set("secondary_key", nil)
+                emit(["event": "dictation_setting", "key": "key", "value": next.rawValue, "via": "fn_clash"])
+            } else if Dictation.secondaryKey == .fn {
+                Dictation.set("secondary_key", nil)
+                emit(["event": "dictation_setting", "key": "secondary_key", "value": "default", "via": "fn_clash"])
+            }
             Dictation.shared.apply()
-            emit(["event": "dictation_setting", "key": "key", "value": "right_option", "via": "fn_clash"])
         })
         t.secondTitle = Loc.t("dictation.toast.fn_clash.settings", table: "Dictation")
         t.second = { AppEnvironment.settings?.show(pane: "dictation") }
@@ -806,7 +827,7 @@ final class Dictation {
     }
 
     /// The key's name for a picker or a field ("Right Option", "Fn", "Either Option Key").
-    static var keyName: String { keyName(key) }
+    static var keyName: String { keyName(key, secondaryKey) }
     static func keyName(_ k: DictationTrigger.Key) -> String {
         switch k {
         case .rightOption: return Loc.t("dictation.key.right_option", table: "Dictation")
@@ -814,8 +835,26 @@ final class Dictation {
         case .eitherOption: return Loc.t("dictation.key.either_option", table: "Dictation")
         }
     }
+    static func keyName(_ primary: DictationTrigger.Key, _ secondary: DictationTrigger.Key?) -> String {
+        guard let s = DictationTrigger.Key.normalizedSecondary(secondary, primary: primary) else { return keyName(primary) }
+        return KeyCaps.Alternatives.spoken(keyCapNames(primary, s))
+    }
+    /// Compact label for one keycap chip ("Fn", "Right Option", "Either Option" / "Fn", "右 Option", "任一 Option").
+    static func keyCapName(_ k: DictationTrigger.Key) -> String {
+        switch k {
+        case .rightOption: return Loc.t("dictation.key.right_option", table: "Dictation")
+        case .fn: return Loc.t("dictation.key.fn", table: "Dictation")
+        case .eitherOption: return Loc.t("dictation.key.either_option.cap", table: "Dictation")
+        }
+    }
+    /// Keycap labels for the active key(s) (1 item for single key, 2 items for dual keys — drawn with "/" between them).
+    static var keyCapNames: [String] { keyCapNames(key, secondaryKey) }
+    static func keyCapNames(_ primary: DictationTrigger.Key, _ secondary: DictationTrigger.Key?) -> [String] {
+        guard let s = DictationTrigger.Key.normalizedSecondary(secondary, primary: primary) else { return [keyCapName(primary)] }
+        return [keyCapName(primary), keyCapName(s)]
+    }
     /// The key's short name, for the island's one line ("tap right Option to talk", "单按右 Option 开始说话").
-    static var keyShort: String { keyShort(key) }
+    static var keyShort: String { keyShort(key, secondaryKey) }
     static func keyShort(_ k: DictationTrigger.Key) -> String {
         switch k {
         case .rightOption: return Loc.t("dictation.key.right_option.short", table: "Dictation")
@@ -823,14 +862,36 @@ final class Dictation {
         case .eitherOption: return Loc.t("dictation.key.either_option.short", table: "Dictation")
         }
     }
+    private static func keyPairShortPart(_ k: DictationTrigger.Key) -> String {
+        switch k {
+        case .rightOption: return Loc.t("dictation.key.right_option.pair_short", table: "Dictation")
+        case .fn: return Loc.t("dictation.key.fn.pair_short", table: "Dictation")
+        case .eitherOption: return Loc.t("dictation.key.either_option.pair_short", table: "Dictation")
+        }
+    }
+    static func keyShort(_ primary: DictationTrigger.Key, _ secondary: DictationTrigger.Key?) -> String {
+        guard let s = DictationTrigger.Key.normalizedSecondary(secondary, primary: primary) else { return keyShort(primary) }
+        return Loc.t("dictation.key.pair.short", table: "Dictation", keyPairShortPart(primary), keyPairShortPart(s))
+    }
     /// The key's name inside a sentence ("Press the right Option key alone", "单独按一下右 Option 键").
-    static var keyInline: String { keyInline(key) }
+    static var keyInline: String { keyInline(key, secondaryKey) }
     static func keyInline(_ k: DictationTrigger.Key) -> String {
         switch k {
         case .rightOption: return Loc.t("dictation.key.right_option.inline", table: "Dictation")
         case .fn: return Loc.t("dictation.key.fn.inline", table: "Dictation")
         case .eitherOption: return Loc.t("dictation.key.either_option.inline", table: "Dictation")
         }
+    }
+    private static func keyPairInlinePart(_ k: DictationTrigger.Key) -> String {
+        switch k {
+        case .rightOption: return Loc.t("dictation.key.right_option.pair_inline", table: "Dictation")
+        case .fn: return Loc.t("dictation.key.fn.pair_inline", table: "Dictation")
+        case .eitherOption: return Loc.t("dictation.key.either_option.pair_inline", table: "Dictation")
+        }
+    }
+    static func keyInline(_ primary: DictationTrigger.Key, _ secondary: DictationTrigger.Key?) -> String {
+        guard let s = DictationTrigger.Key.normalizedSecondary(secondary, primary: primary) else { return keyInline(primary) }
+        return Loc.t("dictation.key.pair.inline", table: "Dictation", keyPairInlinePart(primary), keyPairInlinePart(s))
     }
 
     /// Which polish model would run (installed + selected) — `polish.py models`, off the main thread.
@@ -929,7 +990,7 @@ final class Dictation {
         switch e {
         case let .flags(c, f, at):
             t = at
-            if trigger.key.keyCodes.contains(c) { o["type"] = "dictation_key"; o["flags"] = String(f, radix: 16) } else { o["type"] = "modifier" }
+            if trigger.keyCodes.contains(c) { o["type"] = "dictation_key"; o["flags"] = String(f, radix: 16) } else { o["type"] = "modifier" }
         case let .keyDown(c, at): t = at; o["type"] = c == DictationTrigger.escape ? "esc" : c == 179 ? "globe" : "key"
         case let .mouseDown(at): t = at; o["type"] = "click"
         case let .islandClick(at): t = at; o["type"] = "island"
@@ -1361,9 +1422,10 @@ final class Dictation {
         // IslandToasts.swift). A line left up said the opposite of the listening ears under it (v0.9 dogfood).
         DictationToastKeys.droppedAtStart.forEach { island.dropToasts(key: $0) }
         remindRemembered()          // Structured / Translate still on here from last time: said after an hour's quiet
-        if trigger.key == .fn { fnClashNotice(via: "take") }
+        if trigger.usesFn { fnClashNotice(via: "take") }
         emit(["event": "dictation_start", "id": entryID, "app": front?.localizedName ?? "", "bundle": front?.bundleIdentifier ?? "",
-              "key": trigger.key.rawValue, "mode": trigger.mode.rawValue, "push_to_talk": trigger.pushToTalk,
+              "key": trigger.key.rawValue, "secondary_key": trigger.secondaryKey?.rawValue ?? "none",
+              "mode": trigger.mode.rawValue, "push_to_talk": trigger.pushToTalk,
               "precaptured": adopted, "mic_live": micLive, "pending": queue.count, "style": styleDecision?.style.rawValue ?? "light",
               "style_source": styleDecision?.source.rawValue ?? "default", "category": styleDecision?.category.rawValue ?? "other"])
         if micLive, DictationSound.start.play() { voice?.cueStarted() }

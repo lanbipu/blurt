@@ -225,4 +225,32 @@ final class HotkeysTests: XCTestCase {
         let testMe = R(pid: 200, started: 50, dictation: "fn", test: true)
         XCTAssertEqual(HotkeyCenter.dictationOwner("fn", me: testMe, others: [R(pid: 100, started: 10, dictation: "fn", test: true)]), 100)
     }
+
+    func testDualDictationKeysRegistrationAndOverlapOwnership() {
+        typealias R = HotkeyCenter.Registration
+        let parsed = R(json: ["pid": 42, "started": 100.0, "hotkeys": [], "dictation": "fn", "dictation_keys": ["fn", "right_option"]])
+        XCTAssertEqual(parsed?.dictation, "fn")
+        XCTAssertEqual(parsed?.dictationKeys, ["fn", "right_option"])
+        // legacy instance without dictation_keys (or empty dictation_keys) falls back to [dictation]
+        let legacy = R(json: ["pid": 10, "started": 50.0, "hotkeys": [], "dictation": "right_option"])
+        XCTAssertEqual(legacy?.dictationKeys, ["right_option"])
+        let emptyList = R(json: ["pid": 11, "started": 50.0, "hotkeys": [], "dictation": "fn", "dictation_keys": []])
+        XCTAssertEqual(emptyList?.dictationKeys, ["fn"])
+        // dual keys clash with an earlier instance listening to either key, including physical overlap (either_option vs right_option)
+        let me = R(pid: 200, started: 50, dictation: "fn", dictationKeys: ["fn", "right_option"])
+        XCTAssertEqual(HotkeyCenter.dictationOwner(["fn", "right_option"], me: me,
+                                                   others: [R(pid: 100, started: 10, dictation: "right_option")]), 100)
+        XCTAssertEqual(HotkeyCenter.dictationOwner(["fn", "right_option"], me: me,
+                                                   others: [R(pid: 100, started: 10, dictation: "either_option")]), 100)
+        // multiple rivals: older `me` holding ["fn"] adding right_option must still yield to r2 holding right_option,
+        // even when a younger r1 also lists ["fn"]
+        let olderMe = R(pid: 100, started: 5, dictation: "fn", dictationKeys: ["fn"])
+        let r1 = R(pid: 101, started: 10, dictation: "fn", dictationKeys: ["fn"])
+        let r2 = R(pid: 102, started: 20, dictation: "right_option", dictationKeys: ["right_option"])
+        XCTAssertEqual(HotkeyCenter.dictationOwner(["fn", "right_option"], me: olderMe, others: [r1, r2]), 102)
+        // no clash when another instance listens to a disjoint key
+        let rightOnly = R(pid: 200, started: 50, dictation: "right_option", dictationKeys: ["right_option"])
+        XCTAssertNil(HotkeyCenter.dictationOwner(["right_option"], me: rightOnly,
+                                                 others: [R(pid: 100, started: 10, dictation: "fn")]))
+    }
 }

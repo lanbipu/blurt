@@ -68,6 +68,15 @@ public struct DictationTrigger {
         }
         /// keyDowns that belong to the key's own press: the Globe key's (179) on keyboards that send one with Fn
         var ownKeyDowns: Set<Int> { self == .fn ? [179] : [] }
+        /// Whether this key shares any physical key code with `other` (e.g. right ⌥ overlaps either ⌥).
+        public func overlaps(_ other: Key) -> Bool { !keyCodes.isDisjoint(with: other.keyCodes) }
+        /// Valid choices for a secondary dictation key given `primary` (never overlapping its physical key codes).
+        public static func secondaryChoices(for primary: Key) -> [Key] { allCases.filter { !$0.overlaps(primary) } }
+        /// Normalises an optional secondary key against `primary` (nil if absent or overlapping).
+        public static func normalizedSecondary(_ secondary: Key?, primary: Key) -> Key? {
+            guard let s = secondary, !s.overlaps(primary) else { return nil }
+            return s
+        }
         /// The flag bit that says the key `code` is down: NX_DEVICERALTKEYMASK (right ⌥), NX_DEVICELALTKEYMASK
         /// (left ⌥), NX_SECONDARYFNMASK (Fn).
         static func downMask(_ code: Int) -> UInt64 { code == 61 ? 0x40 : code == 58 ? 0x20 : 0x80_0000 }
@@ -154,8 +163,35 @@ public struct DictationTrigger {
     public var modifierTapShift: ModifierTap = .single
     public var modifierTapCommand: ModifierTap = .single
 
-    public var key: Key
+    public var key: Key {
+        didSet {
+            let norm = Key.normalizedSecondary(secondaryKey, primary: key)
+            if secondaryKey != norm { secondaryKey = norm }
+            reconcileActiveKeys()
+        }
+    }
+    /// Optional second dictation key (record.dictation.secondary_key): fully interchangeable with `key`
+    /// (cross-key hands-free start/stop and double-tap send; both held at once is a chord, not a tap).
+    public var secondaryKey: Key? {
+        didSet {
+            let norm = Key.normalizedSecondary(secondaryKey, primary: key)
+            if secondaryKey != norm { secondaryKey = norm }
+            reconcileActiveKeys()
+        }
+    }
     public var mode: Mode
+
+    /// The active dictation keys in order (primary, plus optional non-overlapping secondary).
+    public var activeKeys: [Key] {
+        if let s = Key.normalizedSecondary(secondaryKey, primary: key) { return [key, s] }
+        return [key]
+    }
+    /// Every physical key code that triggers dictation.
+    public var keyCodes: Set<Int> { activeKeys.reduce(into: Set<Int>()) { $0.formUnion($1.keyCodes) } }
+    /// Whether Fn is one of the active dictation keys (drives the Fn filter, Globe keyDown ignore, and clash checks).
+    public var usesFn: Bool { activeKeys.contains(.fn) }
+    /// keyDowns that belong to an active key's own press (Globe keyDown 179 whenever Fn is active).
+    var ownKeyDowns: Set<Int> { usesFn ? [179] : [] }
     public var tapMax = 0.4
     public var holdMin = 0.25
     /// auto mode: shorter than this is a tap (hands-free); held alone this long is push-to-talk
@@ -229,8 +265,9 @@ public struct DictationTrigger {
     /// little slow. The app sends Return instead when nothing was heard.
     public private(set) var quickStop = false
 
-    public init(key: Key = .fn, mode: Mode = .auto) {
+    public init(key: Key = .fn, secondaryKey: Key? = nil, mode: Mode = .auto) {
         self.key = key
+        self.secondaryKey = Key.normalizedSecondary(secondaryKey, primary: key)
         self.mode = mode
     }
 
@@ -298,9 +335,23 @@ public struct DictationTrigger {
         !esc && listening && elapsed < 1.0 && finalPieces == 0
     }
 
+    /// Clear held/waitRelease states whose key code is no longer in `keyCodes` so hot-reloading keys never deadlocks.
+    private mutating func reconcileActiveKeys() {
+        let codes = keyCodes
+        if state == .waitRelease, !codes.contains(holdingCode) {
+            state = .idle
+        } else if case let .down(_, _, held) = state, !codes.contains(held) {
+            state = .idle
+        }
+    }
+
     /// Not dictating any more: a key still held is waited out (its release must not start or stop anything).
     private mutating func settle() {
-        if state == .holding { state = .waitRelease } else if case .down = state { state = .idle }
+        if state == .holding {
+            state = keyCodes.contains(holdingCode) ? .waitRelease : .idle
+        } else if case .down = state {
+            state = .idle
+        }
     }
 
     public mutating func handle(_ e: Event) -> [Output] {
@@ -312,10 +363,21 @@ public struct DictationTrigger {
             if DictationTrigger.commandCodes.contains(code), active, state == .holding || state == .idle {
                 return commandChanged(down: flags & DictationTrigger.commandMask != 0, t)
             }
-            if key.keyCodes.contains(code) {
-                // either-⌥: the other side going down or up while one is held is another key, not this one
+            if keyCodes.contains(code) {
+                // dual keys / either-⌥: another dictation key going down or up while one is held is another key, not this one
                 if case let .down(_, _, held) = state, held != code { return otherInput(t) }
                 if state == .holding, holdingCode != code { return otherInput(t) }
+                if state == .waitRelease {
+                    let otherDown = keyCodes.first { $0 != code && Key.isDown($0, flags) }
+                    if holdingCode != code {
+                        if keyCodes.contains(holdingCode) && Key.isDown(holdingCode, flags) { return [] }
+                        if let still = otherDown { holdingCode = still; return [] }
+                        state = .idle
+                    } else if !Key.isDown(code, flags), let still = otherDown {
+                        holdingCode = still
+                        return []
+                    }
+                }
                 return Key.isDown(code, flags) ? keyDown(code, flags, t) : keyUp(t)
             }
             return otherInput(t)
@@ -330,8 +392,12 @@ public struct DictationTrigger {
             }
             // the take on its way (transcribing, polishing, pasting): Esc throws it away
             if code == DictationTrigger.escape && pending && state == .idle { lastTap = nil; return [.cancel] }
-            // the Globe key's own keyDown while it is down (or just coming up) is the same press, not a shortcut
-            if key.ownKeyDowns.contains(code) { return [] }
+            // the Globe key's own keyDown while Fn is down (or idle) is the same press, not a shortcut
+            if ownKeyDowns.contains(code) {
+                if case let .down(_, _, held) = state, held != 63 { return otherInput(t) }
+                if state == .holding, holdingCode != 63 { return otherInput(t) }
+                return []
+            }
             return otherInput(t)
         case let .mouseDown(t):
             return otherInput(t)

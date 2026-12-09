@@ -20,6 +20,7 @@ import { i18n, plural, t } from '../i18n';
 import { isImeKey } from '../ime';
 import { inField, keyInText, nextSelection } from '../util';
 import { S } from '../settings/kit';
+import { dictationKeyProse } from './SettingsView';
 import { FeedbackSheet } from './FeedbackSheet';
 import { EmptyState } from './EmptyState';
 import { Menu, MenuItem } from './DictMenu';
@@ -440,7 +441,9 @@ export function DictationView({ project, onShowItem, onSettings, onToast }: {
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  const keyName = t(D.DICTATION_KEY_LOCALE[D.normDictationKey(cfg.record?.dictation?.key)]);
+  const primaryKey = D.normDictationKey(cfg.record?.dictation?.key);
+  const secondaryKey = D.normSecondaryDictationKey(cfg.record?.dictation?.secondary_key, primaryKey);
+  const keyName = dictationKeyProse(primaryKey, secondaryKey);
   const blocked = data ? (!data.enabled ? 'off' : data.ready === false ? 'no_model' : null) : null;
 
   // what stands in dictation's way, in one line: the fact, then the one way out (off: neutral, a ring; no model: the

@@ -596,19 +596,28 @@ public final class HotkeyCenter {
         /// when it started (epoch s; 0 = an entry from a build that didn't say: it counts as the earliest)
         public var started: Double
         public var keys: Set<KeyCombo>
-        /// the dictation key it listens to ("fn", "right_option"…); nil = it doesn't
+        /// the primary dictation key it listens to ("fn", "right_option"…); nil = it doesn't
         public var dictation: String?
+        /// all dictation keys it listens to (primary + optional secondary); falls back to `[dictation]` for older builds
+        public var dictationKeys: [String]
         /// a test build: its key listener is simulated, so it only ever competes with other test builds
         public var test: Bool
 
-        public init(pid: pid_t, started: Double, keys: Set<KeyCombo> = [], dictation: String? = nil, test: Bool = false) {
-            self.pid = pid; self.started = started; self.keys = keys; self.dictation = dictation; self.test = test
+        public init(pid: pid_t, started: Double, keys: Set<KeyCombo> = [], dictation: String? = nil, dictationKeys: [String]? = nil, test: Bool = false) {
+            self.pid = pid; self.started = started; self.keys = keys
+            let list = dictationKeys ?? (dictation.map { [$0] } ?? [])
+            self.dictationKeys = list
+            self.dictation = dictation ?? list.first
+            self.test = test
         }
         public init?(json o: [String: Any]) {
             guard let pid = (o["pid"] as? NSNumber)?.int32Value else { return nil }
+            let single = o["dictation"] as? String
+            let rawList = (o["dictation_keys"] as? [String])?.filter { !$0.isEmpty }
+            let list = rawList?.isEmpty == false ? rawList : nil
             self.init(pid: pid, started: (o["started"] as? NSNumber)?.doubleValue ?? 0,
                       keys: Set((o["hotkeys"] as? [String] ?? []).compactMap(KeyCombo.parse)),
-                      dictation: o["dictation"] as? String, test: o["test"] as? Bool ?? false)
+                      dictation: single, dictationKeys: list, test: o["test"] as? Bool ?? false)
         }
     }
 
@@ -659,25 +668,51 @@ public final class HotkeyCenter {
     }
     /// A test build (Registration.test).
     public var testBuild = false
-    /// The dictation key this instance hears now (Dictation sets it while its listener is in; nil while it doesn't
-    /// listen or can't hear it), published so a second Blurt leaves the key to this one.
-    public var dictationKey: String? { didSet { if resident, oldValue != dictationKey { publish() } } }
-
-    /// Who listens to dictation key `key`: an instance publishes it only while it really hears the key (its tap or
-    /// monitor is in — Dictation sets `dictationKey`), so a deaf one (a dev build macOS hasn't granted) never holds it.
-    /// `me` doesn't hear it yet (`me.dictation` isn't `key`): any instance that does keeps it — the earliest started.
-    /// Both hear it (they started together): the earliest started (then the lower pid) keeps it. nil = `me` listens.
-    public static func dictationOwner(_ key: String, me: Registration, others: [Registration]) -> pid_t? {
-        let rivals = others.filter { $0.pid != me.pid && $0.dictation == key && $0.test == me.test }
-        guard let first = rivals.min(by: { ($0.started, $0.pid) < ($1.started, $1.pid) }) else { return nil }
-        if me.dictation != key { return first.pid }
-        return (first.started, first.pid) < (me.started, me.pid) ? first.pid : nil
+    /// The dictation key(s) this instance hears now (Dictation sets them while its listener is in; empty while it
+    /// doesn't listen or can't hear them), published so a second Blurt leaves those keys to this one.
+    public var dictationKeys: [String] = [] { didSet { if resident, oldValue != dictationKeys { publish() } } }
+    /// Primary dictation key (compatibility wrapper over `dictationKeys`).
+    public var dictationKey: String? {
+        get { dictationKeys.first }
+        set { dictationKeys = newValue.map { [$0] } ?? [] }
     }
 
-    /// The instance that hears dictation key `key` instead of this one (nil: this one should).
-    public func dictationOwner(_ key: String) -> pid_t? {
-        HotkeyCenter.dictationOwner(key, me: Registration(pid: getpid(), started: startedAt, dictation: dictationKey, test: testBuild),
+    /// Whether two dictation key lists share any physical key code (unknown strings fall back to exact equality).
+    private static func dictationKeysOverlap(_ a: [String], _ b: [String]) -> Bool {
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        let ca = a.compactMap { DictationTrigger.Key(rawValue: $0)?.keyCodes }.reduce(into: Set<Int>()) { $0.formUnion($1) }
+        let cb = b.compactMap { DictationTrigger.Key(rawValue: $0)?.keyCodes }.reduce(into: Set<Int>()) { $0.formUnion($1) }
+        if !ca.isDisjoint(with: cb) { return true }
+        let ua = Set(a.filter { DictationTrigger.Key(rawValue: $0) == nil })
+        let ub = Set(b.filter { DictationTrigger.Key(rawValue: $0) == nil })
+        return !ua.isDisjoint(with: ub)
+    }
+
+    /// Who listens to dictation key(s) `keys`: an instance publishes them only while it really hears them (its tap or
+    /// monitor is in — Dictation sets `dictationKeys`), so a deaf one (a dev build macOS hasn't granted) never holds them.
+    /// `me` doesn't hear any of the overlapping keys yet: any instance that does keeps them — the earliest started.
+    /// Both already hear overlapping keys (they started together): the earliest started (then the lower pid) keeps them.
+    /// nil = `me` listens.
+    public static func dictationOwner(_ keys: [String], me: Registration, others: [Registration]) -> pid_t? {
+        let rivals = others.filter { $0.pid != me.pid && dictationKeysOverlap($0.dictationKeys, keys) && $0.test == me.test }
+        let owners = rivals.filter { !dictationKeysOverlap(me.dictationKeys, $0.dictationKeys) || ($0.started, $0.pid) < (me.started, me.pid) }
+        return owners.min(by: { ($0.started, $0.pid) < ($1.started, $1.pid) })?.pid
+    }
+
+    /// Single-key convenience overload.
+    public static func dictationOwner(_ key: String, me: Registration, others: [Registration]) -> pid_t? {
+        dictationOwner([key], me: me, others: others)
+    }
+
+    /// The instance that hears any of dictation keys `keys` instead of this one (nil: this one should).
+    public func dictationOwner(_ keys: [String]) -> pid_t? {
+        HotkeyCenter.dictationOwner(keys, me: Registration(pid: getpid(), started: startedAt, dictationKeys: dictationKeys, test: testBuild),
                                     others: otherInstances())
+    }
+
+    /// Single-key convenience overload.
+    public func dictationOwner(_ key: String) -> pid_t? {
+        dictationOwner([key])
     }
 
     func publish() {
@@ -688,7 +723,8 @@ public final class HotkeyCenter {
         let held = Action.allCases.compactMap { a -> String? in states[a] == .ok || states[a] == .system ? map[a]?.spec : nil }
         var obj: [String: Any] = ["pid": Int(getpid()), "home": BlurtPaths.home.path, "hotkeys": held, "started": startedAt,
                                   "bundle": Bundle.main.bundleIdentifier ?? "", "test": testBuild]
-        if let k = dictationKey { obj["dictation"] = k }
+        if let k = dictationKeys.first { obj["dictation"] = k }
+        if !dictationKeys.isEmpty { obj["dictation_keys"] = dictationKeys }
         if let d = try? JSONSerialization.data(withJSONObject: obj) {
             try? d.write(to: HotkeyCenter.registryDir.appendingPathComponent("\(getpid()).json"), options: .atomic)
         }

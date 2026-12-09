@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { DictationEntry } from './api';
-import { appName, byDay, CANCELLED_REASON, changes, DICTATION_KEYS, differs, exception, failedNotCancelled, marked, matches, normDictationKey, onHome, preview, ranPolish, stats, units, wouldPrune } from './dictation';
+import type { AppStatus, DictationEntry } from './api';
+import {
+  appName, byDay, CANCELLED_REASON, changes, DICTATION_KEYS, dictationKeyOverlaps, differs, exception, failedNotCancelled,
+  marked, matches, matchesDictationCode, normDictationKey, normSecondaryDictationKey, onHome, parseDictationKey, preview, ranPolish,
+  secondaryDictationKeys, stats, units, usesRightCtrl, wouldPrune,
+} from './dictation';
+import { altKeySep, dictationKeyName, dictationKeyProse, dictationKeyText } from './components/SettingsView';
+import { i18n, setLang } from './i18n';
 import EN from './locales/en.json';
 import ZH from './locales/zh-Hans.json';
 import { checkCatalogs } from '@blurt/i18n';
@@ -123,5 +129,84 @@ describe('dictation key normalisation', () => {
     expect(normDictationKey('right_alt')).toBe('right_option');
     expect(normDictationKey('either_option')).toBe('either_option');
     expect(normDictationKey('either_alt')).toBe('either_option');
+  });
+
+  it('parses canonical and alias ids and returns null for unknown values', () => {
+    expect(parseDictationKey('right_ctrl')).toBe('right_ctrl');
+    expect(parseDictationKey('right_control')).toBe('right_ctrl');
+    expect(parseDictationKey('fn')).toBe('fn');
+    expect(parseDictationKey('right_option')).toBe('right_option');
+    expect(parseDictationKey('right_alt')).toBe('right_option');
+    expect(parseDictationKey('either_option')).toBe('either_option');
+    expect(parseDictationKey('either_alt')).toBe('either_option');
+    expect(parseDictationKey(undefined)).toBeNull();
+    expect(parseDictationKey(null)).toBeNull();
+    expect(parseDictationKey('')).toBeNull();
+    expect(parseDictationKey('left_ctrl')).toBeNull();
+    expect(parseDictationKey(42)).toBeNull();
+  });
+
+  it('normalises secondary dictation keys, excludes overlaps, and matches both keys', () => {
+    expect(dictationKeyOverlaps('right_option', 'either_option')).toBe(true);
+    expect(dictationKeyOverlaps('fn', 'right_option')).toBe(false);
+    expect(secondaryDictationKeys('right_ctrl')).toEqual(['fn', 'right_option', 'either_option']);
+    expect(secondaryDictationKeys('right_option')).toEqual(['right_ctrl', 'fn']);
+    expect(secondaryDictationKeys('either_option')).toEqual(['right_ctrl', 'fn']);
+    expect(normSecondaryDictationKey(undefined, 'right_ctrl')).toBeNull();
+    expect(normSecondaryDictationKey('right_ctrl', 'right_ctrl')).toBeNull();
+    expect(normSecondaryDictationKey('either_option', 'right_option')).toBeNull();
+    expect(normSecondaryDictationKey('fn', 'right_ctrl')).toBe('fn');
+    expect(normSecondaryDictationKey('right_alt', 'fn')).toBe('right_option');
+
+    expect(matchesDictationCode('ControlRight', 'right_ctrl', 'fn')).toBe(true);
+    expect(matchesDictationCode('Fn', 'right_ctrl', 'fn')).toBe(true);
+    expect(matchesDictationCode('AltRight', 'right_ctrl', 'fn')).toBe(false);
+    expect(matchesDictationCode('AltLeft', 'fn', 'either_option')).toBe(true);
+    expect(matchesDictationCode('AltRight', 'fn', 'either_option')).toBe(true);
+    // overlapping secondary must be rejected and must NOT leak AltLeft
+    expect(matchesDictationCode('AltLeft', 'right_option', 'either_option')).toBe(false);
+    expect(matchesDictationCode('AltRight', 'right_option', 'either_option')).toBe(true);
+
+    expect(usesRightCtrl('right_ctrl', null)).toBe(true);
+    expect(usesRightCtrl('fn', 'right_ctrl')).toBe(true);
+    expect(usesRightCtrl('fn', 'right_option')).toBe(false);
+  });
+
+  it('formats single, dual, overlapping, and portal dictation keys across EN and ZH', () => {
+    const prevLang = i18n().lang;
+    const winStatus = { platform: 'win' } as AppStatus;
+    const portalStatus = { platform: 'gnome', dictation_keys: 'portal', dictation_key: 'Menu' } as AppStatus;
+    const unsetPortalStatus = { platform: 'gnome', dictation_keys: 'portal', dictation_key: '' } as AppStatus;
+    try {
+      setLang('en');
+      expect(dictationKeyProse('right_ctrl', null)).toBe('Right Ctrl');
+      expect(dictationKeyProse('either_option', null)).toBe('either Alt');
+      expect(dictationKeyProse('right_ctrl', 'fn')).toBe('Right Ctrl or Fn');
+      expect(dictationKeyProse('right_ctrl', 'either_option')).toBe('Right Ctrl or Alt');
+      expect(dictationKeyProse('right_option', 'either_option')).toBe('Right Alt');
+      expect(dictationKeyName(winStatus, { record: { dictation: { key: 'right_ctrl', secondary_key: 'fn' } } })).toBe('Right Ctrl / Fn');
+      expect(dictationKeyName(winStatus, { record: { dictation: { key: 'right_option', secondary_key: 'either_option' } } })).toBe('Right Alt');
+      expect(dictationKeyText(winStatus, { record: { dictation: { key: 'fn', secondary_key: 'right_option' } } })).toBe('Fn or Right Alt');
+      expect(dictationKeyName(portalStatus, { record: { dictation: { key: 'right_ctrl', secondary_key: 'fn' } } })).toBe('Menu');
+      expect(dictationKeyText(portalStatus, { record: { dictation: { key: 'right_ctrl', secondary_key: 'fn' } } })).toBe('Menu');
+      expect(dictationKeyText(unsetPortalStatus, {})).toBe('Not set');
+      expect(altKeySep('Fn')).toBe(' or ');
+      expect(altKeySep('Right Alt')).toBe(' or ');
+
+      setLang('zh-Hans');
+      expect(dictationKeyProse('right_ctrl', null)).toBe('右 Ctrl');
+      expect(dictationKeyProse('either_option', null)).toBe('任一 Alt');
+      expect(dictationKeyProse('right_ctrl', 'fn')).toBe('右 Ctrl 或 Fn');
+      expect(dictationKeyProse('right_ctrl', 'either_option')).toBe('右 Ctrl 或任一 Alt');
+      expect(dictationKeyProse('fn', 'right_option')).toBe('Fn 或右 Alt');
+      expect(dictationKeyName(winStatus, { record: { dictation: { key: 'right_ctrl', secondary_key: 'fn' } } })).toBe('右 Ctrl / Fn');
+      expect(dictationKeyText(winStatus, { record: { dictation: { key: 'right_ctrl', secondary_key: 'either_option' } } })).toBe('右 Ctrl 或任一 Alt');
+      expect(dictationKeyText(portalStatus, { record: { dictation: { key: 'right_ctrl', secondary_key: 'fn' } } })).toBe('Menu');
+      expect(altKeySep('Fn')).toBe(' 或 ');
+      expect(altKeySep('Alt')).toBe(' 或 ');
+      expect(altKeySep('右 Alt')).toBe(' 或');
+    } finally {
+      setLang(prevLang);
+    }
   });
 });

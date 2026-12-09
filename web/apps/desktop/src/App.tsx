@@ -19,7 +19,7 @@ import type { ReviewHandle } from './review';
 import { errText, i18n, plural, setLang, t } from './i18n';
 import { isImeKey } from './ime';
 import { debounce, inField, nextSelection } from './util';
-import { normDictationKey, type DictationKeyId } from './dictation';
+import { matchesDictationCode, normDictationKey, normSecondaryDictationKey, type DictationKeyId } from './dictation';
 import {
   ACTIVE,
   actionForListKey,
@@ -204,7 +204,7 @@ export default function App() {
   const toggleSide = () => (narrow ? setSidePeek((p) => !p) : setSideHidden((h) => !h));
   const [tick, setTick] = useState(0);
   const [editor, setEditor] = useState('vscode');
-  const dictKeyRef = useRef<DictationKeyId>('right_ctrl');
+  const dictKeyRef = useRef<{ primary: DictationKeyId; secondary: DictationKeyId | null }>({ primary: 'right_ctrl', secondary: null });
   // the user's own global keys (Settings → Shortcuts), for the toolbar's tips: none when a key is off
   const [hotkeys, setHotkeys] = useState<HotkeyRow[]>([]);
   const hotkeyOf = (action: string) => {
@@ -293,9 +293,13 @@ export default function App() {
       if (!s.start_view || s.start_view === 'welcome')
         api.onboarding().then((o) => (o.needed || s.start_view === 'welcome') && setWelcome({ onb: o, firstRun: o.needed }), () => {});
     });
+    const syncDictKeys = (d: any) => {
+      const primary = normDictationKey(d?.key);
+      dictKeyRef.current = { primary, secondary: normSecondaryDictationKey(d?.secondary_key, primary) };
+    };
     api.settings().then((s) => {
       if (typeof s.config?.app?.editor === 'string') setEditor(s.config.app.editor);
-      dictKeyRef.current = normDictationKey(s.config?.record?.dictation?.key);
+      syncDictKeys(s.config?.record?.dictation);
       setHotkeys(s.hotkeys ?? []);
     }, () => {});
     api.dragOutAvailable().then(setNativeDrag, () => {});
@@ -336,11 +340,18 @@ export default function App() {
       live.current.go('dictation');
     };
     const onDictKey = (e: Event) => {
-      dictKeyRef.current = normDictationKey((e as CustomEvent<string>).detail);
+      const detail = (e as CustomEvent<string | { key?: unknown; secondary?: unknown }>).detail;
+      if (typeof detail === 'string') {
+        const primary = normDictationKey(detail);
+        dictKeyRef.current = { primary, secondary: normSecondaryDictationKey(dictKeyRef.current.secondary, primary) };
+      } else if (detail && typeof detail === 'object') {
+        const primary = normDictationKey(detail.key);
+        dictKeyRef.current = { primary, secondary: normSecondaryDictationKey(detail.secondary, primary) };
+      }
     };
     const onFocusSync = () => {
       api.settings().then((s) => {
-        dictKeyRef.current = normDictationKey(s.config?.record?.dictation?.key);
+        syncDictKeys(s.config?.record?.dictation);
       }, () => {});
     };
     window.addEventListener('blurt:open-dictation', toDictation);
@@ -1679,11 +1690,6 @@ export default function App() {
   useEffect(() => {
     let forwardedDown: string | null = null;
     const heldSides = { ControlLeft: false, AltLeft: false, AltRight: false };
-    const matchesDictKey = (code: string, dk: DictationKeyId) =>
-      (dk === 'right_ctrl' && code === 'ControlRight') ||
-      (dk === 'fn' && code === 'Fn') ||
-      (dk === 'right_option' && code === 'AltRight') ||
-      (dk === 'either_option' && (code === 'AltRight' || code === 'AltLeft'));
     const otherMod = (code: string, e: KeyboardEvent) => {
       if (code === 'ControlRight') return e.altKey || e.shiftKey || e.metaKey || heldSides.ControlLeft;
       if (code === 'AltRight') return e.ctrlKey || e.shiftKey || e.metaKey || heldSides.AltLeft;
@@ -1697,13 +1703,13 @@ export default function App() {
       }
       const code = e.code === 'Fn' || e.key === 'Fn' ? 'Fn' : e.code;
       const dk = dictKeyRef.current;
-      if (!matchesDictKey(code, dk)) {
+      if (!matchesDictationCode(code, dk.primary, dk.secondary)) {
         if (down && forwardedDown) void api.dictationKey('Other', true).catch(() => {});
         return;
       }
       if (document.querySelector('.st-key.rec')) return; // a shortcut field is recording keys
-      if (code === 'AltRight' && !e.ctrlKey) {
-        e.preventDefault(); // a lone right Alt would put the window in menu mode (the next key lost)
+      if ((code === 'AltRight' || code === 'AltLeft') && !e.ctrlKey) {
+        e.preventDefault(); // a lone Alt would put the window in menu mode (the next key lost)
       }
       if (document.querySelector('[data-key-probe]')) return; // the Welcome's key check: the press only checks the key
       if (e.repeat) return;

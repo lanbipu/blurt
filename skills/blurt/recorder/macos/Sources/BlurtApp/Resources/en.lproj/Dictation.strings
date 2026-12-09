@@ -1,9 +1,11 @@
 /* Dictation (docs/design/dictation.md): the key, the island's word, Settings → Dictation, the history window. */
 
 /* the key */
+"dictation.key.none" = "None";
 "dictation.key.right_option" = "Right Option";
 "dictation.key.fn" = "Fn";
 "dictation.key.either_option" = "Either Option Key";
+"dictation.key.either_option.cap" = "Either Option";
 /* the key inside a sentence ("tap %@ to talk") */
 "dictation.key.right_option.inline" = "the right Option key";
 "dictation.key.fn.inline" = "the Fn key";
@@ -12,6 +14,15 @@
 "dictation.key.right_option.short" = "right Option";
 "dictation.key.fn.short" = "Fn";
 "dictation.key.either_option.short" = "either Option";
+/* two active keys (primary + secondary) */
+"dictation.key.right_option.pair_inline" = "the right Option key";
+"dictation.key.fn.pair_inline" = "the Fn key";
+"dictation.key.either_option.pair_inline" = "either Option key";
+"dictation.key.right_option.pair_short" = "right Option";
+"dictation.key.fn.pair_short" = "Fn";
+"dictation.key.either_option.pair_short" = "Option";
+"dictation.key.pair.short" = "%1$@ or %2$@";
+"dictation.key.pair.inline" = "%1$@ or %2$@";
 "dictation.mode.tap" = "Tap to start, tap to stop";
 "dictation.mode.hold" = "Hold to talk";
 
@@ -76,6 +87,7 @@
 "dictation.settings.section" = "Dictation";
 "dictation.settings.enable" = "Dictate into any app";
 "dictation.settings.key" = "Shortcut";
+"dictation.settings.secondary_key" = "Secondary shortcut";
 "dictation.settings.mode" = "Start and stop";
 "dictation.settings.voice_note_off" = "its shortcut is off";
 "dictation.settings.either_hint" = "Works only when pressed on its own; ⌥ shortcuts are unaffected.";
@@ -550,6 +562,7 @@
 "dictation.toast.slow.asr" = "Recognizing… %@ to cancel";
 "dictation.toast.fn_clash" = "%@ also uses Fn — text may be typed twice";
 "dictation.toast.fn_clash.switch" = "Use Right Option";
+"dictation.toast.fn_clash.drop_fn" = "Stop Using Fn";
 "dictation.toast.fn_clash.settings" = "Settings…";
 "dictation.toast.slow.polish" = "Still polishing… %@ skips polish";
 "dictation.toast.slow.polish.now" = "Type Now";

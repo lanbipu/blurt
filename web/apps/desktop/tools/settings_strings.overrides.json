@@ -87,9 +87,21 @@
   "the right Ctrl key",
   "右 Ctrl 键"
  ],
+ "dictation.key.right_ctrl.pair_inline": [
+  "the right Ctrl key",
+  "右 Ctrl"
+ ],
+ "dictation.key.right_ctrl.pair_short": [
+  "Right Ctrl",
+  "右 Ctrl"
+ ],
  "dictation.key.right_ctrl.short": [
   "right Ctrl",
   "右 Ctrl"
+ ],
+ "dictation.key.right_option.pair_short": [
+  "Right Alt",
+  "右 Alt"
  ],
  "dictation.settings.fn_hint": [
   "Fn doesn’t work on all keyboards.",
@@ -106,6 +118,10 @@
  "settings.kw.dictation.key": [
   "Fn, globe, ctrl, right ctrl, alt, right alt, option, trigger key",
   "Fn, 地球键, Ctrl, 右 Ctrl, Alt, 右 Alt, 触发键"
+ ],
+ "settings.kw.dictation.secondary_key": [
+  "secondary, alternate, second, dual, two keys, Fn, globe, ctrl, right ctrl, alt, right alt, option",
+  "备选, 第二, 双快捷键, 两个快捷键, Fn, 地球键, Ctrl, 右 Ctrl, Alt, 右 Alt"
  ],
  "win.dictation.restart": [
   "Takes effect the next time Blurt opens.",

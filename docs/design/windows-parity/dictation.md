@@ -29,7 +29,7 @@
 
 | # | Mac | Windows 之前 | 处理 | 结果 |
 |---|-----|-------------|------|------|
-| 1 | 键：Fn / 右 Option / 任一 Option | 右 Alt / 任一 Alt，只在启动时读 | 2026-12-06 改默认键为右 Ctrl（`right_ctrl`），并新增 Fn 选项（`fn`），保留右 Alt（`right_option`）/ 任一 Alt（`either_option`）。右 Ctrl 不触发菜单栏，也不与原位翻译的按住 Alt 对比原文冲突；听写时若听写键为右 Ctrl，翻译切换改由左 Ctrl 响应。Windows 的 Fn 监听覆盖 Raw Input HID（标准 Consumer `0x000C:0x029D` 地球/Fn 键与 Apple TopCase `0x00FF/0xFF00/0xFF01:0x0003`）及 `WH_KEYBOARD_LL` 的 `vk=0xFF, scanCode=0x63`（SC163），Linux evdev 映射 `KEY_FN`（464）；其余把 Fn 留在键盘固件内的 PC 键盘无法上报给系统。设置热更新（`prefs.rs`）与切键收尾（`keyChangeEndsTake`）同 Mac | 已做 |
+| 1 | 键：Fn / 右 Option / 任一 Option + 可选备选快捷键（`secondary_key`） | 右 Alt / 任一 Alt，只在启动时读 | 2026-12-06 改默认键为右 Ctrl（`right_ctrl`），并新增 Fn 选项（`fn`），保留右 Alt（`right_option`）/ 任一 Alt（`either_option`）。2026-12-08 新增可选「备选快捷键」（`record.dictation.secondary_key`，默认无，自动排除与主键物理重叠的选项）：两键在 `DictationTrigger` 中完全互通（跨键免手持启停、跨键双击发送，同时按下按组合键取消并等待原按键抬起）；钩子层（`keys_win` / `keys_linux` / `insert_linux`）改用 `KeyMask` 位掩码同步 Alt 菜单掩码，引擎用 `held_ours` 位掩码避免 WebView2 转发重复；只要主键或备选键任一为右 Ctrl，翻译切换即使用左 Ctrl。设置热更新（`prefs.rs`）与切键收尾（`keyChangeEndsTake`）同 Mac | 已做 |
 | 2 | 方式：自动 / 按一下 / 按住 | 有 | 对齐（同上，热更新） | 已做 |
 | 3 | 按两下发送（`double_tap_send`），只在刚输入过一段、且还是那个 App 时按回车（DictationSendRule，60 s） | 写死开；任何时候都按回车 | 对齐 | 已做 |
 | 4 | Esc 取消正在听的一段，听的时候 Esc 不传给前台 App（系统热键） | 取消，但 Esc 也传给了 App | 对齐：听的时候钩子吞掉 Esc（`keys_win::ESC_DICTATION`），停了就还给 App | 已做 |

@@ -8,8 +8,15 @@ export type DictationKeyId = 'right_ctrl' | 'fn' | 'right_option' | 'either_opti
 /** All dictation key choices on Windows / Linux, default first (trigger.rs Key::ALL). */
 export const DICTATION_KEYS: readonly DictationKeyId[] = ['right_ctrl', 'fn', 'right_option', 'either_option'];
 
-/** Normalise `record.dictation.key` from config.json to its canonical choice id (default: right_ctrl). */
-export function normDictationKey(v: unknown): DictationKeyId {
+const DICTATION_KEY_CODES: Record<DictationKeyId, readonly string[]> = {
+  right_ctrl: ['ControlRight'],
+  fn: ['Fn'],
+  right_option: ['AltRight'],
+  either_option: ['AltLeft', 'AltRight'],
+};
+
+/** Parse `record.dictation.key` / `secondary_key` to a canonical choice id, or null when unset / unknown. */
+export function parseDictationKey(v: unknown): DictationKeyId | null {
   switch (v) {
     case 'right_ctrl':
     case 'right_control':
@@ -23,8 +30,41 @@ export function normDictationKey(v: unknown): DictationKeyId {
     case 'either_alt':
       return 'either_option';
     default:
-      return 'right_ctrl';
+      return null;
   }
+}
+
+/** Normalise `record.dictation.key` from config.json to its canonical choice id (default: right_ctrl). */
+export function normDictationKey(v: unknown): DictationKeyId {
+  return parseDictationKey(v) ?? 'right_ctrl';
+}
+
+/** True when two choices share any physical keyboard code (e.g. right_option and either_option). */
+export function dictationKeyOverlaps(a: DictationKeyId, b: DictationKeyId): boolean {
+  return DICTATION_KEY_CODES[a].some((c) => DICTATION_KEY_CODES[b].includes(c));
+}
+
+/** Choices eligible as the secondary shortcut alongside `primary` (excludes anything overlapping `primary`). */
+export function secondaryDictationKeys(primary: DictationKeyId): DictationKeyId[] {
+  return DICTATION_KEYS.filter((k) => !dictationKeyOverlaps(primary, k));
+}
+
+/** Normalise `record.dictation.secondary_key`, dropping choices that overlap `primary`. */
+export function normSecondaryDictationKey(v: unknown, primary: DictationKeyId): DictationKeyId | null {
+  const k = parseDictationKey(v);
+  return k && !dictationKeyOverlaps(primary, k) ? k : null;
+}
+
+/** True when a DOM KeyboardEvent.code ("ControlRight", "Fn", "AltRight", "AltLeft") belongs to primary or secondary. */
+export function matchesDictationCode(code: string, primary: DictationKeyId, secondary: DictationKeyId | null = null): boolean {
+  if (DICTATION_KEY_CODES[primary].includes(code)) return true;
+  const sec = normSecondaryDictationKey(secondary, primary);
+  return sec !== null && DICTATION_KEY_CODES[sec].includes(code);
+}
+
+/** True when Right Ctrl is either the primary or secondary dictation shortcut (so Translate uses Left Ctrl). */
+export function usesRightCtrl(primary: DictationKeyId, secondary: DictationKeyId | null = null): boolean {
+  return primary === 'right_ctrl' || normSecondaryDictationKey(secondary, primary) === 'right_ctrl';
 }
 
 /** `en.json` / `zh-Hans.json` key name for a DictationKeyId. */

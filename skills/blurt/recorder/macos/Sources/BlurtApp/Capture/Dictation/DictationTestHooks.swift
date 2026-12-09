@@ -129,7 +129,7 @@ extension App {
         case "status":
             emit(["event": "dictation_status", "phase": d.phase.rawValue, "pending": d.queue.ids, "inserting": d.inserting,
                   "speech_model_missing": d.speechModelMissing, "failed": Array(d.failedTakes.keys), "cancelled": Array(d.cancelledTakes.keys), "reformat_for": d.reformatAfterPaste.pending?.id ?? NSNull(), "speech_missing": d.speechModels?.missing ?? [], "tap": d.tapInstalled, "test_mode": DictationInsert.testMode, "polish_model": d.polishModel ?? NSNull(),
-                  "needs_setup": d.needsSetup, "key": Dictation.key.rawValue, "asked_version": Config.shared["app.dictation_asked_version"] ?? NSNull(),
+                  "needs_setup": d.needsSetup, "key": Dictation.key.rawValue, "secondary_key": Dictation.secondaryKey?.rawValue ?? NSNull(), "asked_version": Config.shared["app.dictation_asked_version"] ?? NSNull(),
                   "nudged_at": Config.shared["app.dictation_nudged_at"] ?? NSNull(), "prompted_flag": Config.shared["app.dictation_prompted"] ?? NSNull(),
                   "input_monitoring": DictationKeys.inputMonitoring, "accessibility": DictationKeys.accessibility,
                   "listener": d.listenerKind.rawValue, "tap_generation": d.tapGeneration, "mode": Dictation.mode.rawValue,

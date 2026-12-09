@@ -347,6 +347,7 @@ public enum SettingsCatalog {
             row("dictation.enable", "dictation.main", D("dictation.settings.enable"), detail: D("dictation.settings.enable.detail")),
             // the key's menu: keeping Fn from macOS (Fn only)
             row("dictation.key", "dictation.main", D("dictation.settings.key")),
+            row("dictation.secondary_key", "dictation.main", D("dictation.settings.secondary_key")),
             row("dictation.fn_capture", "dictation.main", D("dictation.fn.capture"), detail: D("dictation.fn.capture.detail"), fold: "dictation.key"),
             row("dictation.mode", "dictation.main", D("dictation.settings.mode")),
             row("dictation.cancel_key", "dictation.main", D("dictation.settings.cancel_key"), detail: D("dictation.settings.cancel_key.detail")),

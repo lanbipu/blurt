@@ -427,7 +427,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard !holders.isEmpty else { return }
             let alive = Set(Hotkeys.shared.otherInstances().map(\.pid))
             if holders.contains(where: { !alive.contains($0) }) { App.otherInstancesChanged("gone") }
-            else if let p = deferred, Hotkeys.shared.dictationOwner(Dictation.key.rawValue) != p { App.otherInstancesChanged("owner") }
+            else if let p = deferred, Hotkeys.shared.dictationOwner(Dictation.activeKeys.map(\.rawValue)) != p { App.otherInstancesChanged("owner") }
         }
         t.tolerance = 1
         RunLoop.main.add(t, forMode: .common)

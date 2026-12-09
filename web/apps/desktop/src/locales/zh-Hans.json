@@ -1035,7 +1035,7 @@
   "feature.screen_text": "取字与翻译",
   "feature.recording": "录屏与事项",
   "feature.phone": "远程控制",
-  "feature.dictation.what": "按 {a} 说话，文字输入到光标处。",
+  "feature.dictation.what": "按{a}说话，文字输入到光标处。",
   "feature.cards.what": "截图和语音备注保存为屏幕顶部的卡片，可拖入任何 App。",
   "feature.screen_text.what": "框选屏幕上的文字，复制或翻译。",
   "feature.recording.what": "边录屏边讲解，由 Agent 整理成事项，按项目归类。",

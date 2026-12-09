@@ -88,13 +88,15 @@ final class HomePage: FullPage {
 
 // MARK: - what the page shows
 
-/// One key of a capability, as caps: "⌥A" → ["⌥", "A"].
+/// One key of a capability, as caps: "⌥A" → ["⌥", "A"] (or alternatives when `alternatives` is true: "Fn / Right Option").
 struct HomeKey: Equatable {
     var caps: [String]
     /// what the key does (the caps' tooltip and VoiceOver label)
     var tip: String
     /// the key is there but what it does can't run yet (⌥T without a model to translate with): drawn quietly, `tip` says why
     var dim = false
+    /// when true, `caps` are alternative single keys ("Fn / Right Option") rather than one chord ("⌥ A")
+    var alternatives = false
 }
 
 /// A capability's row.
@@ -153,6 +155,7 @@ struct HomeTry: Equatable, Identifiable {
     var id: String
     var before = ""
     var caps: [String] = []
+    var alternatives = false
     var after = ""
     var trouble: String?
     var fix: String?
@@ -319,7 +322,7 @@ final class HomeModel: ObservableObject {
         guard r.on else { return r }
         switch c {
         case .dictation:
-            r.keys = [HomeKey(caps: [Dictation.keyShort.trimmingCharacters(in: .whitespaces)], tip: T("feature.dictation"))]
+            r.keys = [HomeKey(caps: Dictation.keyCapNames, tip: T("feature.dictation"), alternatives: Dictation.secondaryKey != nil)]
             let dm = DictationModels.shared
             // the menu-bar menu's first row, word for word the same decision (AppDelegate.menuNeedsUpdate)
             switch SpeechSetup.menuRow(enabled: true, deferred: Dictation.shared.deferredTo != nil,
@@ -343,9 +346,11 @@ final class HomeModel: ObservableObject {
                 // another copy of Blurt hears the key (menuRow says nothing then): said here as the ⌥ rows say theirs,
                 // the key quiet, with the Dictation page's way out — not "Press Fn" (dogfood 2026-11-21)
                 if Dictation.shared.deferredTo != nil, !HotkeySettings.solo {
-                    let key = Dictation.keyShort.trimmingCharacters(in: .whitespaces)
+                    let rawKey = Dictation.keyShort.trimmingCharacters(in: .whitespaces)
+                    let key = rawKey.prefix(1).uppercased() + rawKey.dropFirst()
                     let keys = HotkeySettings.shared
-                    r.keys = [HomeKey(caps: [key], tip: T("dictation.status.other_instance_key", Dictation.keyInline), dim: true)]
+                    r.keys = [HomeKey(caps: Dictation.keyCapNames, tip: T("dictation.status.other_instance_key", Dictation.keyInline),
+                                      dim: true, alternatives: Dictation.secondaryKey != nil)]
                     r.tone = .trouble
                     r.text = T("home.keys.taken", key)
                     r.tip = T("dictation.status.other_instance_key", Dictation.keyInline)
@@ -482,16 +487,16 @@ final class HomeModel: ObservableObject {
     var tries: [HomeTry] {
         rows.filter(\.on).compactMap { r in
             let c = r.capability
-            func line(_ key: String, _ caps: [String]) -> HomeTry? {
+            func line(_ key: String, _ caps: [String], alternatives: Bool = false) -> HomeTry? {
                 guard !caps.isEmpty else { return nil }
                 let parts = Loc.string(key, table: table(of: key)).components(separatedBy: "%@")     // (the raw sentence: the key is drawn in the gap).map { $0.trimmingCharacters(in: .whitespaces) }
-                return HomeTry(id: c.rawValue, before: parts.first ?? "", caps: caps, after: parts.count > 1 ? parts[1] : "", capability: c)
+                return HomeTry(id: c.rawValue, before: parts.first ?? "", caps: caps, alternatives: alternatives, after: parts.count > 1 ? parts[1] : "", capability: c)
             }
             switch c {
             case .dictation:
                 // it can't run yet: the fix, not a promise
                 if r.tone == .trouble { return HomeTry(id: c.rawValue, trouble: r.text, fix: r.fix, capability: c) }
-                return line("home.try.dictation", r.keys.first?.caps ?? [])
+                return line("home.try.dictation", r.keys.first?.caps ?? [], alternatives: r.keys.first?.alternatives ?? false)
             // a key that is taken would be a dead promise: the row's own "⌥A is taken · Change Key…" instead
             case .cards: return taken(.snap, r) ?? line("home.try.cards", KeyCaps.split(hk(.snap)))
             case .screenText: return taken(.text, r) ?? line("home.try.screen_text", KeyCaps.split(hk(.text)))

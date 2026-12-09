@@ -5,7 +5,7 @@
 // screen, recordings with their state, items), newest first by day.
 // A row goes to its place; its right-click menu also opens its settings. Off: the name and keys step back, the line
 // stays readable, the switch brings it back.
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Icon } from '@blurt/icons';
 import { KindIcon } from '@blurt/ui/react';
 import { api, listen, type AppStatus, type CardInfo, type HotkeyRow, type ItemRow, type Summary } from '../api';
@@ -21,7 +21,7 @@ import { inlineAction, type Recording } from '../recordings';
 import { actionLabel, recClick, recLength, recMenu, recStateText, recTip, recTitle, runRecAction, type RecHandlers } from './Recordings';
 import { screenTextSource } from './ScreenTextPage';
 import { mb, ModelProgress, useDictationModels } from './ModelDownload';
-import { CAP_ICON, dictationKeyName } from './SettingsView';
+import { altKeySep, CAP_ICON, dictationKeyName, dictationKeyText } from './SettingsView';
 import { setCapability, useOff } from './useCapabilities';
 import './pages.css';
 
@@ -29,9 +29,20 @@ const BAD = new Set(['taken', 'duplicate', 'system', 'invalid']);
 const caps = (label: string) => label.split('+').map((k) => k.trim()).filter(Boolean);
 
 function Caps({ label }: { label: string }) {
+  const alts = label.includes(' / ') ? label.split(' / ').map((s) => s.trim()).filter(Boolean) : [label];
   return (
     <span className="pg-caps">
-      {caps(label).map((k, i) => <kbd key={i}>{k}</kbd>)}
+      {alts.map((alt, idx) => (
+        <Fragment key={idx}>
+          {idx > 0 && (
+            <>
+              <span className="pg-cap-sep" aria-hidden="true">/</span>
+              <span className="sr-only">{altKeySep(alt)}</span>
+            </>
+          )}
+          {caps(alt).map((k, i) => <kbd key={i}>{k}</kbd>)}
+        </Fragment>
+      ))}
     </span>
   );
 }
@@ -171,9 +182,10 @@ export function HomePage({ status, hotkeys, summary, cardsWaiting, onGo, onRevea
     return h && h.spec !== 'off' && h.label ? h.label : '';
   };
   const dictKey = dictationKeyName(status, cfg ?? undefined);
+  const dictKeyProse = dictationKeyText(status, cfg ?? undefined);
   const keysOf = (c: Capability): string[] => (c === 'dictation' ? [dictKey] : SHOWN_KEYS[c].map(keyLabel).filter(Boolean));
 
-  const what = (c: Capability) => (c === 'dictation' ? t('feature.dictation.what', { a: keyInText(dictKey, i18n().lang) }) : t(`feature.${c}.what`));
+  const what = (c: Capability) => (c === 'dictation' ? t('feature.dictation.what', { a: keyInText(dictKeyProse, i18n().lang) }) : t(`feature.${c}.what`));
 
   /** What stands in a capability's way now, and its one fix (only while it is on). */
   const fix = (c: Capability): ReactNode => {

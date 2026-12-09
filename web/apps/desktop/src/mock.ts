@@ -2,6 +2,7 @@
 // projects, a dozen items in every K3 state, a batch to review, an agent session waiting for an answer, a
 // terminal that prints what Claude Code would. Writes are kept in memory.
 import { INBOX_STATES, migrate, OPEN_STATES, targetOf, type State } from '@blurt/ui';
+import { matchesDictationCode, normDictationKey, normSecondaryDictationKey } from './dictation';
 import { mockComputers } from './viewer/mock';
 
 /** The Words tab's list in the browser preview (vocabulary.json's shape). */
@@ -306,10 +307,30 @@ let mic = param('mic') ?? 'allowed';
 let login = false;
 // a first launch: setup.rs starts the recommended model by itself
 if (onb.needed && param('uv') !== 'failed') mockDownload('fun-asr-nano-onnx');
-// the dictation key, as the hook would report it: right Ctrl on this page
+// the dictation key, as the hook would report it: primary or secondary from mockCfg
 if (typeof window !== 'undefined') {
-  for (const type of ['keydown', 'keyup'] as const)
-    window.addEventListener(type, (e) => e.code === 'ControlRight' && !e.repeat && emit('dictation://key', { down: type === 'keydown' }));
+  const heldMock = new Set<string>();
+  for (const type of ['keydown', 'keyup'] as const) {
+    window.addEventListener(type, (e) => {
+      if (e.repeat) return;
+      const d = mockCfg.record?.dictation;
+      const primary = normDictationKey(d?.key);
+      const secondary = normSecondaryDictationKey(d?.secondary_key, primary);
+      const code = e.code === 'Fn' || e.key === 'Fn' ? 'Fn' : e.code;
+      if (!matchesDictationCode(code, primary, secondary)) return;
+      const wasDown = heldMock.size > 0;
+      if (type === 'keydown') heldMock.add(code);
+      else heldMock.delete(code);
+      const isDown = heldMock.size > 0;
+      if (wasDown !== isDown) emit('dictation://key', { down: isDown });
+    });
+  }
+  window.addEventListener('blur', () => {
+    if (heldMock.size > 0) {
+      heldMock.clear();
+      emit('dictation://key', { down: false });
+    }
+  });
 }
 
 // the Dictation page (dictation/history.rs): a few takes today and yesterday, one copied, one not polished, one not
@@ -881,7 +902,13 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, any> = {})
     // ?mic=denied|none, ?uv=failed for the other states
     case 'onboarding_get':
       return r({ ...onb, uv: param('uv') !== 'failed' || onb.uvRetried, uv_state: param('uv') === 'failed' && !onb.uvRetried ? 'failed' : 'done', first_download_pending: false,
-        dictation: { available: param('dictation') !== '0', key: 'right_ctrl', mode: 'auto', enabled: !mockOff().includes('dictation') }, off: mockOff() });
+        dictation: {
+          available: param('dictation') !== '0',
+          key: mockCfg.record?.dictation?.key ?? 'right_ctrl',
+          secondary_key: mockCfg.record?.dictation?.secondary_key ?? null,
+          mode: 'auto',
+          enabled: !mockOff().includes('dictation'),
+        }, off: mockOff() });
     case 'onboarding_step':
       onb.step = args.step;
       return r(undefined);

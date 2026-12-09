@@ -474,12 +474,17 @@ extension OnbListRow where Accessory == EmptyView {
 struct OnbKeyHint: View {
     var caps: [String]
     var label: String
+    var alternatives = false
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 5) {
-            KeyCaps(caps, size: 11)
+            if alternatives {
+                KeyCaps.Alternatives(keys: caps, size: 11)
+            } else {
+                KeyCaps(caps, size: 11)
+            }
             Text(label).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(label): \(caps.joined(separator: " "))")
+        .accessibilityLabel("\(label): \(alternatives ? KeyCaps.Alternatives.spoken(caps) : caps.joined(separator: " "))")
     }
 }

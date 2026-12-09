@@ -13,7 +13,7 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,8 +31,9 @@ pub static ESC_TAKEN: AtomicBool = AtomicBool::new(false);
 pub static ESC_DICTATION: AtomicBool = AtomicBool::new(false);
 /// The cancel key's modifier (record.dictation.cancel_key): 0 Esc alone, 1 Ctrl+Esc, 2 Shift+Esc.
 pub static CANCEL_MODS: AtomicU8 = AtomicU8::new(0);
-/// The configured dictation key (`Key::to_u8`): decides which Alt keys (if any) are masked and which code portal mode sends.
-pub static DICTATION_KEY: AtomicU8 = AtomicU8::new(super::trigger::Key::RightCtrl.to_u8());
+/// The configured dictation key mask (`KeyMask::to_u8`): decides which Alt keys (if any) are masked and which code portal mode sends.
+pub static DICTATION_KEY: AtomicU8 =
+    AtomicU8::new(super::trigger::KeyMask::from_keys(super::trigger::Key::RightCtrl, None).to_u8());
 
 static TX: OnceLock<Mutex<Sender<KeyEvent>>> = OnceLock::new();
 /// "evdev" | "portal"
@@ -40,6 +41,7 @@ static MODE: Mutex<&'static str> = Mutex::new("portal");
 /// evdev codes held now (768 bits)
 static HELD: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static PORTAL_DOWN: AtomicBool = AtomicBool::new(false);
+static PORTAL_CODE: AtomicU32 = AtomicU32::new(super::trigger::vk::RCONTROL);
 
 /// Key events routed to the in-place translation overlay (Esc dismiss, bare Alt hold-to-peek).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,7 +156,13 @@ pub fn portal_key(down: bool) {
     if mode() != "portal" || PORTAL_DOWN.swap(down, SeqCst) == down {
         return;
     }
-    let code = super::trigger::Key::from_u8(DICTATION_KEY.load(SeqCst)).codes()[0];
+    let code = if down {
+        let c = super::trigger::KeyMask::from_u8(DICTATION_KEY.load(SeqCst)).first_code();
+        PORTAL_CODE.store(c, SeqCst);
+        c
+    } else {
+        PORTAL_CODE.load(SeqCst)
+    };
     send(code, down);
 }
 
@@ -212,7 +220,7 @@ fn keyboards() -> Vec<String> {
             continue;
         }
         let caps = std::fs::read_to_string(e.path().join("device/capabilities/key")).unwrap_or_default();
-        if has_key(&caps, 30) && has_key(&caps, 28) {
+        if (has_key(&caps, 30) && has_key(&caps, 28)) || has_key(&caps, 464) {
             out.push(format!("/dev/input/{name}"));
         }
     }
@@ -346,12 +354,9 @@ fn read_device(mut f: File) {
             if suppress_dictation {
                 continue;
             }
-            // right Alt (100), and left Alt (56) when either Alt is the dictation key (Right Ctrl / Fn don't open menus)
-            let dk = super::trigger::Key::from_u8(DICTATION_KEY.load(SeqCst));
-            if down
-                && ((code == 100 && matches!(dk, super::trigger::Key::RightAlt | super::trigger::Key::EitherAlt))
-                    || (code == 56 && dk == super::trigger::Key::EitherAlt))
-            {
+            // right Alt (100), and left Alt (56) when either Alt is active (Right Ctrl / Fn don't open menus)
+            let mask = super::trigger::KeyMask::from_u8(DICTATION_KEY.load(SeqCst));
+            if down && ((code == 100 && mask.uses_right_alt()) || (code == 56 && mask.uses_left_alt())) {
                 super::insert_linux::mask_alt();
             }
             send(vk, down);
@@ -406,7 +411,7 @@ mod tests {
     fn codes_both_ways() {
         assert_eq!(to_vk(100), 0xA5); // right Alt
         assert_eq!(to_vk(97), 0xA3); // right Ctrl
-        assert_eq!(to_vk(464), super::trigger::vk::FN); // KEY_FN
+        assert_eq!(to_vk(464), super::super::trigger::vk::FN); // KEY_FN
         assert_eq!(to_vk(56), 0xA4);
         assert_eq!(to_vk(1), 0x1B);
         assert_eq!(to_vk(47), 0x56); // V

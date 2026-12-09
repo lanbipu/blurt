@@ -94,7 +94,8 @@
 "settings.perm.microphone.why" = "Used for narration, voice notes and dictation.";
 "settings.perm.accessibility.why" = "Used to type dictated text at the cursor, detect the dictation key in any app, and draw while holding ⌃.";
 "settings.perm.input_monitoring.why" = "Used to detect %@ in any app. Only that key is detected; your typing isn’t recorded.";
-"settings.perm.fn_key.why" = "%@ is used only for dictation and doesn’t trigger macOS features.";
+"settings.perm.input_monitoring.why.pair" = "Used to detect %@ in any app. Only those keys are detected; your typing isn’t recorded.";
+"settings.perm.fn_key.why" = "Fn is used only for dictation and doesn’t trigger macOS features.";
 "settings.perm.panel_title" = "Set Up Permissions";
 "settings.perm.step_done" = "%@ is on";
 "settings.perm.drag_hint" = "Drag into the list in System Settings";
@@ -309,6 +310,7 @@
 "settings.kw.general.assistant" = "onboarding, setup, welcome, first run";
 "settings.kw.dictation.enable" = "on, off, turn on, dictation";
 "settings.kw.dictation.key" = "Fn, globe, option, right option, trigger key";
+"settings.kw.dictation.secondary_key" = "secondary, alternate, second, dual, two keys, Fn, globe, option, right option";
 "settings.kw.dictation.mode" = "tap, hold, push to talk, toggle";
 "settings.kw.dictation.double_tap" = "enter, return, send, double tap";
 "settings.kw.dictation.modifier_tap" = "double tap, single tap, shift, command, structured, translate, misfire";
@@ -424,6 +426,7 @@
 "onboarding.perm.why.microphone" = "Used for dictation, voice notes and narration.";
 "onboarding.perm.why.accessibility" = "Used to type dictated text at the cursor and detect the key in any app.";
 "onboarding.perm.why.input_monitoring" = "Used to detect %@ in any app. Only that key is detected; your typing isn’t recorded.";
+"onboarding.perm.why.input_monitoring.pair" = "Used to detect %@ in any app. Only those keys are detected; your typing isn’t recorded.";
 "onboarding.perm.why.screen" = "Used to record the screen, take snaps, and copy or translate text from the screen.";
 "onboarding.models.what.dictation" = "Turns speech into text as you talk.";
 "onboarding.models.what.polish" = "Removes filler words and adds punctuation.";
@@ -458,6 +461,7 @@
 "onboarding.guide.why.microphone" = "Used for dictation and voice notes.";
 "onboarding.guide.why.accessibility" = "Used to type dictation into any app.";
 "onboarding.guide.why.input_monitoring" = "Used to detect %@ in any app, and only that key.";
+"onboarding.guide.why.input_monitoring.pair" = "Used to detect %@ in any app, and only those keys.";
 "onboarding.guide.why.screen" = "Used to record the screen, take snaps, and copy or translate text from the screen.";
 "onboarding.guide.why.fn_key" = "Fn will be used only for dictation.";
 "settings.kit.more_info" = "Learn More";

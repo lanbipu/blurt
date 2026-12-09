@@ -15,15 +15,15 @@
 // region (the step's rows) at any scale.
 // Footer (as on the Mac): the step dots, Skip Setup (the one way out; not on the last step), Back, and one primary —
 // the step's own action while it is still to do (a quiet Not Now beside it goes on without it), else Next / Done.
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Icon, Mascot, type IconName } from '@blurt/icons';
 import { api, listen, type CloudSummary, type HotkeyRow, type LoginItem, type MicState, type Onboarding } from '../api';
 import { i18n, t } from '../i18n';
-import { DICTATION_KEYS, DICTATION_KEY_LOCALE, normDictationKey } from '../dictation';
+import { DICTATION_KEYS, DICTATION_KEY_LOCALE, matchesDictationCode, normDictationKey, normSecondaryDictationKey, type DictationKeyId } from '../dictation';
 import { keyInText } from '../util';
 import { Popup, Switch } from '../settings/kit';
 import { CAPS, SHOWN_KEYS, type Capability } from '../capabilities';
-import { CAP_ICON } from './SettingsView';
+import { altKeySep, CAP_ICON, dictationKeyProse } from './SettingsView';
 import { setCapability, useOff } from './useCapabilities';
 import { AddCloudModel, AddSpeechCloud, dictateInCloud, presetName, speechOffers, useCurated } from './DictationSettings';
 import { mb, ModelProgress, roomLine, useDictationModels } from './ModelDownload';
@@ -45,10 +45,20 @@ export function welcomeLine(dictation: 'works' | 'no_model' | 'off', dictate: st
 
 const caps = (label: string) => label.split('+').map((s) => s.trim()).filter(Boolean);
 
-function KeyCaps({ keys }: { keys: string[] }) {
+function KeyCaps({ keys, alternatives }: { keys: string[]; alternatives?: boolean }) {
   return (
     <span className="wl-caps">
-      {keys.map((k, i) => <kbd key={i} className="wl-cap">{k}</kbd>)}
+      {keys.map((k, i) => (
+        <Fragment key={i}>
+          {alternatives && i > 0 && (
+            <>
+              <span className="wl-cap-sep" aria-hidden="true">/</span>
+              <span className="sr-only">{altKeySep(k)}</span>
+            </>
+          )}
+          <kbd className="wl-cap">{k}</kbd>
+        </Fragment>
+      ))}
     </span>
   );
 }
@@ -198,25 +208,36 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
   useEffect(() => {
     if (step !== 'dictation') return;
     const dk = normDictationKey(onb.dictation.key);
+    const sec = normSecondaryDictationKey(onb.dictation.secondary_key, dk);
+    const held = new Set<string>();
     const on = (e: KeyboardEvent) => {
-      const match =
-        (dk === 'right_ctrl' && e.code === 'ControlRight') ||
-        (dk === 'fn' && (e.code === 'Fn' || e.key === 'Fn')) ||
-        (dk === 'right_option' && e.code === 'AltRight') ||
-        (dk === 'either_option' && (e.code === 'AltRight' || e.code === 'AltLeft'));
-      if (!match) return;
+      const code = e.code === 'Fn' || e.key === 'Fn' ? 'Fn' : e.code;
+      if (!matchesDictationCode(code, dk, sec)) return;
       if ((e.target as HTMLElement | null)?.closest?.('.mw-menu')) return;
-      const down = e.type === 'keydown';
-      setKeyDown(down);
-      if (down) setHeard(true);
+      if (e.type === 'keydown') {
+        held.add(code);
+        setKeyDown(true);
+        setHeard(true);
+      } else {
+        held.delete(code);
+        setKeyDown(held.size > 0);
+      }
+    };
+    const onBlur = () => {
+      held.clear();
+      setKeyDown(false);
     };
     window.addEventListener('keydown', on, true);
     window.addEventListener('keyup', on, true);
+    window.addEventListener('blur', onBlur);
     return () => {
+      held.clear();
+      setKeyDown(false);
       window.removeEventListener('keydown', on, true);
       window.removeEventListener('keyup', on, true);
+      window.removeEventListener('blur', onBlur);
     };
-  }, [step, onb.dictation.key]);
+  }, [step, onb.dictation.key, onb.dictation.secondary_key]);
 
   // the microphone while its step (or the try card) shows: the switches change in another window
   useEffect(() => {
@@ -252,10 +273,12 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
   const setKey = async (key: string) => {
     setHeard(false);
     setKeyDown(false);
-    window.dispatchEvent(new CustomEvent('blurt:dictation-key', { detail: key }));
+    const nextPrimary = normDictationKey(key);
     try {
       const d = (await api.settings()).config.record?.dictation ?? {};
-      await api.setSettings({ record: { dictation: { ...d, key } } });
+      const cleanedSec = normSecondaryDictationKey(d.secondary_key, nextPrimary);
+      await api.setSettings({ record: { dictation: { ...d, key: nextPrimary, secondary_key: cleanedSec ?? undefined } } });
+      window.dispatchEvent(new CustomEvent('blurt:dictation-key', { detail: { key: nextPrimary, secondary: cleanedSec } }));
     } catch (e) {
       onToast(String(e));
     }
@@ -279,8 +302,10 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
   }, [step]);
 
   const dk = normDictationKey(onb.dictation.key);
-  const keyName = t(DICTATION_KEY_LOCALE[dk]);
-  const keyCaps = [dk === 'either_option' ? 'Alt' : keyName];
+  const sec = normSecondaryDictationKey(onb.dictation.secondary_key, dk);
+  const singleCap = (k: DictationKeyId) => t(DICTATION_KEY_LOCALE[k]);
+  const keyName = dictationKeyProse(dk, sec);
+  const capDisplayKeys = sec ? [singleCap(dk), singleCap(sec)] : [singleCap(dk)];
   const mode = ['auto', 'tap', 'hold'].includes(onb.dictation.mode) ? onb.dictation.mode : 'auto';
   const micBlocked = !!mic?.supported && (!mic.device || mic.access === 'denied');
 
@@ -341,8 +366,15 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
   // ---- steps
   // what do you want to use: the five capabilities, each with its keys and its switch (off: the glyph, the name and the
   // keys step back, the line stays readable)
-  const capKeys = (c: Capability): string[][] =>
-    c === 'dictation' ? [keyCaps] : SHOWN_KEYS[c].map((a) => { const h = hk(a); return h && h.spec !== 'off' && h.label ? caps(h.label) : []; }).filter((k) => k.length);
+  const capKeys = (c: Capability): { keys: string[]; alternatives?: boolean }[] =>
+    c === 'dictation'
+      ? [{ keys: capDisplayKeys, alternatives: sec !== null }]
+      : SHOWN_KEYS[c]
+          .map((a) => {
+            const h = hk(a);
+            return h && h.spec !== 'off' && h.label ? { keys: caps(h.label) } : null;
+          })
+          .filter((k): k is { keys: string[] } => !!k && k.keys.length > 0);
   const capWhat = (c: Capability) => (c === 'dictation' ? t('feature.dictation.what', { a: keyInText(keyName, i18n().lang) }) : c === 'phone' ? t('welcome.use.phone.detail', { a: t('feature.phone') }) : t(`feature.${c}.what`));
   const welcome = (
     <div className="wl-rows">
@@ -350,7 +382,7 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
         const on = !off.has(c);
         return (
           <Row key={c} icon={CAP_ICON[c] === 'character-cursor' ? 'text-cursor' : CAP_ICON[c]} first={i === 0} title={t(`feature.${c}`)} detail={capWhat(c)} testid={`welcome-use-${c}`} muted={!on}>
-            <span className="wl-capkeys">{capKeys(c).map((k, j) => <KeyCaps key={j} keys={k} />)}</span>
+            <span className="wl-capkeys">{capKeys(c).map((k, j) => <KeyCaps key={j} keys={k.keys} alternatives={k.alternatives} />)}</span>
             <Switch on={on} label={t(`feature.${c}`)} set={(v) => void setCapability(c, v).catch((e) => onToast(String(e)))} />
           </Row>
         );
@@ -527,7 +559,7 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
       ) : (
         <div className={`wl-trycard${tried ? ' done' : ''}${listening && !tried ? ' live' : ''}`} onClick={() => box.current?.focus()} data-testid="welcome-try">
           <div className="wl-how">
-            <KeyCaps keys={keyCaps} />
+            <KeyCaps keys={capDisplayKeys} alternatives={sec !== null} />
             <span className="dim">{listening && !tried && <span className="wl-live" aria-hidden />}{hint}</span>
           </div>
           <textarea

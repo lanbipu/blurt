@@ -29,6 +29,7 @@ import BlurtCore
 final class DictationSettings: ObservableObject {
     @Published var enabled = Dictation.enabled
     @Published var key = Dictation.key
+    @Published var secondaryKey = Dictation.secondaryKey
     @Published var mode = Dictation.mode
     @Published var doubleTap = Dictation.doubleTapSend
     @Published var modifierTap = Dictation.modifierTap
@@ -63,6 +64,9 @@ final class DictationSettings: ObservableObject {
     func stop() { timer?.invalidate(); timer = nil }
 
     func refresh() {
+        let curKey = Dictation.key, curSec = Dictation.secondaryKey
+        if curKey != key { key = curKey }
+        if curSec != secondaryKey { secondaryKey = curSec }
         let tr = Dictation.translateConfig      // an app accepted on the island shows up here
         if tr != translate { translate = tr }
         let im = DictationKeys.inputMonitoring, ax = DictationKeys.accessibility, t = Dictation.shared.tapInstalled
@@ -120,9 +124,25 @@ final class DictationSettings: ObservableObject {
         emit(["event": "dictation_setting", "key": key, "value": value.map { "\($0)" } ?? "default"])
     }
 
+    var usesFn: Bool { key == .fn || secondaryKey == .fn }
+
     func setEnabled(_ v: Bool) { enabled = v; save("enabled", v ? nil : false) }
     // stored even when it is the default: a later default (≤ 0.8: right ⌥, tap) never moves a choice the user made
-    func setKey(_ v: DictationTrigger.Key) { key = v; save("key", v.rawValue); refresh() }
+    func setKey(_ v: DictationTrigger.Key) {
+        key = v
+        if let s = secondaryKey, s.overlaps(v) {
+            secondaryKey = nil
+            Dictation.set("secondary_key", nil)
+        }
+        save("key", v.rawValue)
+        refresh()
+    }
+    func setSecondaryKey(_ v: DictationTrigger.Key?) {
+        let norm = DictationTrigger.Key.normalizedSecondary(v, primary: key)
+        secondaryKey = norm
+        save("secondary_key", norm?.rawValue)
+        refresh()
+    }
     func setMode(_ v: DictationTrigger.Mode) { mode = v; save("mode", v.rawValue) }
     func setDoubleTap(_ v: Bool) { doubleTap = v; save("double_tap_send", v ? nil : false) }
     /// ⇧ / ⌘ alone: double tap (the default) or single tap, both keys from one choice
@@ -631,14 +651,25 @@ struct DictationPane: View {
     @ViewBuilder var mainRows: some View {
         SettingToggle("dictation.enable", isOn: Binding(get: { m.enabled }, set: { m.setEnabled($0) }), help: m.enabled ? listenerLine : nil)
         Group {
+            let fnCaptureToggle = SettingMenuToggle("dictation.fn_capture", isOn: Binding(get: { m.fnCapture }, set: { m.setFnCapture($0) }))
             SettingRow("dictation.key", detail: keyDetail?.text, help: keyDetail?.help, detailColor: keyDetail?.warn == true ? .brandAttnInk : nil,
-                       hosts: ["dictation.fn_capture"]) {
+                       hosts: m.secondaryKey == .fn ? [] : ["dictation.fn_capture"]) {
                 ChoicePopup(label: T("dictation.settings.key"),
                             choices: DictationTrigger.Key.allCases.map { ($0, Dictation.keyName($0)) },     // Fn first
                             selection: Binding(get: { m.key }, set: { m.setKey($0) }),
-                            checks: m.key == .fn ? [SettingMenuToggle("dictation.fn_capture", isOn: Binding(get: { m.fnCapture }, set: { m.setFnCapture($0) }))] : [])
+                            checks: m.key == .fn ? [fnCaptureToggle] : [])
             }
-            SettingRow("dictation.mode", detail: T("dictation.mode.\(m.mode.rawValue).detail", Dictation.keyInline(m.key)),
+            SettingRow("dictation.secondary_key", detail: secondaryKeyDetail?.text, help: secondaryKeyDetail?.help,
+                       detailColor: secondaryKeyDetail?.warn == true ? .brandAttnInk : nil,
+                       hosts: m.secondaryKey == .fn ? ["dictation.fn_capture"] : []) {
+                ChoicePopup(label: T("dictation.settings.secondary_key"),
+                            choices: [(DictationTrigger.Key?.none, T("dictation.key.none"))]
+                                + DictationTrigger.Key.secondaryChoices(for: m.key).map { (Optional($0), Dictation.keyName($0)) },
+                            selection: Binding(get: { m.secondaryKey }, set: { m.setSecondaryKey($0) }),
+                            checks: m.secondaryKey == .fn ? [fnCaptureToggle] : [],
+                            dividers: [1])
+            }
+            SettingRow("dictation.mode", detail: T("dictation.mode.\(m.mode.rawValue).detail", Dictation.keyInline(m.key, m.secondaryKey)),
                        help: T("dictation.mode.help", m.cancelKey.label, hk(.voice).isEmpty ? T("dictation.settings.voice_note_off") : hk(.voice))) {
                 ChoicePopup(label: T("dictation.settings.mode"), choices: DictationTrigger.Mode.allCases.map { ($0, T("dictation.mode.\($0.rawValue)")) },
                             selection: Binding(get: { m.mode }, set: { m.setMode($0) }))
@@ -649,7 +680,7 @@ struct DictationPane: View {
                             selection: Binding(get: { m.cancelKey }, set: { m.setCancelKey($0) }))
             }
             SettingToggle("dictation.double_tap", isOn: Binding(get: { m.doubleTap }, set: { m.setDoubleTap($0) }),
-                          detail: T("dictation.settings.double_tap.key", Dictation.keyShort(m.key)), help: T("dictation.settings.double_tap.help"))
+                          detail: T("dictation.settings.double_tap.key", Dictation.keyInline(m.key, m.secondaryKey)), help: T("dictation.settings.double_tap.help"))
             SettingRow("dictation.modifier_tap", detail: T("dictation.settings.modifier_tap.detail")) {
                 ChoicePopup(label: T("dictation.settings.modifier_tap"),
                             choices: DictationTrigger.ModifierTap.allCases.map { ($0, T("dictation.mode.modifier.\($0.rawValue)")) },
@@ -694,20 +725,22 @@ struct DictationPane: View {
         }
     }
 
-    /// The key's one line, only when there is something to say: another Fn dictation app running (attention), or
+    /// One key row's note, only when there is something to say: another Fn dictation app running (attention), or
     /// how "either ⌥" counts a tap.
-    var keyDetail: (text: String, help: String?, warn: Bool)? {
-        if m.key == .fn, !m.fnApps.isEmpty {
+    private func detail(for k: DictationTrigger.Key) -> (text: String, help: String?, warn: Bool)? {
+        if k == .fn, !m.fnApps.isEmpty {
             return (T("dictation.settings.fn_clash", m.fnApps.joined(separator: T("settings.perm.list_sep"))), T("dictation.settings.fn_clash.help"), true)
         }
-        if m.key == .eitherOption { return (T("dictation.settings.either_hint"), nil, false) }
+        if k == .eitherOption { return (T("dictation.settings.either_hint"), nil, false) }
         return nil
     }
+    var keyDetail: (text: String, help: String?, warn: Bool)? { detail(for: m.key) }
+    var secondaryKeyDetail: (text: String, help: String?, warn: Bool)? { m.secondaryKey.flatMap(detail(for:)) }
 
     /// Which listener runs, and the one thing only the user can prove: the key heard while another app is in front.
     var listenerLine: String {
         let l = T("dictation.listener.\(m.fnFiltering && m.listener == .tap ? "filter" : m.listener.rawValue)")
-        let h = m.lastOther.map { T("dictation.heard.other", heardTime($0)) } ?? T("dictation.heard.never", Dictation.keyInline(m.key))
+        let h = m.lastOther.map { T("dictation.heard.other", heardTime($0)) } ?? T("dictation.heard.never", Dictation.keyInline(m.key, m.secondaryKey))
         let restart = m.inputMonitoring && m.listener != .tap ? [T("dictation.perm.restart_hint")] : []
         return ([l, h] + restart).joined(separator: Loc.isChinese ? "" : " ")
     }
@@ -726,7 +759,7 @@ struct DictationPane: View {
                     // another Blurt has the key (this one takes over when that one quits): the same notice and the same
                     // way out as the Shortcuts page's — the key named, one copy one "Quit Other Copy"
                     let keys = HotkeySettings.shared
-                    SettingsNotice(title: T("dictation.status.other_instance_key", Dictation.keyInline(m.key)),
+                    SettingsNotice(title: T("dictation.status.other_instance_key", Dictation.keyInline(m.key, m.secondaryKey)),
                                    detail: T("dictation.status.other_instance.detail")) {
                         if !keys.otherApps.isEmpty {
                             Button(keys.quitting ? Loc.t("capture.keys.quitting", table: "Capture")
@@ -745,10 +778,10 @@ struct DictationPane: View {
                         .buttonStyle(SettingsOutlinedButtonStyle())
                     }
                 } else if !m.tap {
-                    SettingsNotice(title: T("dictation.status.off", Dictation.keyInline(m.key)), detail: T("dictation.status.off.detail")) {
+                    SettingsNotice(title: T("dictation.status.off", Dictation.keyInline(m.key, m.secondaryKey)), detail: T("dictation.status.off.detail")) {
                         Button(T("dictation.status.fix")) { Dictation.shared.openSetup(from: "dictation") }
                     }
-                } else if m.key == .fn, FnUsage.clashes(m.fnUsage) {
+                } else if m.usesFn, FnUsage.clashes(m.fnUsage) {
                     // macOS's own "Press Globe key to" (read live; Fix… walks the user there with the helper panel,
                     // Blurt never changes it)
                     SettingsNotice(title: T("dictation.fn.usage", T("dictation.fn_usage.\(m.fnUsage.map { "\($0.rawValue)" } ?? "default")")),

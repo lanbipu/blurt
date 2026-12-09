@@ -142,9 +142,16 @@ struct HomeCapabilityRow: View {
             if row.on, !row.keys.isEmpty {
                 HStack(spacing: 8) {
                     ForEach(Array(row.keys.enumerated()), id: \.offset) { _, k in
-                        KeyCaps(k.caps, size: 11).opacity(k.dim ? 0.4 : 1)
-                            .help(k.tip)
-                            .accessibilityLabel(k.caps.joined(separator: " ") + ", " + k.tip)
+                        Group {
+                            if k.alternatives {
+                                KeyCaps.Alternatives(keys: k.caps, size: 11)
+                            } else {
+                                KeyCaps(k.caps, size: 11)
+                            }
+                        }
+                        .opacity(k.dim ? 0.4 : 1)
+                        .help(k.tip)
+                        .accessibilityLabel((k.alternatives ? KeyCaps.Alternatives.spoken(k.caps) : k.caps.joined(separator: " ")) + ", " + k.tip)
                     }
                 }
                 .padding(.trailing, 14)
@@ -433,7 +440,9 @@ struct HomeEmpty: View {
                                 }
                             } else {
                                 if !t.before.isEmpty { Text(t.before) }
-                                if !t.caps.isEmpty { KeyCaps(t.caps, size: 11) }
+                                if !t.caps.isEmpty {
+                                    if t.alternatives { KeyCaps.Alternatives(keys: t.caps, size: 11) } else { KeyCaps(t.caps, size: 11) }
+                                }
                                 if !t.after.isEmpty { Text(t.after) }
                             }
                         }

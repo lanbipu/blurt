@@ -727,6 +727,153 @@ final class DictationTriggerTests: XCTestCase {
         XCTAssertEqual(t.run("shift-down@2000 shift-up@2080"), [])
         XCTAssertEqual(t.run("shift-down@2200 shift-up@2280"), [.style])
     }
+
+    // MARK: dual shortcuts (primary + secondary)
+
+    func testSecondaryKeyOverlapAndNormalization() {
+        XCTAssertTrue(DictationTrigger.Key.fn.overlaps(.fn))
+        XCTAssertFalse(DictationTrigger.Key.fn.overlaps(.rightOption))
+        XCTAssertFalse(DictationTrigger.Key.fn.overlaps(.eitherOption))
+        XCTAssertTrue(DictationTrigger.Key.rightOption.overlaps(.eitherOption))
+        XCTAssertTrue(DictationTrigger.Key.eitherOption.overlaps(.rightOption))
+        XCTAssertEqual(DictationTrigger.Key.secondaryChoices(for: .fn), [.rightOption, .eitherOption])
+        XCTAssertEqual(DictationTrigger.Key.secondaryChoices(for: .rightOption), [.fn])
+        XCTAssertEqual(DictationTrigger.Key.secondaryChoices(for: .eitherOption), [.fn])
+        XCTAssertNil(DictationTrigger.Key.normalizedSecondary(.fn, primary: .fn))
+        XCTAssertNil(DictationTrigger.Key.normalizedSecondary(.eitherOption, primary: .rightOption))
+        XCTAssertEqual(DictationTrigger.Key.normalizedSecondary(.rightOption, primary: .fn), .rightOption)
+        XCTAssertEqual(DictationTrigger.Key.normalizedSecondary(.fn, primary: .eitherOption), .fn)
+    }
+
+    func testDualKeysBothStartStopAndCrossKeyHandsFree() {
+        var t = DictationTrigger(key: .fn, secondaryKey: .rightOption, mode: .auto)
+        XCTAssertTrue(t.usesFn)
+        XCTAssertEqual(t.activeKeys, [.fn, .rightOption])
+        // start with Fn, stop with Right Option
+        XCTAssertEqual(t.run("fn-down@0 fn-up@80"), [.arm, .start])
+        XCTAssertTrue(t.active)
+        XCTAssertEqual(t.run("ropt-down@1000 ropt-up@1080"), [.stop])
+        XCTAssertFalse(t.active)
+        // start with Right Option, stop with Fn
+        XCTAssertEqual(t.run("ropt-down@2000 ropt-up@2080"), [.arm, .start])
+        XCTAssertTrue(t.active)
+        XCTAssertEqual(t.run("fn-down@3000 fn-up@3080"), [.stop])
+        XCTAssertFalse(t.active)
+        // push-to-talk with Right Option while Fn is primary
+        XCTAssertEqual(t.run("ropt-down@4000 tick@4310"), [.arm, .start])
+        XCTAssertTrue(t.pushToTalk)
+        XCTAssertEqual(t.run("ropt-up@5000"), [.stop])
+        XCTAssertFalse(t.active)
+        // left Option is NOT active when secondary is rightOption
+        XCTAssertEqual(t.run("lopt-down@6000 lopt-up@6080"), [])
+    }
+
+    func testDualKeysCrossKeyDoubleTapSend() {
+        var t = DictationTrigger(key: .fn, secondaryKey: .rightOption, mode: .auto)
+        // tap Fn (starts), then quick tap Right Option within doubleTapWindow → cancels + sends
+        XCTAssertEqual(t.run("fn-down@0 fn-up@80 ropt-down@200 ropt-up@270"), [.arm, .start, .cancel, .send])
+        XCTAssertFalse(t.active)
+        // hands-free stop with Fn, quick follow-up with Right Option → sends
+        XCTAssertEqual(t.run("ropt-down@1500 ropt-up@1580"), [.arm, .start])
+        XCTAssertEqual(t.run("fn-down@3000 fn-up@3070 ropt-down@3200 ropt-up@3260"), [.stop, .send])
+    }
+
+    func testDualKeysChordCancelsAndWaitReleaseIgnoresOtherKeyUp() {
+        var t = DictationTrigger(key: .fn, secondaryKey: .rightOption, mode: .auto)
+        // holding Fn while pressing Right Option before start threshold → treated as chord, never starts
+        XCTAssertEqual(t.run("fn-down@0 ropt-down@50 ropt-up@90 fn-up@120"), [.arm])
+        XCTAssertFalse(t.active)
+        // push-to-talk on Fn, Right Option pressed mid-hold → cancels into waitRelease;
+        // releasing Right Option BEFORE releasing Fn must NOT drop out of waitRelease or allow stray start/stop
+        XCTAssertEqual(t.run("fn-down@1000 tick@1300"), [.arm, .start])
+        XCTAssertTrue(t.pushToTalk)
+        XCTAssertEqual(t.run("ropt-down@1500"), [.cancel])
+        XCTAssertFalse(t.active)
+        XCTAssertEqual(t.run("ropt-up@1550"), [])
+        // still in waitRelease until Fn releases
+        XCTAssertEqual(t.run("fn-up@1600"), [])
+        XCTAssertFalse(t.active)
+        // afterwards either key works normally again
+        XCTAssertEqual(t.run("ropt-down@2500 ropt-up@2580"), [.arm, .start])
+        XCTAssertTrue(t.active)
+    }
+
+    func testDualKeysGlobeKeyDownWorksWhenFnIsSecondary() {
+        var t = DictationTrigger(key: .rightOption, secondaryKey: .fn, mode: .auto)
+        XCTAssertTrue(t.usesFn)
+        // Globe keyCode 179 keyDown while Fn is secondary must NOT cancel a Fn press
+        XCTAssertEqual(t.run("fn-down@0 key:179@5 fn-up@80"), [.arm, .start])
+        XCTAssertTrue(t.active)
+        XCTAssertEqual(t.run("ropt-down@1000 ropt-up@1080"), [.stop])
+        XCTAssertFalse(t.active)
+        // Globe keyCode 179 while Option is held IS another key and cancels the Option press
+        XCTAssertEqual(t.run("ropt-down@2000 key:179@2020 ropt-up@2080"), [.arm])
+        XCTAssertFalse(t.active)
+    }
+
+    func testDualKeysKeyChangeNeverDeadlocksWaitReleaseOrDown() {
+        // Repro A: holding Fn in push-to-talk, config removes Fn and resets active → Right Option must keep working
+        var t = DictationTrigger(key: .fn, secondaryKey: .rightOption, mode: .auto)
+        XCTAssertEqual(t.run("fn-down@0 tick@310"), [.arm, .start])
+        XCTAssertTrue(t.pushToTalk)
+        t.key = .rightOption
+        t.secondaryKey = nil
+        t.reset(active: false)
+        // Fn release is now an untracked key, and Right Option must immediately work without deadlock
+        XCTAssertEqual(t.run("fn-up@400"), [])
+        XCTAssertEqual(t.run("ropt-down@500 ropt-up@580"), [.arm, .start])
+        XCTAssertTrue(t.active)
+        XCTAssertEqual(t.run("ropt-down@1500 ropt-up@1580"), [.stop])
+
+        // Repro B: Fn held in .down (before start threshold) when secondary .fn is removed
+        var t2 = DictationTrigger(key: .rightOption, secondaryKey: .fn, mode: .auto)
+        XCTAssertEqual(t2.run("fn-down@0"), [.arm])
+        t2.secondaryKey = nil
+        XCTAssertEqual(t2.run("ropt-down@500 ropt-up@580"), [.arm, .start])
+        XCTAssertTrue(t2.active)
+
+        // Repro C: dropped fn-up during .waitRelease recovers when flags on ropt-down show Fn is already up
+        var t3 = DictationTrigger(key: .fn, secondaryKey: .rightOption, mode: .auto)
+        XCTAssertEqual(t3.run("fn-down@0 tick@310 key:0@400"), [.arm, .start, .cancel])
+        // fn-up is dropped; user later presses Right Option alone (flags have only right Option bit, not Fn)
+        XCTAssertEqual(t3.run("ropt-down@1000 ropt-up@1080"), [.arm, .start])
+        XCTAssertTrue(t3.active)
+    }
+
+    func testDualKeysChordReleasingFirstKeyFirstStaysInWaitReleaseUntilSecondUp() {
+        var t = DictationTrigger(key: .fn, secondaryKey: .rightOption, mode: .auto)
+        let fnMask: UInt64 = 0x800000
+        let roptMask: UInt64 = 0x80000 | 0x40
+        // Hold Fn into push-to-talk
+        XCTAssertEqual(t.handle(.flags(keyCode: 63, flags: fnMask, time: 0.0)), [.arm])
+        XCTAssertEqual(t.handle(.tick(time: 0.31)), [.start])
+        // Press Right Option while Fn is held → cancels into waitRelease (both physically down)
+        XCTAssertEqual(t.handle(.flags(keyCode: 61, flags: fnMask | roptMask, time: 0.5)), [.cancel])
+        // Release Fn FIRST while Right Option stays down → must stay in waitRelease (holdingCode transfers to 61)
+        XCTAssertEqual(t.handle(.flags(keyCode: 63, flags: roptMask, time: 0.6)), [])
+        // Repeat flagsChanged on Right Option while still down must NOT arm or start
+        XCTAssertEqual(t.handle(.flags(keyCode: 61, flags: roptMask, time: 0.65)), [])
+        // Releasing Right Option finishes waitRelease without starting
+        XCTAssertEqual(t.handle(.flags(keyCode: 61, flags: 0, time: 0.7)), [])
+        XCTAssertFalse(t.active)
+        // Next clean tap works
+        XCTAssertEqual(t.run("ropt-down@2000 ropt-up@2080"), [.arm, .start])
+        XCTAssertTrue(t.active)
+    }
+
+    func testDualKeysEitherOptionWithFn() {
+        var t = DictationTrigger(key: .fn, secondaryKey: .eitherOption, mode: .auto)
+        // Left Option starts, Fn stops
+        XCTAssertEqual(t.run("lopt-down@0 lopt-up@80"), [.arm, .start])
+        XCTAssertTrue(t.active)
+        XCTAssertEqual(t.run("fn-down@1000 fn-up@1080"), [.stop])
+        XCTAssertFalse(t.active)
+        // Right Option starts, Left Option stops
+        XCTAssertEqual(t.run("ropt-down@2000 ropt-up@2080"), [.arm, .start])
+        XCTAssertTrue(t.active)
+        XCTAssertEqual(t.run("lopt-down@3000 lopt-up@3080"), [.stop])
+        XCTAssertFalse(t.active)
+    }
 }
 
 /// The iPhone's talk bar is the same key: a press from elsewhere goes through the same rules.

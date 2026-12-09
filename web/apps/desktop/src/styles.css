@@ -1075,6 +1075,7 @@ tr.conflict td:first-child {
   display: inline-flex;
   gap: 8px;
   margin-inline-end: 6px;
+  flex: none;
 }
 .wl-row.muted .wl-glyph,
 .wl-row.muted .wl-capkeys {
@@ -1085,7 +1086,26 @@ tr.conflict td:first-child {
 }
 .wl-caps {
   display: inline-flex;
+  align-items: center;
   gap: 4px;
+  flex: none;
+}
+.wl-cap-sep {
+  color: var(--mute);
+  font-size: 11px;
+  padding: 0 1px;
+  user-select: none;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 /* keycaps: quiet filled chips, no outline (the Mac's), one per key */
 .app kbd:where(:not(.rv-root *)).wl-cap {
@@ -1098,6 +1118,7 @@ tr.conflict td:first-child {
   border: none;
   border-radius: 5px;
   background: var(--chip);
+  white-space: nowrap;
 }
 /* a section heading in sentence case, the same in both languages (the Mac's "Permissions") */
 .wl-head {

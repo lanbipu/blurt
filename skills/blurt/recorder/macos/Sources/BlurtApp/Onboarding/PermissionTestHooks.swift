@@ -64,7 +64,7 @@ extension App {
                   "panel_frame": f.map { [$0.minX, $0.minY, $0.width, $0.height].map { Double(Int($0)) } } ?? NSNull(),
                   "target": t.map { [$0.minX, $0.minY, $0.width, $0.height].map { Double(Int($0)) } } ?? NSNull(),
                   "listener": Dictation.shared.listenerKind.rawValue, "filter": Dictation.shared.fnFiltering,
-                  "tap_generation": Dictation.shared.tapGeneration, "key": Dictation.key.rawValue, "mode": Dictation.mode.rawValue])
+                  "tap_generation": Dictation.shared.tapGeneration, "key": Dictation.key.rawValue, "secondary_key": Dictation.secondaryKey?.rawValue ?? NSNull(), "mode": Dictation.mode.rawValue])
         }
     }
 }

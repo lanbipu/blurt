@@ -76,10 +76,15 @@ public enum DictationPageStatus: Equatable {
 /// only there (v0.9 dogfood): now the island says it when it matters — a Fn take starting, or one of them launching —
 /// once a day per app, with the way out (another key).
 public enum DictationFnClash {
-    /// The apps to mention now: Fn is the key, they run, and each wasn't mentioned today (`saidToday`).
-    public static func toMention(key: DictationTrigger.Key, running: [String], saidToday: (String) -> Bool) -> [String] {
-        guard key == .fn else { return [] }
+    /// The apps to mention now: Fn is one of the active keys, they run, and each wasn't mentioned today (`saidToday`).
+    public static func toMention(keys: [DictationTrigger.Key], running: [String], saidToday: (String) -> Bool) -> [String] {
+        guard keys.contains(.fn) else { return [] }
         return running.filter { !saidToday($0) }
+    }
+
+    /// Single-key convenience overload.
+    public static func toMention(key: DictationTrigger.Key, running: [String], saidToday: (String) -> Bool) -> [String] {
+        toMention(keys: [key], running: running, saidToday: saidToday)
     }
 
     public enum Moment: Equatable { case none, now, afterTake }
@@ -89,9 +94,14 @@ public enum DictationFnClash {
         apps.isEmpty ? .none : listening ? .afterTake : .now
     }
 
-    /// The key changed (Settings, the notice's button) while a take listens: the key it started with no longer stops
-    /// it, so it ends as if that key came up.
-    public static func keyChangeEndsTake(listening: Bool, from: DictationTrigger.Key, to: DictationTrigger.Key) -> Bool {
+    /// The key configuration changed (Settings, the notice's button) while a take listens: the key it started with may
+    /// no longer stop it or the listener may need to be recreated, so it ends as if that key came up.
+    public static func keyChangeEndsTake(listening: Bool, from: [DictationTrigger.Key], to: [DictationTrigger.Key]) -> Bool {
         listening && from != to
+    }
+
+    /// Single-key convenience overload.
+    public static func keyChangeEndsTake(listening: Bool, from: DictationTrigger.Key, to: DictationTrigger.Key) -> Bool {
+        keyChangeEndsTake(listening: listening, from: [from], to: [to])
     }
 }

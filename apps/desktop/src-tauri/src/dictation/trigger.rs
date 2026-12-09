@@ -148,25 +148,6 @@ impl Key {
         }
     }
 
-    /// Compact atomic encoding for the hook layer (`keys_win` / `keys_linux`).
-    pub const fn to_u8(self) -> u8 {
-        match self {
-            Key::RightCtrl => 0,
-            Key::Fn => 1,
-            Key::RightAlt => 2,
-            Key::EitherAlt => 3,
-        }
-    }
-
-    pub const fn from_u8(v: u8) -> Key {
-        match v {
-            1 => Key::Fn,
-            2 => Key::RightAlt,
-            3 => Key::EitherAlt,
-            _ => Key::RightCtrl,
-        }
-    }
-
     /// Virtual-key codes belonging to this dictation key.
     pub fn codes(self) -> &'static [u32] {
         match self {
@@ -175,6 +156,24 @@ impl Key {
             Key::RightAlt => &[vk::RMENU],
             Key::EitherAlt => &[vk::LMENU, vk::RMENU],
         }
+    }
+
+    /// Two choices overlap when they listen to any common physical virtual-key code (e.g. RightAlt and EitherAlt).
+    pub const fn overlaps(self, other: Key) -> bool {
+        matches!(
+            (self, other),
+            (Key::RightCtrl, Key::RightCtrl)
+                | (Key::Fn, Key::Fn)
+                | (Key::RightAlt, Key::RightAlt)
+                | (Key::RightAlt, Key::EitherAlt)
+                | (Key::EitherAlt, Key::RightAlt)
+                | (Key::EitherAlt, Key::EitherAlt)
+        )
+    }
+
+    /// Normalize a secondary key choice against the primary key (drops choices that overlap primary).
+    pub fn normalize_secondary(secondary: Option<Key>, primary: Key) -> Option<Key> {
+        secondary.filter(|s| !primary.overlaps(*s))
     }
 
     /// The bit that says the key `code` is down.
@@ -188,6 +187,98 @@ impl Key {
     }
 }
 
+/// Compact atomic bitmask of active dictation keys for the hook layer (`keys_win` / `keys_linux` / `insert_linux`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyMask(u8);
+
+impl Default for KeyMask {
+    fn default() -> Self {
+        Self(Self::RIGHT_CTRL)
+    }
+}
+
+impl From<Key> for KeyMask {
+    fn from(k: Key) -> Self {
+        Self::from_keys(k, None)
+    }
+}
+
+impl KeyMask {
+    pub const RIGHT_CTRL: u8 = 1 << 0;
+    pub const FN: u8 = 1 << 1;
+    pub const RIGHT_ALT: u8 = 1 << 2;
+    pub const EITHER_ALT: u8 = 1 << 3;
+
+    pub const fn bit(k: Key) -> u8 {
+        match k {
+            Key::RightCtrl => Self::RIGHT_CTRL,
+            Key::Fn => Self::FN,
+            Key::RightAlt => Self::RIGHT_ALT,
+            Key::EitherAlt => Self::EITHER_ALT,
+        }
+    }
+
+    pub const fn from_keys(primary: Key, secondary: Option<Key>) -> Self {
+        let mut m = Self::bit(primary);
+        if let Some(s) = secondary {
+            if !primary.overlaps(s) {
+                m |= Self::bit(s);
+            }
+        }
+        Self(m)
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        self.0
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        let m = v & 0x0F;
+        Self(if m == 0 { Self::RIGHT_CTRL } else { m })
+    }
+
+    pub const fn uses_right_ctrl(self) -> bool {
+        self.0 & Self::RIGHT_CTRL != 0
+    }
+
+    pub const fn uses_fn(self) -> bool {
+        self.0 & Self::FN != 0
+    }
+
+    pub const fn uses_right_alt(self) -> bool {
+        self.0 & (Self::RIGHT_ALT | Self::EITHER_ALT) != 0
+    }
+
+    pub const fn uses_left_alt(self) -> bool {
+        self.0 & Self::EITHER_ALT != 0
+    }
+
+    pub const fn contains_code(self, code: u32) -> bool {
+        match code {
+            vk::RCONTROL => self.uses_right_ctrl(),
+            vk::FN => self.uses_fn(),
+            vk::RMENU => self.uses_right_alt(),
+            vk::LMENU => self.uses_left_alt(),
+            _ => false,
+        }
+    }
+
+    /// First active virtual-key code (for portal mode on Linux, which binds a single shortcut).
+    pub const fn first_code(self) -> u32 {
+        if self.uses_right_ctrl() {
+            vk::RCONTROL
+        } else if self.uses_fn() {
+            vk::FN
+        } else if self.uses_right_alt() {
+            vk::RMENU
+        } else if self.uses_left_alt() {
+            vk::LMENU
+        } else {
+            vk::RCONTROL
+        }
+    }
+}
+
 /// Which Alt releases the hook layer hides from the app in front. An Alt pressed and let go alone puts a Windows app into
 /// its menu bar (and some Linux apps), which takes the caret out of the field the dictation is for — so the release of a
 /// dictation Alt key used alone is masked. Right Ctrl and Fn don't open menu bars and are never masked.
@@ -196,39 +287,70 @@ pub struct AltAlone {
     /// the dictation Alt that is down with nothing else pressed since, if any
     pub alone: Option<u32>,
     pub held: [bool; 2],
+    /// non-Alt modifiers currently held (Ctrl / Shift / Win) so e.g. RightCtrl+RightAlt never masks RightAlt up
+    other_mod: u8,
+}
+
+const fn alt_alone_other_mod_bit(code: u32) -> u8 {
+    match code {
+        vk::LCONTROL => 1 << 0,
+        vk::RCONTROL => 1 << 1,
+        vk::LSHIFT => 1 << 2,
+        vk::RSHIFT => 1 << 3,
+        vk::LWIN => 1 << 4,
+        vk::RWIN => 1 << 5,
+        _ => 0,
+    }
 }
 
 impl AltAlone {
+    pub const fn new() -> Self {
+        Self { alone: None, held: [false; 2], other_mod: 0 }
+    }
+
     /// One key down or up as the hook saw it. True when it is the release of a dictation Alt key that was used alone:
     /// the app must not see it bare.
-    pub fn key(&mut self, key: Key, code: u32, down: bool) -> bool {
-        if !matches!(key, Key::RightAlt | Key::EitherAlt) {
-            if !down {
-                if code == vk::LMENU {
-                    self.held[0] = false;
-                } else if code == vk::RMENU {
-                    self.held[1] = false;
-                }
+    pub fn key(&mut self, keys: impl Into<KeyMask>, code: u32, down: bool) -> bool {
+        let mask = keys.into();
+        let ob = alt_alone_other_mod_bit(code);
+        if ob != 0 {
+            if down {
+                self.other_mod |= ob;
+                self.alone = None;
+            } else {
+                self.other_mod &= !ob;
             }
-            self.alone = None;
             return false;
         }
-        let side = (code == vk::RMENU) as usize;
-        if !key.codes().contains(&code) {
+        if code == vk::LMENU || code == vk::RMENU {
+            let side = (code == vk::RMENU) as usize;
+            let is_dict_alt = (code == vk::RMENU && mask.uses_right_alt())
+                || (code == vk::LMENU && mask.uses_left_alt());
             if down {
-                self.alone = None;
+                let was = std::mem::replace(&mut self.held[side], true);
+                if !is_dict_alt {
+                    self.alone = None;
+                } else if !was {
+                    // a fresh press (not a key repeat) starts alone only if the other Alt and all non-Alt modifiers are up
+                    self.alone = if self.held[1 - side] || self.other_mod != 0 {
+                        None
+                    } else {
+                        Some(code)
+                    };
+                }
+                return false;
             }
-            return false;
+            self.held[side] = false;
+            if !is_dict_alt {
+                self.alone = None;
+                return false;
+            }
+            return self.alone.take() == Some(code);
         }
         if down {
-            // a fresh press (not a key repeat) starts alone; the other Alt joining it ends that
-            if !std::mem::replace(&mut self.held[side], true) {
-                self.alone = if self.held[1 - side] { None } else { Some(code) };
-            }
-            return false;
+            self.alone = None;
         }
-        self.held[side] = false;
-        self.alone.take() == Some(code)
+        false
     }
 }
 
@@ -366,6 +488,7 @@ enum Toggle {
 #[derive(Clone, Debug)]
 pub struct DictationTrigger {
     pub key: Key,
+    pub secondary_key: Option<Key>,
     pub mode: Mode,
     pub tap_max: f64,
     pub hold_min: f64,
@@ -442,8 +565,13 @@ impl DictationTrigger {
     pub const LIMIT_GRACE: f64 = 4.0;
 
     pub fn new(key: Key, mode: Mode) -> Self {
+        Self::with_secondary(key, None, mode)
+    }
+
+    pub fn with_secondary(key: Key, secondary_key: Option<Key>, mode: Mode) -> Self {
         DictationTrigger {
             key,
+            secondary_key: Key::normalize_secondary(secondary_key, key),
             mode,
             tap_max: 0.4,
             hold_min: 0.25,
@@ -476,6 +604,18 @@ impl DictationTrigger {
             held_miss_said: false,
             held: 0,
         }
+    }
+
+    pub fn key_mask(&self) -> KeyMask {
+        KeyMask::from_keys(self.key, Key::normalize_secondary(self.secondary_key, self.key))
+    }
+
+    pub fn matches_code(&self, code: u32) -> bool {
+        self.key_mask().contains_code(code)
+    }
+
+    pub fn uses_right_ctrl(&self) -> bool {
+        self.key_mask().uses_right_ctrl()
     }
 
     /// The system's double-click time (GetDoubleClickTime, in seconds) as the double-tap window: an Alt tap with the
@@ -606,10 +746,64 @@ impl DictationTrigger {
         !esc && listening && elapsed < 1.0 && final_pieces == 0
     }
 
+    /// Update key, mode, and modifier-tap preferences in place without wiping physical `held` bits or `WaitRelease`
+    /// (preventing Windows auto-repeat from misfiring a new dictation when settings change while a key is held).
+    pub fn apply_prefs(
+        &mut self,
+        key: Key,
+        secondary_key: Option<Key>,
+        mode: Mode,
+        double_tap: bool,
+        double_tap_window: f64,
+        modifier_tap_shift: ModifierTap,
+        modifier_tap_command: ModifierTap,
+    ) {
+        self.key = key;
+        self.secondary_key = Key::normalize_secondary(secondary_key, key);
+        self.mode = mode;
+        self.double_tap = double_tap;
+        self.double_tap_window = double_tap_window;
+        self.modifier_tap_shift = modifier_tap_shift;
+        self.modifier_tap_command = modifier_tap_command;
+        self.reconcile_active_keys();
+    }
+
+    fn active_held_code_except(&self, skip: u32) -> Option<u32> {
+        let mask = self.key_mask();
+        for code in [vk::RCONTROL, vk::FN, vk::RMENU, vk::LMENU] {
+            if code != skip && mask.contains_code(code) && self.held & Key::down_mask(code) != 0 {
+                return Some(code);
+            }
+        }
+        None
+    }
+
+    /// Clear `WaitRelease` / `Down` states whose held key is no longer active so key changes never deadlock.
+    fn reconcile_active_keys(&mut self) {
+        if self.state == State::WaitRelease && !self.matches_code(self.holding_code) {
+            if let Some(still) = self.active_held_code_except(0) {
+                self.holding_code = still;
+            } else {
+                self.state = State::Idle;
+            }
+        } else if let State::Down { code: held, .. } = self.state {
+            if !self.matches_code(held) {
+                self.state = State::Idle;
+            }
+        }
+    }
+
     /// Not dictating any more: a key still held is waited out (its release must not start or stop anything).
     fn settle(&mut self) {
         if self.state == State::Holding {
-            self.state = State::WaitRelease;
+            if self.matches_code(self.holding_code) {
+                self.state = State::WaitRelease;
+            } else if let Some(still) = self.active_held_code_except(0) {
+                self.holding_code = still;
+                self.state = State::WaitRelease;
+            } else {
+                self.state = State::Idle;
+            }
         } else if let State::Down { .. } = self.state {
             self.state = State::Idle;
         }
@@ -660,8 +854,9 @@ impl DictationTrigger {
 
     /// A modifier changed: the Mac's flagsChanged.
     fn flags_changed(&mut self, code: u32, t: f64) -> Vec<Output> {
-        if self.key.codes().contains(&code) {
-            // either Alt: the other side going down or up while one is held is another key, not this one
+        if self.matches_code(code) {
+            // another active dictation key (either Alt's other side, or primary + secondary) going down or up while
+            // one is held is another key, not this one
             if let State::Down { code: held, .. } = self.state {
                 if held != code {
                     return self.other_input(t);
@@ -669,6 +864,26 @@ impl DictationTrigger {
             }
             if self.state == State::Holding && self.holding_code != code {
                 return self.other_input(t);
+            }
+            if self.state == State::WaitRelease {
+                let other_down = self.active_held_code_except(code);
+                if self.holding_code != code {
+                    if self.matches_code(self.holding_code)
+                        && self.held & Key::down_mask(self.holding_code) != 0
+                    {
+                        return vec![];
+                    }
+                    if let Some(still) = other_down {
+                        self.holding_code = still;
+                        return vec![];
+                    }
+                    self.state = State::Idle;
+                } else if self.held & Key::down_mask(code) == 0 {
+                    if let Some(still) = other_down {
+                        self.holding_code = still;
+                        return vec![];
+                    }
+                }
             }
             return if self.held & Key::down_mask(code) != 0 {
                 self.key_down(code, t)
@@ -679,9 +894,9 @@ impl DictationTrigger {
         if code == vk::LSHIFT || code == vk::RSHIFT {
             return self.shift_changed(self.held & M_SHIFT != 0, t);
         }
-        // When Right Ctrl is the dictation key, Left Ctrl alone toggles Translate (so holding Right Ctrl in
+        // When Right Ctrl is one of the dictation keys, Left Ctrl alone toggles Translate (so holding Right Ctrl in
         // push-to-talk doesn't mask Left Ctrl's release).
-        let ctrl_mask = if self.key == Key::RightCtrl { B_LCTRL } else { M_CTRL };
+        let ctrl_mask = if self.uses_right_ctrl() { B_LCTRL } else { M_CTRL };
         if (code == vk::LCONTROL || code == vk::RCONTROL)
             && self.active
             && (self.state == State::Holding || self.state == State::Idle)
@@ -1322,7 +1537,6 @@ mod tests {
         assert_eq!(Key::from_config("right_option"), Some(Key::RightAlt)); // an explicit choice stays
         for k in Key::ALL {
             assert_eq!(Key::from_config(k.as_str()), Some(k));
-            assert_eq!(Key::from_u8(k.to_u8()), k);
         }
         assert_eq!(Mode::from_config("hold"), Some(Mode::Hold));
     }
@@ -2528,5 +2742,164 @@ mod tests {
         assert_eq!(t.run("ctrl-down@1000 ctrl-up@1080"), [Translate]);
         assert_eq!(t.run("shift-down@2000 shift-up@2080"), []);
         assert_eq!(t.run("shift-down@2200 shift-up@2280"), [Style]);
+    }
+
+    // MARK: dual shortcuts (primary + secondary)
+
+    #[test]
+    fn key_overlap_normalize_and_mask() {
+        assert!(Key::RightCtrl.overlaps(Key::RightCtrl));
+        assert!(!Key::RightCtrl.overlaps(Key::Fn));
+        assert!(!Key::RightCtrl.overlaps(Key::RightAlt));
+        assert!(!Key::RightCtrl.overlaps(Key::EitherAlt));
+        assert!(Key::RightAlt.overlaps(Key::EitherAlt));
+        assert!(Key::EitherAlt.overlaps(Key::RightAlt));
+        assert_eq!(Key::normalize_secondary(Some(Key::RightCtrl), Key::RightCtrl), None);
+        assert_eq!(Key::normalize_secondary(Some(Key::EitherAlt), Key::RightAlt), None);
+        assert_eq!(Key::normalize_secondary(Some(Key::Fn), Key::RightCtrl), Some(Key::Fn));
+        let mask = KeyMask::from_keys(Key::RightCtrl, Some(Key::RightAlt));
+        let roundtrip = KeyMask::from_u8(mask.to_u8());
+        assert_eq!(roundtrip, mask);
+        assert!(roundtrip.uses_right_ctrl());
+        assert!(!roundtrip.uses_fn());
+        assert!(roundtrip.uses_right_alt());
+        assert!(!roundtrip.uses_left_alt());
+        assert!(roundtrip.contains_code(vk::RCONTROL));
+        assert!(roundtrip.contains_code(vk::RMENU));
+        assert!(!roundtrip.contains_code(vk::LMENU));
+        assert!(!roundtrip.contains_code(vk::FN));
+        // overlapping secondary is normalized inside KeyMask::from_keys
+        let overlap = KeyMask::from_keys(Key::RightAlt, Some(Key::EitherAlt));
+        assert!(overlap.uses_right_alt());
+        assert!(!overlap.uses_left_alt());
+        // high bits in from_u8 don't produce an empty mask
+        assert_eq!(KeyMask::from_u8(0xF0), KeyMask::from(Key::RightCtrl));
+    }
+
+    #[test]
+    fn alt_alone_with_dual_key_mask() {
+        let mut a = AltAlone::default();
+        let mask = KeyMask::from_keys(Key::RightCtrl, Some(Key::RightAlt));
+        // bare Right Alt release is masked because Right Alt is the secondary dictation key
+        assert!(!a.key(mask, vk::RMENU, true));
+        assert!(a.key(mask, vk::RMENU, false));
+        // Left Alt is NOT masked when only Right Alt is active
+        assert!(!a.key(mask, vk::LMENU, true));
+        assert!(!a.key(mask, vk::LMENU, false));
+        // Right Alt + Right Ctrl chord is NOT masked (both press orders)
+        assert!(!a.key(mask, vk::RMENU, true));
+        assert!(!a.key(mask, vk::RCONTROL, true));
+        assert!(!a.key(mask, vk::RCONTROL, false));
+        assert!(!a.key(mask, vk::RMENU, false));
+        assert!(!a.key(mask, vk::RCONTROL, true));
+        assert!(!a.key(mask, vk::RMENU, true));
+        assert!(!a.key(mask, vk::RMENU, false));
+        assert!(!a.key(mask, vk::RCONTROL, false));
+        // switching EitherAlt → RightCtrl+RightAlt while Left Alt is held must clear held[0] on Left Alt up
+        let either = KeyMask::from(Key::EitherAlt);
+        assert!(!a.key(either, vk::LMENU, true));
+        assert!(!a.key(mask, vk::LMENU, false));
+        // subsequent bare Right Alt must still be masked (held[0] not stuck)
+        assert!(!a.key(mask, vk::RMENU, true));
+        assert!(a.key(mask, vk::RMENU, false));
+        // EitherAlt as secondary masks both Left and Right Alt
+        let mask2 = KeyMask::from_keys(Key::Fn, Some(Key::EitherAlt));
+        assert!(!a.key(mask2, vk::LMENU, true));
+        assert!(a.key(mask2, vk::LMENU, false));
+        assert!(!a.key(mask2, vk::RMENU, true));
+        assert!(a.key(mask2, vk::RMENU, false));
+    }
+
+    #[test]
+    fn dual_keys_start_stop_cross_key_send_and_chord() {
+        let mut t = DictationTrigger::with_secondary(Key::RightCtrl, Some(Key::RightAlt), Mode::Auto);
+        // start with Right Ctrl, stop with Right Alt
+        assert_eq!(t.run("rctrl-down@0 rctrl-up@80"), [Arm, Start]);
+        assert!(t.active());
+        assert_eq!(t.run("ralt-down@1000 ralt-up@1080"), [Stop]);
+        assert!(!t.active());
+        // start with Right Alt, stop with Right Ctrl
+        assert_eq!(t.run("ralt-down@2000 ralt-up@2080"), [Arm, Start]);
+        assert!(t.active());
+        assert_eq!(t.run("rctrl-down@3000 rctrl-up@3080"), [Stop]);
+        assert!(!t.active());
+        // cross-key double-tap to send (Right Ctrl start → Right Alt within double-tap window)
+        assert_eq!(
+            t.run("rctrl-down@4000 rctrl-up@4070 ralt-down@4200 ralt-up@4260"),
+            [Arm, Start, Cancel, Send]
+        );
+        assert!(!t.active());
+        // cross-key chord before threshold does not start
+        assert_eq!(t.run("rctrl-down@6000 ralt-down@6050 ralt-up@6090 rctrl-up@6120"), [Arm]);
+        assert!(!t.active());
+    }
+
+    #[test]
+    fn dual_keys_wait_release_ignores_secondary_release() {
+        let mut t = DictationTrigger::with_secondary(Key::RightCtrl, Some(Key::Fn), Mode::Auto);
+        // push-to-talk with Right Ctrl, then Fn joins mid-hold → cancels into WaitRelease
+        assert_eq!(t.run("rctrl-down@0 tick@300"), [Arm, Start]);
+        assert!(t.push_to_talk());
+        assert_eq!(t.run("fn-down@500"), [Cancel]);
+        assert!(!t.active());
+        // releasing Fn before Right Ctrl must stay in WaitRelease
+        assert_eq!(t.run("fn-up@550"), []);
+        assert_eq!(t.run("rctrl-up@600"), []);
+        assert!(!t.active());
+        // afterwards Fn works normally on its own
+        assert_eq!(t.run("fn-down@1500 fn-up@1580"), [Arm, Start]);
+        assert!(t.active());
+    }
+
+    #[test]
+    fn dual_keys_right_ctrl_as_secondary_keeps_left_ctrl_translate() {
+        let mut t = DictationTrigger::with_secondary(Key::Fn, Some(Key::RightCtrl), Mode::Auto);
+        t.modifier_tap_command = ModifierTap::Double;
+        assert!(t.uses_right_ctrl());
+        // start with Right Ctrl push-to-talk, double-tap Left Ctrl to toggle Translate without cancelling
+        assert_eq!(t.run("rctrl-down@0 tick@300"), [Arm, Start]);
+        assert!(t.push_to_talk());
+        assert_eq!(t.run("ctrl-down@600 ctrl-up@660 ctrl-down@750 ctrl-up@810"), [Translate]);
+        assert!(t.active());
+        assert_eq!(t.run("rctrl-up@1500"), [Stop]);
+        assert!(!t.active());
+    }
+
+    #[test]
+    fn apply_prefs_preserves_held_and_wait_release_without_repeat_misfire_or_deadlock() {
+        // Holding RightCtrl in push-to-talk when secondary Fn is added: reset + apply_prefs preserves held & WaitRelease,
+        // so Windows auto-repeat WM_KEYDOWN does NOT start a spurious new take.
+        let mut t = DictationTrigger::with_secondary(Key::RightCtrl, None, Mode::Auto);
+        assert_eq!(t.run("rctrl-down@0 tick@300"), [Arm, Start]);
+        t.reset(false, false);
+        t.apply_prefs(Key::RightCtrl, Some(Key::Fn), Mode::Auto, true, 0.5, ModifierTap::Double, ModifierTap::Double);
+        // auto-repeat while RightCtrl is still physically held must produce nothing
+        assert_eq!(t.run("rctrl-down@330 rctrl-down@360"), []);
+        assert!(!t.active());
+        assert_eq!(t.run("rctrl-up@400"), []);
+        // afterwards Fn works normally
+        assert_eq!(t.run("fn-down@1000 fn-up@1080"), [Arm, Start]);
+        assert!(t.active());
+
+        // Removing the currently held key from active keys during WaitRelease does NOT deadlock the new key
+        let mut t2 = DictationTrigger::with_secondary(Key::RightCtrl, Some(Key::Fn), Mode::Auto);
+        assert_eq!(t2.run("fn-down@0 tick@300"), [Arm, Start]);
+        t2.reset(false, false);
+        t2.apply_prefs(Key::RightCtrl, None, Mode::Auto, true, 0.5, ModifierTap::Double, ModifierTap::Double);
+        assert_eq!(t2.run("fn-up@400"), []);
+        assert_eq!(t2.run("rctrl-down@500 rctrl-up@580"), [Arm, Start]);
+        assert!(t2.active());
+    }
+
+    #[test]
+    fn dual_keys_wait_release_survives_first_key_released_before_second() {
+        let mut t = DictationTrigger::with_secondary(Key::RightCtrl, Some(Key::Fn), Mode::Auto);
+        assert_eq!(t.run("rctrl-down@0 tick@300 fn-down@400"), [Arm, Start, Cancel]);
+        // release RightCtrl FIRST while Fn stays down → stays in WaitRelease until Fn also releases
+        assert_eq!(t.run("rctrl-up@450 fn-down@480 fn-up@520"), []);
+        assert!(!t.active());
+        // next tap starts cleanly
+        assert_eq!(t.run("fn-down@1500 fn-up@1580"), [Arm, Start]);
+        assert!(t.active());
     }
 }

@@ -178,6 +178,7 @@ export const ENTRIES: Entry[] = (() => {
     // Dictation
     row('dictation.enable', 'dictation.main', 'dictation.settings.enable', { detail: 'dictation.settings.enable.detail' }),
     row('dictation.key', 'dictation.main', 'dictation.settings.key'),
+    row('dictation.secondary_key', 'dictation.main', 'dictation.settings.secondary_key'),
     row('dictation.mode', 'dictation.main', 'dictation.settings.mode'),
     row('dictation.cancel_key', 'dictation.main', 'dictation.settings.cancel_key', { detail: 'dictation.settings.cancel_key.detail' }),
     row('dictation.double_tap', 'dictation.main', 'dictation.settings.double_tap', { detail: 'dictation.settings.double_tap.detail' }),

@@ -115,5 +115,6 @@ release (`python3 tools/copy-check.py v<last release>`), and the founder reads t
 | One dictation (the thing in History; "take" stays inside the Dictation Lab) | 听写 | dictation |
 | Screen translation display setting and its two choices ("in place" / 「原位显示」 stays in code and design docs) | 翻译后 · 复制到剪贴板 · 在原文上显示 | After translating · Copy to clipboard · Show over original |
 | Screen translation overlay actions | 译文 · 原文 · 对比 · 复制译文 | Translation · Original · Compare · Copy translation |
+| Secondary dictation shortcut setting and its empty choice | 备选快捷键 · 无 | Secondary shortcut · None |
 
 Add to this table whenever a new concept reaches the UI.

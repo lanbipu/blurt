@@ -90,7 +90,8 @@ final class SettingsNavigator: ObservableObject {
             MainActor.assumeIsolated {
                 let hw = SpeechModel.shared.state?.hardware
                 switch key {
-                case "dictation.settings.double_tap", "feature.dictation.what": return [Dictation.keyShort(Dictation.key)]
+                case "dictation.settings.double_tap": return [Dictation.keyInline]
+                case "feature.dictation.what": return [Dictation.keyShort]
                 case "speech.limits.threads.detail": return hw.map { [Loc.number($0.perfCores + $0.effCores)] }
                 case "speech.limits.memory.detail":
                     guard let h = hw, let f = SpeechModel.shared.state?.limits.maxMemoryFraction else { return nil }
@@ -413,7 +414,7 @@ struct SettingsSearchResults: View {
             ResultRow(title: title, reason: byPane ? nil : SettingsCatalog.reason(e, query: nav.query), terms: terms,
                       selected: on, hairline: hairline, ink: action, help: SettingsCatalog.detail(e),
                       axLabel: T("settings.search.result.ax", title, SettingsPane(rawValue: e.pane)?.title ?? ""),
-                      axValue: Self.keys(e)?.joined(), hover: hover, open: open) {
+                      axValue: Self.keysAxValue(e), hover: hover, open: open) {
                 accessory(e, section: section)
             }
             .id(i)
@@ -436,9 +437,10 @@ struct SettingsSearchResults: View {
     func accessory(_ e: SettingsEntry, section: String?) -> some View {
         if let k = Self.keys(e) {
             if k.isEmpty {
-                let off = ["shortcuts.dictation", "shortcuts.dictation_key", "dictation.key", "shortcuts.draw_key"].contains(e.id)
-                Text(Loc.t(off ? "capture.keys.off" : "capture.keys.none", table: "Capture"))
+                Text(Self.emptyKeyLabel(e))
                     .font(.system(size: 12)).foregroundStyle(.secondary)
+            } else if Self.isAlternativeKeys(e) && k.count > 1 {
+                KeyCaps.Alternatives(keys: k, size: 11)
             } else {
                 KeyCaps(k, size: 11)
             }
@@ -450,11 +452,34 @@ struct SettingsSearchResults: View {
         }
     }
 
+    static func isAlternativeKeys(_ e: SettingsEntry) -> Bool {
+        ["shortcuts.dictation", "shortcuts.dictation_key"].contains(e.id)
+    }
+
+    static func emptyKeyLabel(_ e: SettingsEntry) -> String {
+        let off = ["shortcuts.dictation", "shortcuts.dictation_key", "dictation.key", "shortcuts.draw_key"].contains(e.id)
+            || (e.id == "dictation.secondary_key" && !Dictation.enabled)
+        return off ? Loc.t("capture.keys.off", table: "Capture")
+            : e.id == "dictation.secondary_key" ? Loc.t("dictation.key.none", table: "Dictation")
+            : Loc.t("capture.keys.none", table: "Capture")
+    }
+
+    static func keysAxValue(_ e: SettingsEntry) -> String? {
+        guard let k = keys(e) else { return nil }
+        if k.isEmpty { return emptyKeyLabel(e) }
+        return isAlternativeKeys(e) && k.count > 1 ? KeyCaps.Alternatives.spoken(k) : k.joined()
+    }
+
     /// A shortcut row's keys, one keycap each ("⌥", "⇧", "R"); [] when it has none; nil for a row that isn't a key.
     static func keys(_ e: SettingsEntry) -> [String]? {
         switch e.id {
-        case "shortcuts.dictation", "shortcuts.dictation_key", "dictation.key":
-            return Dictation.enabled ? [Dictation.keyName] : []
+        case "shortcuts.dictation", "shortcuts.dictation_key":
+            return Dictation.enabled ? Dictation.keyCapNames : []
+        case "dictation.key":
+            return Dictation.enabled ? [Dictation.keyCapName(Dictation.key)] : []
+        case "dictation.secondary_key":
+            guard Dictation.enabled, let sec = Dictation.secondaryKey else { return [] }
+            return [Dictation.keyCapName(sec)]
         case "shortcuts.draw_key":
             switch HotkeySettings.shared.drawKey {
             case "control": return ["⌃"]

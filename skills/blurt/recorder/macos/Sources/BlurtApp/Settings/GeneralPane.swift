@@ -38,7 +38,7 @@ final class GeneralModel: ObservableObject {
         reload()
         // the key was changed in Settings → Dictation while this page is kept
         keyWatch = NotificationCenter.default.publisher(for: Dictation.settingsChanged).receive(on: RunLoop.main).sink { [weak self] _ in
-            let k = Dictation.keyShort(Dictation.key)
+            let k = Dictation.keyShort
             if self?.dictationKey != k { self?.dictationKey = k }
         }
     }
@@ -50,7 +50,7 @@ final class GeneralModel: ObservableObject {
         liveText = LiveTranscript.enabled
         menuBarIcon = App.showsMenuBarIcon
         islandIdle = Island.showsAtRest
-        dictationKey = Dictation.keyShort(Dictation.key)
+        dictationKey = Dictation.keyShort
         SettingsFeatures.shared.look()
     }
 

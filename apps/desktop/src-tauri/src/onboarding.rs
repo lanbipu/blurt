@@ -92,6 +92,7 @@ pub fn onboarding_get(app: AppHandle) -> Value {
         "dictation": {
             "available": cfg!(windows),
             "key": d.get("key").and_then(Value::as_str).unwrap_or("right_ctrl"),
+            "secondary_key": d.get("secondary_key").and_then(Value::as_str),
             "mode": d.get("mode").and_then(Value::as_str).unwrap_or("auto"),
             "enabled": d.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         },

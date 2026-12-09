@@ -1040,18 +1040,41 @@ pub fn viewer_key(window: WebviewWindow, code: String, down: bool) -> bool {
     key_event(window.label(), &code, down)
 }
 
-/// The dictation key's codes (record.dictation.key, right Ctrl by default) while dictation is on: never sent alone to a remote.
-fn dictation_codes() -> &'static [&'static str] {
-    let d = crate::settings::read_config().pointer("/record/dictation").cloned().unwrap_or_default();
+fn dictation_codes_for(d: &serde_json::Value) -> Vec<&'static str> {
     if d.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
-        return &[];
+        return vec![];
     }
-    match d.get("key").and_then(serde_json::Value::as_str) {
-        Some("fn") => &["Fn"],
-        Some("right_option" | "right_alt") => &["AltRight"],
-        Some("either_option" | "either_alt") => &["AltLeft", "AltRight"],
-        _ => &["ControlRight"],
+    let primary = d
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::dictation::trigger::Key::from_config)
+        .unwrap_or(crate::dictation::trigger::Key::RightCtrl);
+    let secondary = d
+        .get("secondary_key")
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::dictation::trigger::Key::from_config);
+    let mask = crate::dictation::trigger::KeyMask::from_keys(primary, secondary);
+    let mut out = Vec::new();
+    if mask.uses_right_ctrl() {
+        out.push("ControlRight");
     }
+    if mask.uses_fn() {
+        out.push("Fn");
+    }
+    if mask.uses_left_alt() {
+        out.push("AltLeft");
+    }
+    if mask.uses_right_alt() {
+        out.push("AltRight");
+    }
+    out
+}
+
+/// The dictation key's codes (record.dictation.key + secondary_key, right Ctrl by default) while dictation is on:
+/// never sent alone to a remote.
+fn dictation_codes() -> Vec<&'static str> {
+    let d = crate::settings::read_config().pointer("/record/dictation").cloned().unwrap_or_default();
+    dictation_codes_for(&d)
 }
 
 fn key_event(label: &str, code: &str, down: bool) -> bool {
@@ -1062,19 +1085,24 @@ fn key_event(label: &str, code: &str, down: bool) -> bool {
     if !w.captured {
         return false;
     }
-    // the dictation key (remote-1.1.md §4): held back; let go alone it was dictation here and the remote never hears it
+    // the dictation key (remote-1.1.md §4): held back; let go alone it was dictation here and the remote never hears it.
+    // A second key (including the other dictation key in a dual-key chord like RightCtrl+RightAlt) flushes the held key first.
     if dictation_codes().contains(&code) {
         if down && w.held_trigger.is_none() {
             w.held_trigger = Some(code.to_string());
-            return true;
+            return false;
+        }
+        if down && w.held_trigger.as_deref() == Some(code) {
+            return false;
         }
         if !down && w.held_trigger.as_deref() == Some(code) {
             w.held_trigger = None;
-            return true;
+            return false;
         }
-    } else if down {
+    }
+    if down {
         if let Some(t) = w.held_trigger.take() {
-            // another key with it: a chord (AltGr+E), so it goes on first
+            // another key with it: a chord (AltGr+E, RightCtrl+RightAlt), so the held key goes on first
             let platform = w.platform.clone();
             for x in w.keyboard.event(&t, true, &platform, mapped) {
                 if let (Sent::Message(m), Some(s)) = (x, &w.session) {
@@ -1129,6 +1157,9 @@ pub fn viewer_capture(window: WebviewWindow, on: bool) {
         return;
     }
     w.captured = on;
+    if !on {
+        w.held_trigger = None;
+    }
     if let Some(s) = &w.session {
         if !on {
             for m in w.keyboard.let_go() {
@@ -1356,5 +1387,24 @@ mod tests {
         assert_eq!(v["paired"], 1);
         assert_eq!(serde_json::to_value(Options::default()).unwrap(), json!({"mapped": true, "clipboard": true}));
         assert_eq!(urlencode("a b/c"), "a%20b%2Fc");
+    }
+
+    #[test]
+    fn dictation_codes_normalizes_dual_and_overlapping_keys() {
+        assert_eq!(dictation_codes_for(&json!({})), vec!["ControlRight"]);
+        assert_eq!(dictation_codes_for(&json!({"enabled": false, "key": "right_ctrl", "secondary_key": "fn"})), Vec::<&str>::new());
+        assert_eq!(
+            dictation_codes_for(&json!({"key": "right_ctrl", "secondary_key": "fn"})),
+            vec!["ControlRight", "Fn"]
+        );
+        // overlapping secondary (right_option + either_option) must NOT leak AltLeft
+        assert_eq!(
+            dictation_codes_for(&json!({"key": "right_option", "secondary_key": "either_option"})),
+            vec!["AltRight"]
+        );
+        assert_eq!(
+            dictation_codes_for(&json!({"key": "fn", "secondary_key": "either_option"})),
+            vec!["Fn", "AltLeft", "AltRight"]
+        );
     }
 }

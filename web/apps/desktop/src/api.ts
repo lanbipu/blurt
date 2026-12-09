@@ -357,7 +357,7 @@ export interface Onboarding {
   uv_state: 'running' | 'done' | 'failed' | null;
   /** setup.rs is still to start the first model download */
   first_download_pending: boolean;
-  dictation: { available: boolean; key: string; mode: 'auto' | 'tap' | 'hold' | string; enabled: boolean };
+  dictation: { available: boolean; key: string; secondary_key?: string | null; mode: 'auto' | 'tap' | 'hold' | string; enabled: boolean };
   /** the capabilities turned off (the first step's switches) */
   off?: string[];
 }

@@ -76,11 +76,11 @@ final class PermissionGuide: ObservableObject {
     func satisfied(_ k: PermissionKind) -> Bool {
         switch k {
         case .inputMonitoring:
-            let fnFilter = Dictation.enabled && Dictation.key == .fn
+            let fnFilter = Dictation.enabled && Dictation.usesFn
             return SystemAccess.granted(.inputMonitoring)
                 || (fnFilter && (Dictation.shared.listenerKind == .tap || !SystemAccess.granted(.accessibility)))
         case .fnKey:
-            return !Dictation.enabled || Dictation.key != .fn || SystemAccess.granted(.fnKey)
+            return !Dictation.enabled || !Dictation.usesFn || SystemAccess.granted(.fnKey)
         case .screen where reauthorize:
             return false                // the switch is on already: only a relaunch after re-adding Blurt tells
         default:
@@ -181,7 +181,7 @@ final class PermissionGuide: ObservableObject {
     /// once it is on does it tell whether the Fn filter hears the key). The panel then names the step without a total
     /// ("Accessibility", not "1 of 2" that turns into "2 of 3").
     var mayGrow: Bool {
-        guard running, only == nil, !steps.contains(.inputMonitoring), Dictation.enabled, Dictation.key == .fn,
+        guard running, only == nil, !steps.contains(.inputMonitoring), Dictation.enabled, Dictation.usesFn,
               !SystemAccess.granted(.inputMonitoring), !SystemAccess.granted(.accessibility) else { return false }
         return PermissionPlan.steps(flow, satisfied: []).contains(.inputMonitoring)
     }
@@ -334,7 +334,10 @@ final class PermissionGuide: ObservableObject {
     static func name(_ k: PermissionKind) -> String { T("settings.perm.\(k.rawValue)") }
     static func why(_ k: PermissionKind) -> String {
         if k == .screen, shared.reauthorize { return T("settings.perm.screen.readd_why") }
-        return k == .inputMonitoring || k == .fnKey ? T("settings.perm.\(k.rawValue).why", Dictation.keyInline) : T("settings.perm.\(k.rawValue).why")
+        if k == .inputMonitoring {
+            return T(Dictation.secondaryKey == nil ? "settings.perm.input_monitoring.why" : "settings.perm.input_monitoring.why.pair", Dictation.keyInline)
+        }
+        return T("settings.perm.\(k.rawValue).why")
     }
     /// The panel's one line for the current step.
     func headline(_ k: PermissionKind) -> String {
@@ -354,7 +357,8 @@ final class PermissionGuide: ObservableObject {
         switch k {
         case .microphone: return SystemAccess.state(.microphone) == .notAsked ? T("onboarding.guide.mic_where") : T("onboarding.guide.why.microphone")
         case .accessibility: return T("onboarding.guide.why.accessibility")
-        case .inputMonitoring: return T("onboarding.guide.why.input_monitoring", Dictation.keyInline)
+        case .inputMonitoring:
+            return T(Dictation.secondaryKey == nil ? "onboarding.guide.why.input_monitoring" : "onboarding.guide.why.input_monitoring.pair", Dictation.keyInline)
         case .screen: return T("onboarding.guide.why.screen")
         case .fnKey: return T("onboarding.guide.why.fn_key")
         }

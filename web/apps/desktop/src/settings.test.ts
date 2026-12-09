@@ -55,6 +55,8 @@ describe('settings search', () => {
     expect(results('原位', 'zh-Hans').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('screentext.display');
     expect(results('in place', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('screentext.display');
     expect(results('voice', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('cards.voice_end_on_pause');
+    expect(results('secondary', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('dictation.secondary_key');
+    expect(results('双快捷键', 'zh-Hans').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('dictation.secondary_key');
   });
   it('Restore Defaults only by its own words', () => {
     expect(results('restore', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('shortcuts.restore');

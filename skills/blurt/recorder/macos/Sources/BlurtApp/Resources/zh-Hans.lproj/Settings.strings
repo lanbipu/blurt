@@ -94,7 +94,8 @@
 "settings.perm.microphone.why" = "用于录屏讲解、语音备注和听写。";
 "settings.perm.accessibility.why" = "用于在光标处输入听写文字、在任何 App 中检测听写键，以及按住 ⌃ 画图。";
 "settings.perm.input_monitoring.why" = "用于在任何 App 中检测%@。仅检测这个键，不记录输入内容。";
-"settings.perm.fn_key.why" = "%@仅用于听写，不会触发 macOS 的其他功能。";
+"settings.perm.input_monitoring.why.pair" = "用于在任何 App 中检测%@。仅检测这些键，不记录输入内容。";
+"settings.perm.fn_key.why" = "Fn 键仅用于听写，不会触发 macOS 的其他功能。";
 "settings.perm.panel_title" = "设置权限";
 "settings.perm.step_done" = "%@已开启";
 "settings.perm.drag_hint" = "拖到「系统设置」的列表里";
@@ -307,6 +308,7 @@
 "settings.kw.general.assistant" = "引导, 设置助手, 欢迎, 第一次";
 "settings.kw.dictation.enable" = "开启, 关闭, 打开听写";
 "settings.kw.dictation.key" = "Fn, 地球键, Option, 右 Option, 触发键";
+"settings.kw.dictation.secondary_key" = "备选, 第二, 双快捷键, 两个快捷键, Fn, 地球键, Option, 右 Option";
 "settings.kw.dictation.mode" = "按一下, 按住, 按住说话, 切换";
 "settings.kw.dictation.double_tap" = "回车, 发送, 按两下, 双击, 连按两下";
 "settings.kw.dictation.modifier_tap" = "双击, 单击, 按两下, shift, command, 结构化, 翻译, 误触";
@@ -421,6 +423,7 @@
 "onboarding.perm.why.microphone" = "用于听写、语音备注和录屏讲解。";
 "onboarding.perm.why.accessibility" = "用于在光标处输入听写文字，并在任何 App 中检测听写键。";
 "onboarding.perm.why.input_monitoring" = "用于在任何 App 中检测%@。仅检测这个键，不记录输入内容。";
+"onboarding.perm.why.input_monitoring.pair" = "用于在任何 App 中检测%@。仅检测这些键，不记录输入内容。";
 "onboarding.perm.why.screen" = "用于录屏、截图、截图取字和截图翻译。";
 "onboarding.models.what.dictation" = "说话时把语音转成文字。";
 "onboarding.models.what.polish" = "去掉口头禅，添加标点。";
@@ -455,6 +458,7 @@
 "onboarding.guide.why.microphone" = "用于听写和语音备注。";
 "onboarding.guide.why.accessibility" = "用于在任何 App 中输入听写文字。";
 "onboarding.guide.why.input_monitoring" = "用于在任何 App 中检测%@，仅检测这个键。";
+"onboarding.guide.why.input_monitoring.pair" = "用于在任何 App 中检测%@，仅检测这些键。";
 "onboarding.guide.why.screen" = "用于录屏、截图、截图取字和截图翻译。";
 "onboarding.guide.why.fn_key" = "Fn 键将仅用于听写。";
 "settings.kit.more_info" = "了解更多";

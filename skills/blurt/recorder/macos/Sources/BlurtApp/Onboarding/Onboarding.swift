@@ -97,6 +97,8 @@ final class OnboardingModel: ObservableObject {
     /// The last Try Again ended still blocked, at this time ("Tried again at 14:32: still offline")
     @Published var retriedAt: Date?
     @Published var dictationKey = Dictation.key
+    @Published var dictationSecondaryKey = Dictation.secondaryKey
+    var usesFn: Bool { dictationKey == .fn || dictationSecondaryKey == .fn }
     /// how the key starts a take (the Try-it line says the gesture of this mode: a Hold-only user is never told to tap)
     @Published var dictationMode = Dictation.mode
     /// a dictation walk started here (Input Monitoring's row shows once Accessibility stays off after it)
@@ -133,6 +135,10 @@ final class OnboardingModel: ObservableObject {
     func setKey(_ k: DictationTrigger.Key) {
         dictationKey = k
         Dictation.set("key", k.rawValue)
+        if let sec = dictationSecondaryKey, k.overlaps(sec) {
+            dictationSecondaryKey = nil
+            Dictation.set("secondary_key", nil)
+        }
         Dictation.shared.apply()
         emit(["event": "dictation_setting", "key": "key", "value": k.rawValue, "via": "onboarding"])
     }
@@ -145,6 +151,7 @@ final class OnboardingModel: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self = self else { return }
                 if self.dictationKey != Dictation.key { self.dictationKey = Dictation.key }
+                if self.dictationSecondaryKey != Dictation.secondaryKey { self.dictationSecondaryKey = Dictation.secondaryKey }
                 if self.dictationMode != Dictation.mode { self.dictationMode = Dictation.mode }
             }
         }
@@ -684,10 +691,10 @@ struct OnboardingView: View {
 
     /// Its keys, each with what it does (a shortcut that isn't set has none): Fn Tap or hold to talk · ⌥ A Snap,
     /// ⌥ V Voice note · ⌥ C Copy text, ⌥ T Translate · ⌥ R Record · —.
-    func capabilityKeys(_ c: Capability) -> [(caps: [String], label: String)] {
-        func key(_ a: HotAction, _ label: String) -> (caps: [String], label: String)? {
+    func capabilityKeys(_ c: Capability) -> [(caps: [String], label: String, alternatives: Bool)] {
+        func key(_ a: HotAction, _ label: String) -> (caps: [String], label: String, alternatives: Bool)? {
             let caps = KeyCaps.split(hk(a))
-            return caps.isEmpty ? nil : (caps, T(label))
+            return caps.isEmpty ? nil : (caps, T(label), false)
         }
         switch c {
         case .dictation:
@@ -697,7 +704,11 @@ struct OnboardingView: View {
             case .tap: gesture = "onboarding.use.key.tap"
             case .auto: gesture = "onboarding.use.key.auto"
             }
-            return [(OnboardingView.dictationCaps(m.dictationKey), T(gesture))]
+            let primary = OnboardingView.dictationCaps(m.dictationKey)
+            if let s = m.dictationSecondaryKey {
+                return [(primary + OnboardingView.dictationCaps(s), T(gesture), true)]
+            }
+            return [(primary, T(gesture), false)]
         case .cards: return [key(.snap, "onboarding.use.key.snap"), key(.voice, "onboarding.use.key.voice")].compactMap { $0 }
         case .screenText: return [key(.text, "onboarding.use.key.text"), key(.translateText, "onboarding.use.key.translate")].compactMap { $0 }
         case .recording: return [key(.toggleRecord, "onboarding.use.key.record")].compactMap { $0 }
@@ -724,7 +735,9 @@ struct OnboardingView: View {
                           first: first, help: help, muted: !on) {
             // two shortcuts well apart, so ⌥ A Snap and ⌥ V Voice note never read as one chord
             HStack(alignment: .firstTextBaseline, spacing: 16) {
-                ForEach(Array(capabilityKeys(c).enumerated()), id: \.offset) { _, k in OnbKeyHint(caps: k.caps, label: k.label) }
+                ForEach(Array(capabilityKeys(c).enumerated()), id: \.offset) { _, k in
+                    OnbKeyHint(caps: k.caps, label: k.label, alternatives: k.alternatives)
+                }
             }
         } trailing: {
             Toggle(name, isOn: Binding(get: { !m.off.contains(c) }, set: { m.setCapability(c, on: $0) })).labelsHidden()
@@ -751,7 +764,7 @@ struct OnboardingView: View {
     /// Fn) is the key's own line above, not a permission. So whatever the walk still asks for has its row here.
     var permissionKinds: [PermissionKind] {
         let pastAccessibility = (m.walked || perms.accessibility == .granted) && !(guide.running && guide.current == .accessibility)
-        let im = !guide.satisfied(.inputMonitoring) && (m.dictationKey != .fn || pastAccessibility)
+        let im = !guide.satisfied(.inputMonitoring) && (!m.usesFn || pastAccessibility)
         return [.microphone, .accessibility] + (im ? [.inputMonitoring] : [])
     }
 
@@ -783,7 +796,7 @@ struct OnboardingView: View {
             OnbGroup(title: T("onboarding.keyboard")) {
                 // a setting, not a thing: no glyph (Settings: only lists of things carry one)
                 OnbRow(image: nil, title: T("onboarding.dictation_key"), detail: keyGesture, first: true,
-                       note: m.dictationKey == .fn ? AnyView(fnLines) : nil) {
+                       note: m.usesFn ? AnyView(fnLines) : nil) {
                     // the same pop-up as the language row and Settings, as wide as its longest choice
                     ChoicePopup(label: T("onboarding.dictation_key"),
                                 choices: DictationTrigger.Key.allCases.map { ($0, OnboardingView.keyLabel($0)) },
@@ -793,7 +806,8 @@ struct OnboardingView: View {
 
             OnbGroup(title: T("onboarding.permissions"), footnote: T("onboarding.permissions.screen_later")) {
                 ForEach(Array(permissionKinds.enumerated()), id: \.element) { i, k in
-                    OnbPermissionRow(kind: k, state: perms.state(k), first: i == 0, slot: statusSlot)
+                    OnbPermissionRow(kind: k, state: perms.state(k), first: i == 0, slot: statusSlot,
+                                     dictationKey: m.dictationKey, dictationSecondaryKey: m.dictationSecondaryKey)
                 }
             }
             .padding(.top, OnbMetrics.groupGap)
@@ -1347,6 +1361,8 @@ struct OnboardingView: View {
     /// empty box waits for the first dictation, so after it the one coloured thing left is Done.
     var practice: some View {
         let caps = OnboardingView.dictationCaps(m.dictationKey)
+        let secondary = DictationTrigger.Key.normalizedSecondary(m.dictationSecondaryKey, primary: m.dictationKey)
+        let tryCaps = secondary.map { caps + OnboardingView.dictationCaps($0) } ?? caps
         let ringed = tryFocused && !m.tried
         return VStack(alignment: .leading, spacing: 0) {
             TextField(T("onboarding.try.placeholder"), text: $m.tryText, axis: .vertical)
@@ -1364,7 +1380,7 @@ struct OnboardingView: View {
                         tryItem(done: m.sendTried, caps: caps + caps, text: T("onboarding.try.send"))
                     }
                 } else {
-                    tryItem(done: false, caps: caps,
+                    tryItem(done: false, caps: tryCaps, alternatives: secondary != nil,
                             text: T(m.dictationMode == .hold ? "onboarding.try.how.hold" : "onboarding.try.how"))
                 }
             }
@@ -1383,10 +1399,16 @@ struct OnboardingView: View {
 
     /// One item of the practice checklist: a hollow ring that becomes the ok check (the shape twin), the keys as
     /// keycaps, one line. Done reads in the primary ink, what is still to do in the secondary.
-    func tryItem(done: Bool, caps: [String]?, text: String) -> some View {
+    func tryItem(done: Bool, caps: [String]?, alternatives: Bool = false, text: String) -> some View {
         HStack(alignment: .center, spacing: 10) {
             StatusDot(tone: done ? .good : .off, diameter: 13)
-            if let c = caps, !c.isEmpty { KeyCaps(c) }
+            if let c = caps, !c.isEmpty {
+                if alternatives && c.count > 1 {
+                    KeyCaps.Alternatives(keys: c)
+                } else {
+                    KeyCaps(c)
+                }
+            }
             Text(text).font(.system(size: 13)).foregroundStyle(done ? .primary : .secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -1405,6 +1427,8 @@ struct OnbPermissionRow: View {
     var first: Bool
     /// the status column's width (OnbStatus): the same on every row of the list
     var slot: CGFloat = OnbStatus.width([])
+    var dictationKey: DictationTrigger.Key = Dictation.key
+    var dictationSecondaryKey: DictationTrigger.Key? = Dictation.secondaryKey
     @ObservedObject var guide = PermissionGuide.shared
     @State private var hover = false
 
@@ -1431,7 +1455,10 @@ struct OnbPermissionRow: View {
         switch kind {
         case .microphone: return T("onboarding.perm.why.microphone")
         case .accessibility: return T("onboarding.perm.why.accessibility")
-        case .inputMonitoring: return T("onboarding.perm.why.input_monitoring", Dictation.keyInline)
+        case .inputMonitoring:
+            let sec = DictationTrigger.Key.normalizedSecondary(dictationSecondaryKey, primary: dictationKey)
+            return T(sec == nil ? "onboarding.perm.why.input_monitoring" : "onboarding.perm.why.input_monitoring.pair",
+                     Dictation.keyInline(dictationKey, sec))
         case .screen: return T("onboarding.perm.why.screen")
         case .fnKey: return T("onboarding.fn.detail")
         }

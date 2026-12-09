@@ -39,7 +39,7 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDI_DEVICEINFO, RIDI_PREPARSEDDATA, RID_DEVICE_INFO, RID_INPUT, RIM_TYPEHID,
 };
 
-use super::trigger::{vk, AltAlone, Key};
+use super::trigger::{vk, AltAlone, Key, KeyMask};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
     SetWindowsHookExW, TranslateMessage, GIDC_ARRIVAL, GIDC_REMOVAL, HWND_MESSAGE,
@@ -70,10 +70,10 @@ struct Hook {
 
 static HOOK: OnceLock<Hook> = OnceLock::new();
 /// a dictation key is down and nothing else was pressed with it (its release is then masked)
-static ALONE: std::sync::Mutex<AltAlone> = std::sync::Mutex::new(AltAlone { alone: None, held: [false; 2] });
-/// The configured dictation key (`Key::to_u8`): decides which Alt keys (if any) are menu-masked.
+static ALONE: std::sync::Mutex<AltAlone> = std::sync::Mutex::new(AltAlone::new());
+/// The configured dictation key mask (`KeyMask::to_u8`): decides which Alt keys (if any) are menu-masked.
 pub static DICTATION_KEY: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(Key::RightCtrl.to_u8());
+    std::sync::atomic::AtomicU8::new(KeyMask::from_keys(Key::RightCtrl, None).to_u8());
 /// Which input sources currently report Fn down (bit 0 = WH_KEYBOARD_LL SC163, bit 1 = Raw Input HID).
 const FN_SRC_HOOK: u8 = 1 << 0;
 const FN_SRC_HID: u8 = 1 << 1;
@@ -97,8 +97,8 @@ fn emit_fn_state(src: u8, down: bool, tick_ms: u32) {
     let next = if down { prev | src } else { prev & !src };
     if (prev != 0) != (next != 0) {
         let is_down = next != 0;
-        let key = Key::from_u8(DICTATION_KEY.load(SeqCst));
-        let _ = ALONE.lock().map(|mut a| a.key(key, vk::FN, is_down));
+        let mask = KeyMask::from_u8(DICTATION_KEY.load(SeqCst));
+        let _ = ALONE.lock().map(|mut a| a.key(mask, vk::FN, is_down));
         if let Some(h) = HOOK.get() {
             let _ = h.tx.send(KeyEvent {
                 code: vk::FN,
@@ -379,8 +379,8 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     emit_fn_state(FN_SRC_HOOK, down, k.time);
                     return CallNextHookEx(None, code, wparam, lparam);
                 }
-                let key = Key::from_u8(DICTATION_KEY.load(SeqCst));
-                let lone_release = ALONE.lock().map(|mut a| a.key(key, k.vkCode, down)).unwrap_or(false);
+                let mask = KeyMask::from_u8(DICTATION_KEY.load(SeqCst));
+                let lone_release = ALONE.lock().map(|mut a| a.key(mask, k.vkCode, down)).unwrap_or(false);
                 if let Some(h) = HOOK.get() {
                     let _ = h.tx.send(KeyEvent {
                         code: k.vkCode,

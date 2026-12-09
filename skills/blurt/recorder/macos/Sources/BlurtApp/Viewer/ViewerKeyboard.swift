@@ -182,7 +182,7 @@ final class ViewerKeyboard {
               e.getIntegerValueField(.eventSourceUserData) != RemoteInput.marker else { return Unmanaged.passUnretained(e) }
         let code = UInt16(e.getIntegerValueField(.keyboardEventKeycode))
         // the dictation key stays on this Mac: holding it with a computer's window in front dictates onto that computer
-        if type == .flagsChanged, Dictation.enabled, Dictation.shared.trigger.key.keyCodes.contains(Int(code)) {
+        if type == .flagsChanged, Dictation.enabled, Dictation.shared.trigger.keyCodes.contains(Int(code)) {
             return Unmanaged.passUnretained(e)
         }
         let flags = e.flags

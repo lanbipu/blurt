@@ -82,4 +82,12 @@ final class DictationAccessTests: XCTestCase {
         XCTAssertFalse(DictationFnClash.keyChangeEndsTake(listening: true, from: .fn, to: .fn))
         XCTAssertFalse(DictationFnClash.keyChangeEndsTake(listening: false, from: .fn, to: .rightOption))
     }
+
+    func testDualKeysFnClashAndKeyChangeEndsTake() {
+        XCTAssertEqual(DictationFnClash.toMention(keys: [.rightOption, .fn], running: ["Typeless"], saidToday: { _ in false }), ["Typeless"])
+        XCTAssertEqual(DictationFnClash.toMention(keys: [.rightOption], running: ["Typeless"], saidToday: { _ in false }), [])
+        XCTAssertTrue(DictationFnClash.keyChangeEndsTake(listening: true, from: [.fn], to: [.fn, .rightOption]))
+        XCTAssertFalse(DictationFnClash.keyChangeEndsTake(listening: true, from: [.fn, .rightOption], to: [.fn, .rightOption]))
+        XCTAssertFalse(DictationFnClash.keyChangeEndsTake(listening: false, from: [.fn], to: [.fn, .rightOption]))
+    }
 }

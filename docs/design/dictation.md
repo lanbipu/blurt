@@ -51,10 +51,19 @@ Fn down ──▶ DictationTrigger ── arm ──▶ the mic opens now (MicEn
 - **Fn** (keyCode 63, `.maskSecondaryFn`) by default, like Typeless; or right ⌥ (keyCode 61, device bit
   `NX_DEVICERALTKEYMASK` 0x40), or either ⌥ (keyCodes 58 / 61, `NX_DEVICELALTKEYMASK` 0x20 / 0x40: whichever side is
   tapped alone; both sides at once is not a tap). Pickers list Fn first.
+  - **Dual shortcut (`record.dictation.secondary_key`, optional, default unset / `None`)**: Settings → Dictation offers
+    a second modifier key row directly under `Shortcut`, automatically filtering out choices that share a physical
+    keyCode with the primary key (`Fn` ↔ `Right Option` / `Either Option`). Both keys feed the same `DictationTrigger`
+    state machine and are fully interchangeable (tap one to start, tap the other to stop; cross-key double-tap sends
+    Return); pressing both together is treated as a chord and never misfires (`waitRelease` ignores the other key's
+    release until the originally held key comes up). Whenever either key is `.fn`, `usesFn` enables the active Fn filter
+    tap (which still forwards Option events to `DictationTrigger`), Globe `keyDown` 179 is ignored as part of the Fn
+    press, and Fn permission / clash checks apply. Multi-instance registration publishes `dictation_keys` alongside
+    `dictation` and checks physical keyCode overlap.
   - Migration: `record.dictation.key` unset = Fn. ≤ 0.8 stored nothing for right ⌥ (the old default), so a user who
     never changed the key gets Fn; any key picked from now on is stored explicitly, the default included.
   Modifier-only keys can't be Carbon hotkeys, so an event tap (`flagsChanged`, `keyDown`, mouse down) feeds the state
-  machine: the Fn filter (below) when the key is Fn, else a **listen-only** tap that never blocks or changes an event.
+  machine: the Fn filter (below) when either key is Fn, else a **listen-only** tap that never blocks or changes an event.
 - **Auto** (default, `mode` unset): a clean press released within 300 ms (`autoHold`) starts hands-free and the next
   clean press stops it (however long); held alone for 300 ms (the caller ticks at `deadline`) is push-to-talk and
   release stops it. `pushToTalk` tells the app which (push-to-talk has no "nothing said" timeout). Another key or a

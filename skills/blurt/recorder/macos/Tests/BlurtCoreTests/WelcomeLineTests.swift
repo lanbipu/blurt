@@ -144,7 +144,16 @@ final class WelcomeLineWidthTests: XCTestCase {
             let main = table(lang, "Main"), capture = table(lang, "Capture"), dictation = table(lang, "Dictation")
             func f(_ key: String, _ args: [String]) -> String { String(format: main[key] ?? key, arguments: args.map { $0 as CVarArg }) }
             let keyNames = ["fn", "right_option", "either_option"].compactMap { dictation["dictation.key.\($0).short"] }
+            let pairParts = ["fn", "right_option", "either_option"].compactMap { dictation["dictation.key.\($0).pair_short"] }
             XCTAssertEqual(keyNames.count, 3, lang)
+            XCTAssertEqual(pairParts.count, 3, lang)
+            let pairFmt = dictation["dictation.key.pair.short"] ?? "%1$@ or %2$@"
+            let dualKeyNames = [
+                String(format: pairFmt, pairParts[0], pairParts[1]),
+                String(format: pairFmt, pairParts[1], pairParts[0]),
+                String(format: pairFmt, pairParts[0], pairParts[2]),
+                String(format: pairFmt, pairParts[2], pairParts[0]),
+            ]
             var lines: [(String, String?)] = []
             func add(_ l: WelcomeLine.Line) {
                 let button: String? = switch l.action {
@@ -157,7 +166,7 @@ final class WelcomeLineWidthTests: XCTestCase {
                 }
                 lines.append((f(l.key, l.args), button))
             }
-            for k in keyNames {
+            for k in keyNames + dualKeyNames {
                 for snap in ["⌥⇧A", nil] {
                     add(WelcomeLine.compose(dictation: .works, dictationKey: k, snap: snap, record: "⌥⇧R", conflicts: []))
                 }

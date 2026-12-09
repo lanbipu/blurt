@@ -157,12 +157,14 @@ private struct PermissionsSummary: View {
     @ObservedObject var guide = PermissionGuide.shared
     /// the user's own choice; nil = open exactly while something needs attention
     @State private var shown: Bool?
+    @State private var dictationKeyTick = 0
     static let kinds: [PermissionKind] = [.screen, .microphone, .accessibility, .inputMonitoring]
 
     /// Not allowed, and needed for what Blurt does now.
     func needs(_ k: PermissionKind) -> Bool { p.state(k) != .granted && !guide.satisfied(k) }
 
     var body: some View {
+        let _ = dictationKeyTick
         let missing = Self.kinds.filter(needs)
         // a Screen Recording change waiting for a restart: its row (with Restart Blurt) comes right after the missing
         let restart = SystemAccess.screenAskedThisRun && !missing.contains(.screen)
@@ -256,6 +258,7 @@ private struct PermissionsSummary: View {
             }
         }
         .accessibilityElement(children: .combine)
+        .onReceive(NotificationCenter.default.publisher(for: Dictation.settingsChanged)) { _ in dictationKeyTick += 1 }
     }
 
     /// What it is for, in one line.

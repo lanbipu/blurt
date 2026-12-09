@@ -452,7 +452,15 @@
 }
 .st-caps {
   display: inline-flex;
+  align-items: center;
   gap: 4px;
+  flex: none;
+}
+.st-cap-sep {
+  color: var(--mute);
+  font-size: 11px;
+  padding: 0 1px;
+  user-select: none;
 }
 .app .st-caps kbd {
   font: 500 12px var(--font);
@@ -463,6 +471,7 @@
   padding: 2px 7px;
   min-width: 22px;
   text-align: center;
+  white-space: nowrap;
 }
 .app .st-key.rec {
   min-width: 170px;

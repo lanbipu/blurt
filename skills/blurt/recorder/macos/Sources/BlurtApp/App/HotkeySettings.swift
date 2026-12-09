@@ -414,6 +414,39 @@ struct KeyCaps: View {
         .accessibilityLabel(keys.joined(separator: " "))
     }
 
+    /// Alternative keycaps (e.g. dual dictation keys): `[Fn] / [Right Option]`, separated by a quiet "/" so they never
+    /// read as a chord. Single-item arrays render identically to `KeyCaps`.
+    struct Alternatives: View {
+        let keys: [String]
+        var size: CGFloat = 12
+
+        /// Localized spoken form for VoiceOver ("Fn or Right Option" / "Fn 或右 Option", "右 Option 或 Fn").
+        static func spoken(_ keys: [String]) -> String {
+            guard keys.count == 2 else { return keys.joined(separator: " ") }
+            let a = keys[0], rawB = keys[1]
+            let fmt = Loc.string("dictation.key.pair.short", table: "Dictation")
+            // zh-Hans uses "%1$@ 或%2$@" (no space after 或): add a space only when %2$@ starts with non-CJK.
+            let needsLead = fmt.contains("或%2$@") && rawB.unicodeScalars.first.map { !($0.value >= 0x4E00 && $0.value <= 0x9FFF) } == true
+            return String(format: fmt, a, needsLead ? " \(rawB)" : rawB)
+        }
+
+        var body: some View {
+            HStack(spacing: 4) {
+                ForEach(Array(keys.enumerated()), id: \.offset) { i, k in
+                    if i > 0 {
+                        Text("/").font(.system(size: max(10, size - 1), weight: .regular))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                    KeyCaps([k], size: size)
+                }
+            }
+            .fixedSize()
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Self.spoken(keys))
+        }
+    }
+
     /// A shortcut's label as caps: "⌃⌥R" → ["⌃", "⌥", "⇧", "R"]; the key after the modifiers is one cap ("F5", "Space").
     static func split(_ label: String) -> [String] {
         var caps: [String] = [], rest = ""
@@ -571,6 +604,9 @@ final class HotkeySettings: NSObject, ObservableObject, NSWindowDelegate {
     override init() {
         super.init()
         Hotkeys.shared.onChange = { [weak self] in self?.refresh() }
+        NotificationCenter.default.addObserver(forName: Dictation.settingsChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.refresh()
+        }
         refresh()
     }
 
@@ -807,16 +843,16 @@ struct DictationKeyButton: View {
     @State private var hover = false
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
+            Group {
                 if Dictation.enabled {
                     // held by another copy: quiet, as the recorders' keys are (the page's notice says why)
-                    KeyCaps([Dictation.keyName]).opacity(taken ? 0.45 : 1)
+                    KeyCaps.Alternatives(keys: Dictation.keyCapNames).opacity(taken ? 0.45 : 1)
                 } else {
                     Text(Loc.t("capture.keys.off", table: "Capture")).font(.system(size: 12)).foregroundStyle(.secondary).padding(.trailing, 6)
                 }
             }
-            .frame(width: ShortcutField.size.width, height: ShortcutField.size.height)
+            .frame(minWidth: ShortcutField.size.width, minHeight: ShortcutField.size.height, alignment: .trailing)
+            .fixedSize(horizontal: true, vertical: false)
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(hover ? 0.05 : 0)))
             .contentShape(Rectangle())
         }

@@ -410,4 +410,15 @@ final class SettingsCatalogTests: XCTestCase {
         XCTAssertEqual(SettingsCatalog.fillGaps("%ld seconds, 100%%"), "… seconds, 100%")
         XCTAssertEqual(SettingsCatalog.fillGaps("plain"), "plain")
     }
+
+    func testSecondaryDictationKeyInCatalog() {
+        XCTAssertEqual(SettingsCatalog.entry("dictation.secondary_key")?.pane, "dictation")
+        XCTAssertFalse(SettingsCatalog.rowShown("dictation.secondary_key", off: [.dictation]))
+        for (lang, q) in [("en", "secondary"), ("en", "dual"), ("zh-Hans", "备选"), ("zh-Hans", "双快捷键")] {
+            Loc.setting = lang
+            let ids = SettingsCatalog.search(q, off: []).map(\.entry.id)
+            XCTAssertTrue(ids.contains("dictation.secondary_key"), "\(lang) \(q)")
+        }
+        Loc.setting = "en"
+    }
 }
