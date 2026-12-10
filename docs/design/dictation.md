@@ -64,7 +64,7 @@ Fn down ──▶ DictationTrigger ── arm ──▶ the mic opens now (MicEn
     never changed the key gets Fn; any key picked from now on is stored explicitly, the default included.
   Modifier-only keys can't be Carbon hotkeys, so an event tap (`flagsChanged`, `keyDown`, mouse down) feeds the state
   machine: the Fn filter (below) when either key is Fn, else a **listen-only** tap that never blocks or changes an event.
-- **Auto** (default, `mode` unset): a clean press released within 300 ms (`autoHold`) starts hands-free and the next
+- **Auto** (default, `mode` unset): a clean press released within 500 ms (`autoHold`; 300 ms until 2026-12-09, when "press Fn, then talk" presses of 0.3–0.5 s ended the take at the release: the founder's 0.49 s take held only “是”) starts hands-free and the next
   clean press stops it (however long); held alone for 300 ms (the caller ticks at `deadline`) is push-to-talk and
   release stops it. `pushToTalk` tells the app which (push-to-talk has no "nothing said" timeout). Another key or a
   click while held cancels push-to-talk; a stop press that turned into a shortcut doesn't stop.
@@ -377,6 +377,28 @@ word as the take at its own level; a level −30 dB clip is typed; a room alone 
 Not measured: a real soft or far voice in a real room (the "voice" rows keep the take's own reverberation and
 spectrum; distance changes both), Fun-ASR-Nano (ONNX, the Windows and Linux default — it runs on neither this Mac
 nor its ARM build), and the user's own microphone.
+
+### Words on the panel, then "No speech detected" (2026-12-08)
+
+Two users on 1.2.2 (one with wired EarPods): "the words show up while I talk, then it says 未检测到语音". The live text
+doesn't ask the endpointer: the segmenter sends a piece once it has 0.2 s of frames 10 dB over the room (any order),
+and the server's `level_up` + VAD + model hear a soft voice. The key-up rule did ask it — no speech start (8 of 12
+frames 10 dB over) and under 0.4 s of held sound (3 of 5 frames 6 dB over) → the take, its finished pieces included,
+was deleted. A hands-free take the endpointer never starts in ended the same way at 30 s.
+
+80 of the founder's kept takes (2.5–25 s), the voice turned down against the take's own room (as above): the
+segmenter sends live-text requests in 80, 80 and 78 of them; of those, the key-up rule dropped 3 at −12 dB, 17 at −18 dB, 24 at
+−24 dB. The model, given 20 of those dropped clips whole, typed words for 12. Turned down as a whole (a lower gain, the
+room with it) or with a quiet voice placed over a −80 dBFS floor, it is 0–4 of 80: it is the voice's distance over
+the room, not the level. In the isolated test app (polish off, the clip as the microphone): 5 of 5 −12/−18 dB clips
+showed 9–46 characters of live text and ended in `dictation_nothing` (no_speech); a 32.7 s hands-free one ended at
+30.0 s (`note_voice_end` noSpeech).
+
+Now (`DictationHeard.worthHearing(words:)`, `noSpeechTimeout`): once the model has written words for the take (the
+live text, finished or interim), the take goes to the final recognition, and a hands-free take no longer ends for
+lack of speech. Same clips: all 6 typed (`dictation_quiet_take` with `words: true`); the room alone still ends in
+"No speech detected" (the VAD gives the live text nothing). Not changed: the "still listening" reminder at 20 s still
+goes by the endpointer, so a soft voice can see it while talking.
 
 ## Permissions (the guide)
 
@@ -1596,7 +1618,7 @@ no filler, correction-marker, question or preface word lists; what the words mea
 | `empty` | the output has no units |
 | `term` | a custom word that was spoken (any case or spacing) is missing from the output |
 | `script_swap` (was `translated` until 1.1.0: with Translate off it read as a translated take in History and in feedback reports; old entries keep it) | a spoken Latin word vanished while ≥ 2 new CJK characters appeared, or the reverse |
-| `shrunk` | loss > max(8 units, 25 % of the input); Structured: max(12, 40 %) + 2 per list line (the counting word its number stands for) |
+| `shrunk` | loss > max(min(8 units, 60 % of the input), 25 % of the input); Structured: max(min(12, 60 %), 40 %) + 2 per list line (the counting word its number stands for). The 60 % cap is for short takes (2026-12-09: Structured turned 「是字识别成 is。」 into 「是」, 5 of 6 units, under the flat 12; a correction such as 「颜色改成蓝色算了还是改成绿色吧」 → 「颜色改成绿色吧。」 loses 8 of 15 and still passes) |
 | `grew` | output > 1.25 × input + 8 units |
 | `chatty` | ≥ 3 units in a row at the start or the end of the output that follow nothing that was said (each unit and the next were never said one after the other, and neither is a custom or context word): a preface ("好的，下面是…", "Sure, here is…"), a sign-off ("Hope this helps"), an answer. A run ends at a line break: one-word list items ("1. Speed\n2. Cost") are neighbours only on the page |
 | `novel` | more than max(4, 15 % of output) units that aren't in the input (digits exempt: 五零零 → 500), the custom words or the context — or more than half of the output |
@@ -2224,7 +2246,8 @@ After a paste, `DictationWatch` follows the same AX element (the one focused jus
 - `DictationVocabulary.learn` learns words, never replacements: a known word gains the sounds-like (a relevance hint,
   §Custom words); a new one is a suggestion, accepted the second time
   the same fix is seen, or at once when it is only case or spacing. The first time a word becomes active, the
-  island says *Added "pull request" to Words* with **Undo** (已将「pull request」加入词库 · 撤销). Never from secure
+  island says *Added “pull request” to Words* with **Undo** (已把“pull request”加入词库 · 撤销; one wording with History and Blurt Keyboard
+  since 2026-12-03, copy.md). Never from secure
   fields; nothing of the surrounding text is kept; `record.dictation.learn` turns it off.
 - **A new word is offered at once** (2026-11-26): every edit that leaves suggestions has the island say 「可加入词库：Claude」
   / "Add to Words: Claude" (the main window's wording for the same offer) with **Add to Words** (8 s; several words in one line, one button; `Dictation.toastSuggested`,

@@ -79,7 +79,7 @@ final class DictationTriggerTests: XCTestCase {
     func testAutoTapIsHandsFree() {
         var t = DictationTrigger()
         XCTAssertEqual(t.run("fn-down@0"), [.arm])
-        XCTAssertEqual(t.deadline, 0.3)                                     // asks for a tick at the hold threshold
+        XCTAssertEqual(t.deadline, 0.5)                                     // asks for a tick at the hold threshold
         XCTAssertEqual(t.run("fn-up@120"), [.start])
         XCTAssertTrue(t.active)
         XCTAssertFalse(t.pushToTalk)
@@ -91,7 +91,7 @@ final class DictationTriggerTests: XCTestCase {
 
     func testAutoHoldIsPushToTalk() {
         var t = DictationTrigger()
-        XCTAssertEqual(t.run("fn-down@0 tick@300"), [.arm, .start])
+        XCTAssertEqual(t.run("fn-down@0 tick@500"), [.arm, .start])
         XCTAssertTrue(t.pushToTalk)
         XCTAssertEqual(t.run("fn-up@2500"), [.stop])
         XCTAssertFalse(t.pushToTalk)
@@ -101,9 +101,9 @@ final class DictationTriggerTests: XCTestCase {
     }
 
     func testAutoBoundary() {
-        XCTAssertEqual(auto("fn-down@0 tick@299 fn-up@299"), [.arm, .start])          // under 300 ms: a tap
-        XCTAssertEqual(auto("fn-down@0 tick@300 fn-up@310"), [.arm, .start, .stop])   // at 300 ms: push-to-talk
-        XCTAssertEqual(auto("fn-down@0 fn-up@450"), [.arm])                           // long, no tick delivered: nothing
+        XCTAssertEqual(auto("fn-down@0 tick@499 fn-up@499"), [.arm, .start])          // under 500 ms: a tap
+        XCTAssertEqual(auto("fn-down@0 tick@500 fn-up@510"), [.arm, .start, .stop])   // at 500 ms: push-to-talk
+        XCTAssertEqual(auto("fn-down@0 fn-up@650"), [.arm])                           // long, no tick delivered: nothing
     }
 
     /// `armedDown`: the app opens the mic on `.arm` and closes it once the press can no longer start a dictation.
@@ -113,10 +113,10 @@ final class DictationTriggerTests: XCTestCase {
             return DictationTrigger.parse(script).map { e in _ = t.handle(e); return t.armedDown }
         }
         XCTAssertEqual(states("fn-down@0 fn-up@100"), [true, false])                 // a tap: started at the key-up
-        XCTAssertEqual(states("fn-down@0 tick@300 fn-up@900"), [true, false, false])  // held: started at the tick
+        XCTAssertEqual(states("fn-down@0 tick@500 fn-up@900"), [true, false, false])  // held: started at the tick
         XCTAssertEqual(states("fn-down@0 key:123@50 fn-up@100"), [true, false, false]) // Fn-←: the mic closes at once
         XCTAssertEqual(states("fn-down@0 click@40 fn-up@90"), [true, false, false])
-        XCTAssertEqual(states("fn-down@0 fn-up@450"), [true, false])                  // too long, no tick: closes
+        XCTAssertEqual(states("fn-down@0 fn-up@650"), [true, false])                  // too long, no tick: closes
         XCTAssertEqual(states("cmd-down@0 fn-down@10 fn-up@60 cmd-up@90"), [false, false, false, false])  // never armed
         XCTAssertEqual(states("fn-down@0 fn-up@100 fn-down@1000 fn-up@1100"), [true, false, false, false]) // the stop press isn't an arm
         XCTAssertEqual(states("fn-down@0 tick@250 fn-up@400", mode: .hold), [true, false, false])
@@ -129,10 +129,10 @@ final class DictationTriggerTests: XCTestCase {
 
     func testAutoIgnoresShortcutsAndCancels() {
         XCTAssertEqual(auto("fn-down@0 key:123@50 fn-up@100"), [.arm])                           // Fn-← (Home)
-        XCTAssertEqual(auto("fn-down@0 tick@300 key:123@500 fn-up@600"), [.arm, .start, .cancel])  // joined while held
+        XCTAssertEqual(auto("fn-down@0 tick@500 key:123@700 fn-up@800"), [.arm, .start, .cancel])  // joined while held
         XCTAssertEqual(auto("cmd-down@0 fn-down@10 fn-up@60 cmd-up@90"), [])                       // ⌘ held first
         XCTAssertEqual(auto("fn-down@0 fn-up@100 esc@900"), [.arm, .start, .cancel])
-        XCTAssertEqual(auto("fn-down@0 tick@300 esc@600 fn-up@900"), [.arm, .start, .cancel])      // release waited out
+        XCTAssertEqual(auto("fn-down@0 tick@500 esc@600 fn-up@900"), [.arm, .start, .cancel])      // release waited out
         // a stop press that turned into a shortcut doesn't stop
         XCTAssertEqual(auto("fn-down@0 fn-up@100 fn-down@1000 key:123@1050 fn-up@1100"), [.arm, .start])
     }
@@ -144,7 +144,7 @@ final class DictationTriggerTests: XCTestCase {
 
     func testResetEndsPushToTalk() {
         var t = DictationTrigger()
-        XCTAssertEqual(t.run("fn-down@0 tick@300"), [.arm, .start])
+        XCTAssertEqual(t.run("fn-down@0 tick@500"), [.arm, .start])
         t.reset(active: false)                       // the app ended it (time limit)
         XCTAssertFalse(t.pushToTalk)
         XCTAssertEqual(t.run("fn-up@900"), [])        // its release is waited out
@@ -267,14 +267,14 @@ final class DictationTriggerTests: XCTestCase {
 
     func testPushToTalkThenDoubleTapSends() {
         // hold to talk, let go (stop), double-tap at once: the first tap does nothing by itself, the second sends
-        XCTAssertEqual(auto("fn-down@0 tick@300 fn-up@2500 fn-down@2700 fn-up@2780"), [.arm, .start, .stop])
-        XCTAssertEqual(auto("fn-down@0 tick@300 fn-up@2500 fn-down@2700 fn-up@2780 fn-down@2900 fn-up@2980"),
+        XCTAssertEqual(auto("fn-down@0 tick@500 fn-up@2500 fn-down@2700 fn-up@2780"), [.arm, .start, .stop])
+        XCTAssertEqual(auto("fn-down@0 tick@500 fn-up@2500 fn-down@2700 fn-up@2780 fn-down@2900 fn-up@2980"),
                        [.arm, .start, .stop, .send])
         // the same in hold mode
         XCTAssertEqual(run("ropt-down@0 tick@250 ropt-up@2000 ropt-down@2150 ropt-up@2220 ropt-down@2350 ropt-up@2420", mode: .hold),
                        [.arm, .start, .stop, .send])
         // a tap long after the release is an ordinary start
-        XCTAssertEqual(auto("fn-down@0 tick@300 fn-up@2500 fn-down@4000 fn-up@4080"), [.arm, .start, .stop, .arm, .start])
+        XCTAssertEqual(auto("fn-down@0 tick@500 fn-up@2500 fn-down@4000 fn-up@4080"), [.arm, .start, .stop, .arm, .start])
     }
 
     func testHoldModeDoubleTapSends() {
@@ -287,7 +287,7 @@ final class DictationTriggerTests: XCTestCase {
 
     func testSecondPressHeldIsPushToTalk() {
         // after a stop, a press held past the threshold isn't a tap: it starts push-to-talk
-        XCTAssertEqual(auto("fn-down@0 fn-up@100 fn-down@3000 fn-up@3080 fn-down@3200 tick@3510 fn-up@5000"),
+        XCTAssertEqual(auto("fn-down@0 fn-up@100 fn-down@3000 fn-up@3080 fn-down@3200 tick@3710 fn-up@5000"),
                        [.arm, .start, .stop, .start, .stop])
         // and while dictating, a long second press stops (no send)
         XCTAssertEqual(auto("fn-down@0 fn-up@90 fn-down@200 fn-up@800"), [.arm, .start, .stop])
@@ -363,7 +363,7 @@ final class DictationTriggerTests: XCTestCase {
         // held instead: push-to-talk, also while pending
         var h = DictationTrigger()
         h.pending = true
-        XCTAssertEqual(h.run("fn-down@0 tick@310 fn-up@2000"), [.arm, .start, .stop])
+        XCTAssertEqual(h.run("fn-down@0 tick@510 fn-up@2000"), [.arm, .start, .stop])
         // tap mode too
         var m = DictationTrigger(key: .rightOption, mode: .tap)
         m.pending = true
@@ -520,7 +520,7 @@ final class DictationTriggerTests: XCTestCase {
     func testRepeatedKeyDownIsOnePress() {
         // the same Fn change reported twice (two listeners overlapping, a repeat): one press, its hold time unchanged
         XCTAssertEqual(auto("fn-down@0 fn-down@40 fn-up@90"), [.arm, .start])
-        XCTAssertEqual(auto("fn-down@0 fn-down@200 tick@300 fn-up@2000"), [.arm, .start, .stop])
+        XCTAssertEqual(auto("fn-down@0 fn-down@200 tick@500 fn-up@2000"), [.arm, .start, .stop])
         // a repeat on the double tap's second press keeps it the second tap
         XCTAssertEqual(auto("fn-down@0 fn-up@90 fn-down@200 fn-down@230 fn-up@280"), [.arm, .start, .cancel, .send])
         // a release reported twice: the second one does nothing
@@ -588,7 +588,7 @@ final class DictationTriggerTests: XCTestCase {
 
     func testCommandInPushToTalkTogglesWithoutCancelling() {
         var t = DictationTrigger()
-        XCTAssertEqual(t.run("fn-down@0 tick@300"), [.arm, .start])
+        XCTAssertEqual(t.run("fn-down@0 tick@500"), [.arm, .start])
         XCTAssertEqual(t.run("cmd-down@800 cmd-up@870"), [.translate])
         XCTAssertTrue(t.active)
         XCTAssertEqual(t.run("fn-up@2000"), [.stop])
@@ -599,7 +599,7 @@ final class DictationTriggerTests: XCTestCase {
     func testShiftInPushToTalkTogglesWithoutCancelling() {
         // auto held past 300 ms: push-to-talk; a lone ⇧ while held is the toggle, and letting go still stops
         var t = DictationTrigger()
-        XCTAssertEqual(t.run("fn-down@0 tick@300"), [.arm, .start])
+        XCTAssertEqual(t.run("fn-down@0 tick@500"), [.arm, .start])
         XCTAssertTrue(t.pushToTalk)
         XCTAssertEqual(t.run("shift-down@800 shift-up@870"), [.style])
         XCTAssertTrue(t.active)
@@ -614,7 +614,7 @@ final class DictationTriggerTests: XCTestCase {
         // ⇧ with a click
         XCTAssertEqual(auto("fn-down@0 fn-up@90 shift-down@1000 click@1050 shift-up@1100"), [.arm, .start])
         // push-to-talk: ⇧ + a key is a shortcut → cancelled, as before
-        XCTAssertEqual(auto("fn-down@0 tick@300 shift-down@800 key:0@820 shift-up@870 fn-up@2000"), [.arm, .start, .cancel])
+        XCTAssertEqual(auto("fn-down@0 tick@500 shift-down@800 key:0@820 shift-up@870 fn-up@2000"), [.arm, .start, .cancel])
         // ⇧ held for a long time (a resting finger) is no toggle
         XCTAssertEqual(auto("fn-down@0 fn-up@90 shift-down@1000 shift-up@2500"), [.arm, .start])
         // not dictating: ⇧ is just a key
@@ -624,7 +624,7 @@ final class DictationTriggerTests: XCTestCase {
     func testFnShiftIsAShortcutNotAStart() {
         // ⇧ with the start press is a modifier like any other: no take starts (Fn+⇧ no longer starts in Structured)
         XCTAssertFalse(auto("shift-down@0 fn-down@20 fn-up@110 shift-up@150").contains(.start))
-        XCTAssertFalse(auto("fn-down@0 shift-down@50 shift-up@120 tick@300 fn-up@900").contains(.start))
+        XCTAssertFalse(auto("fn-down@0 shift-down@50 shift-up@120 tick@500 fn-up@900").contains(.start))
         // Fn+⇧+← (select to the line start) is a shortcut, not a start
         XCTAssertFalse(auto("fn-down@0 shift-down@30 key:123@60 shift-up@90 fn-up@120").contains(.start))
         // with an ⌥ key ⇧ stays a modifier: ⌥⇧V and Blurt's ⌥⇧ shortcuts never start anything
@@ -638,8 +638,8 @@ final class DictationTriggerTests: XCTestCase {
 
     func testIslandClickTogglesAndNeverCancels() {
         // push-to-talk: a click elsewhere cancels it, a click on the island is the style chip
-        XCTAssertEqual(auto("fn-down@0 tick@300 island@800 fn-up@2000"), [.arm, .start, .style, .stop])
-        XCTAssertEqual(auto("fn-down@0 tick@300 click@800 fn-up@2000"), [.arm, .start, .cancel])
+        XCTAssertEqual(auto("fn-down@0 tick@500 island@800 fn-up@2000"), [.arm, .start, .style, .stop])
+        XCTAssertEqual(auto("fn-down@0 tick@500 click@800 fn-up@2000"), [.arm, .start, .cancel])
         XCTAssertEqual(auto("fn-down@0 fn-up@90 island@500 island@900"), [.arm, .start, .style, .style])
         // not dictating: nothing
         XCTAssertEqual(auto("island@100"), [])
@@ -760,7 +760,7 @@ final class DictationTriggerTests: XCTestCase {
         XCTAssertEqual(t.run("fn-down@3000 fn-up@3080"), [.stop])
         XCTAssertFalse(t.active)
         // push-to-talk with Right Option while Fn is primary
-        XCTAssertEqual(t.run("ropt-down@4000 tick@4310"), [.arm, .start])
+        XCTAssertEqual(t.run("ropt-down@4000 tick@4510"), [.arm, .start])
         XCTAssertTrue(t.pushToTalk)
         XCTAssertEqual(t.run("ropt-up@5000"), [.stop])
         XCTAssertFalse(t.active)
@@ -785,13 +785,13 @@ final class DictationTriggerTests: XCTestCase {
         XCTAssertFalse(t.active)
         // push-to-talk on Fn, Right Option pressed mid-hold → cancels into waitRelease;
         // releasing Right Option BEFORE releasing Fn must NOT drop out of waitRelease or allow stray start/stop
-        XCTAssertEqual(t.run("fn-down@1000 tick@1300"), [.arm, .start])
+        XCTAssertEqual(t.run("fn-down@1000 tick@1500"), [.arm, .start])
         XCTAssertTrue(t.pushToTalk)
-        XCTAssertEqual(t.run("ropt-down@1500"), [.cancel])
+        XCTAssertEqual(t.run("ropt-down@1600"), [.cancel])
         XCTAssertFalse(t.active)
-        XCTAssertEqual(t.run("ropt-up@1550"), [])
+        XCTAssertEqual(t.run("ropt-up@1650"), [])
         // still in waitRelease until Fn releases
-        XCTAssertEqual(t.run("fn-up@1600"), [])
+        XCTAssertEqual(t.run("fn-up@1700"), [])
         XCTAssertFalse(t.active)
         // afterwards either key works normally again
         XCTAssertEqual(t.run("ropt-down@2500 ropt-up@2580"), [.arm, .start])
@@ -814,16 +814,16 @@ final class DictationTriggerTests: XCTestCase {
     func testDualKeysKeyChangeNeverDeadlocksWaitReleaseOrDown() {
         // Repro A: holding Fn in push-to-talk, config removes Fn and resets active → Right Option must keep working
         var t = DictationTrigger(key: .fn, secondaryKey: .rightOption, mode: .auto)
-        XCTAssertEqual(t.run("fn-down@0 tick@310"), [.arm, .start])
+        XCTAssertEqual(t.run("fn-down@0 tick@510"), [.arm, .start])
         XCTAssertTrue(t.pushToTalk)
         t.key = .rightOption
         t.secondaryKey = nil
         t.reset(active: false)
         // Fn release is now an untracked key, and Right Option must immediately work without deadlock
-        XCTAssertEqual(t.run("fn-up@400"), [])
-        XCTAssertEqual(t.run("ropt-down@500 ropt-up@580"), [.arm, .start])
+        XCTAssertEqual(t.run("fn-up@600"), [])
+        XCTAssertEqual(t.run("ropt-down@700 ropt-up@780"), [.arm, .start])
         XCTAssertTrue(t.active)
-        XCTAssertEqual(t.run("ropt-down@1500 ropt-up@1580"), [.stop])
+        XCTAssertEqual(t.run("ropt-down@1700 ropt-up@1780"), [.stop])
 
         // Repro B: Fn held in .down (before start threshold) when secondary .fn is removed
         var t2 = DictationTrigger(key: .rightOption, secondaryKey: .fn, mode: .auto)
@@ -834,9 +834,9 @@ final class DictationTriggerTests: XCTestCase {
 
         // Repro C: dropped fn-up during .waitRelease recovers when flags on ropt-down show Fn is already up
         var t3 = DictationTrigger(key: .fn, secondaryKey: .rightOption, mode: .auto)
-        XCTAssertEqual(t3.run("fn-down@0 tick@310 key:0@400"), [.arm, .start, .cancel])
+        XCTAssertEqual(t3.run("fn-down@0 tick@510 key:0@600"), [.arm, .start, .cancel])
         // fn-up is dropped; user later presses Right Option alone (flags have only right Option bit, not Fn)
-        XCTAssertEqual(t3.run("ropt-down@1000 ropt-up@1080"), [.arm, .start])
+        XCTAssertEqual(t3.run("ropt-down@1200 ropt-up@1280"), [.arm, .start])
         XCTAssertTrue(t3.active)
     }
 
@@ -846,15 +846,15 @@ final class DictationTriggerTests: XCTestCase {
         let roptMask: UInt64 = 0x80000 | 0x40
         // Hold Fn into push-to-talk
         XCTAssertEqual(t.handle(.flags(keyCode: 63, flags: fnMask, time: 0.0)), [.arm])
-        XCTAssertEqual(t.handle(.tick(time: 0.31)), [.start])
+        XCTAssertEqual(t.handle(.tick(time: 0.51)), [.start])
         // Press Right Option while Fn is held → cancels into waitRelease (both physically down)
-        XCTAssertEqual(t.handle(.flags(keyCode: 61, flags: fnMask | roptMask, time: 0.5)), [.cancel])
+        XCTAssertEqual(t.handle(.flags(keyCode: 61, flags: fnMask | roptMask, time: 0.7)), [.cancel])
         // Release Fn FIRST while Right Option stays down → must stay in waitRelease (holdingCode transfers to 61)
-        XCTAssertEqual(t.handle(.flags(keyCode: 63, flags: roptMask, time: 0.6)), [])
+        XCTAssertEqual(t.handle(.flags(keyCode: 63, flags: roptMask, time: 0.8)), [])
         // Repeat flagsChanged on Right Option while still down must NOT arm or start
-        XCTAssertEqual(t.handle(.flags(keyCode: 61, flags: roptMask, time: 0.65)), [])
+        XCTAssertEqual(t.handle(.flags(keyCode: 61, flags: roptMask, time: 0.85)), [])
         // Releasing Right Option finishes waitRelease without starting
-        XCTAssertEqual(t.handle(.flags(keyCode: 61, flags: 0, time: 0.7)), [])
+        XCTAssertEqual(t.handle(.flags(keyCode: 61, flags: 0, time: 0.9)), [])
         XCTAssertFalse(t.active)
         // Next clean tap works
         XCTAssertEqual(t.run("ropt-down@2000 ropt-up@2080"), [.arm, .start])

@@ -62,6 +62,10 @@ pub struct KeyEvent {
     pub code: u32,
     pub down: bool,
     pub tick_ms: u32,
+    /// System-held modifiers before this event; zero entries mean released. Captured in the hook, not when the
+    /// engine drains the queue, so a delayed event is never reconciled against a later keyboard state.
+    /// Includes our synthetic `vk::FN` so `sync_modifiers` never clears `B_FN` while Fn is held.
+    pub modifiers: [u32; 9],
 }
 
 struct Hook {
@@ -104,6 +108,7 @@ fn emit_fn_state(src: u8, down: bool, tick_ms: u32) {
                 code: vk::FN,
                 down: is_down,
                 tick_ms,
+                modifiers: modifiers_before_event_with_fn(prev != 0),
             });
         }
     }
@@ -198,6 +203,26 @@ pub fn held(vk_code: i32) -> bool {
         return FN_SOURCES.load(std::sync::atomic::Ordering::SeqCst) != 0;
     }
     unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk_code) as u16 & 0x8000) != 0 }
+}
+
+fn modifiers_before_event_with_fn(fn_down: bool) -> [u32; 9] {
+    // WH_KEYBOARD_LL runs before Windows updates this key's asynchronous state. The trigger reconciles the
+    // snapshot first, then applies the event itself. No allocation or extra messages on the hook thread.
+    [
+        if held(vk::LWIN as i32) { vk::LWIN } else { 0 },
+        if held(vk::RWIN as i32) { vk::RWIN } else { 0 },
+        if held(vk::LSHIFT as i32) { vk::LSHIFT } else { 0 },
+        if held(vk::RSHIFT as i32) { vk::RSHIFT } else { 0 },
+        if held(vk::LCONTROL as i32) { vk::LCONTROL } else { 0 },
+        if held(vk::RCONTROL as i32) { vk::RCONTROL } else { 0 },
+        if held(vk::LMENU as i32) { vk::LMENU } else { 0 },
+        if held(vk::RMENU as i32) { vk::RMENU } else { 0 },
+        if fn_down { vk::FN } else { 0 },
+    ]
+}
+
+fn modifiers_before_event() -> [u32; 9] {
+    modifiers_before_event_with_fn(held(vk::FN as i32))
 }
 
 fn cancel_esc_now() -> bool {
@@ -386,6 +411,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         code: k.vkCode,
                         down,
                         tick_ms: k.time,
+                        modifiers: modifiers_before_event(),
                     });
                 }
                 if lone_release {
