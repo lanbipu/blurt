@@ -48,22 +48,24 @@ def test_light_never_lists_the_polish_eval_sets():
 @pytest.mark.parametrize("text", ["帮我列个清单，把这周要做的事情整理一下。", "写成邮件发给小王。", "Make a list of the files that changed."])
 def test_instructions_stay_content(text):
     """「帮我列个清单」 / "make a list" said to an agent is content: Light types it as said, and it never switches a style."""
-    assert S.apply_style(text, "light", "notes")["text"] == text
+    assert S.apply_style(text, "light", "notes", drop_final_punct=False)["text"] == text
 
 
 # ------------------------------------------------------------------ styles, variants, categories
 def test_apply_style():
     light = "明天要做三件事，第一跑测试，第二更新文档。"
     listed = "明天要做三件事：\n1. 跑测试\n2. 更新文档"
-    assert S.apply_style(light, "light", structured=listed) == {"text": light, "rendered": False, "variant": []}
+    assert S.apply_style(light, "light", structured=listed) == {"text": light[:-1], "rendered": False, "variant": ["final_punct"]}
+    assert S.apply_style(light, "light", structured=listed, drop_final_punct=False) == {"text": light, "rendered": False, "variant": []}
     assert S.apply_style(light, "structured", "notes", listed) == {"text": listed, "rendered": True, "variant": []}
-    # Structured that stayed a paragraph (a correction resolved, no list) is typed too
-    assert S.apply_style("我们周五交，哦不，下周一交。", "structured", structured="我们下周一交。")["text"] == "我们下周一交。"
+    # Structured that stayed a paragraph (a correction resolved, no list) is typed too (short single sentence drops final 。)
+    assert S.apply_style("我们周五交，哦不，下周一交。", "structured", structured="我们下周一交。")["text"] == "我们下周一交"
+    assert S.apply_style("我们周五交，哦不，下周一交。", "structured", structured="我们下周一交。", drop_final_punct=False)["text"] == "我们下周一交。"
     # Auto: only a list
     assert S.apply_style(light, "auto", structured=listed)["rendered"] is True
-    assert S.apply_style("我们周五交，哦不，下周一交。", "auto", structured="我们下周一交。")["text"] == "我们周五交，哦不，下周一交。"
+    assert S.apply_style("我们周五交，哦不，下周一交。", "auto", structured="我们下周一交。")["text"] == "我们周五交，哦不，下周一交"
     # no structured text (the pass refused, or never ran): Light's
-    assert S.apply_style(light, "structured")["text"] == light
+    assert S.apply_style(light, "structured")["text"] == light[:-1]
     with pytest.raises(ValueError):
         S.apply_style(light, "email")
 
@@ -82,15 +84,26 @@ def test_list_lines():
 
 
 def test_variants():
-    assert S.variant("好的，那我们晚上七点见吧。", "chat", False) == ("好的，那我们晚上七点见吧", ["final_stop"])
-    assert S.variant("好的。晚上见。", "chat", False)[0] == "好的。晚上见。"
-    assert S.variant("你来吗？", "chat", False)[0] == "你来吗？"
+    for cat in S.CATEGORIES:
+        assert S.variant("好的，那我们晚上七点见吧。", cat, False) == ("好的，那我们晚上七点见吧", ["final_punct"]), cat
+        assert S.variant("OK。好的。", cat, False) == ("OK。好的", ["final_punct"]), cat
+        assert S.variant("你来吗？", cat, False) == ("你来吗", ["final_punct"]), cat
+        assert S.variant("好的。", cat, False, drop_final_punct_on=False) == ("好的。", []), cat
     assert S.variant("It costs 3.5 dollars.", "chat", False)[0] == "It costs 3.5 dollars"
-    assert S.variant("第一段。\n\n第二段。", "chat", False)[0] == "第一段。\n第二段。"
-    assert S.variant("Run the tests.\n\nThen push.", "code", False)[0] == "Run the tests. Then push."
-    assert S.variant("先跑测试。\n再推上去。", "code", False)[0] == "先跑测试。再推上去。"
-    assert S.variant("1. A\n2. B", "code", True)[0] == "1. A\n2. B"
-    assert S.variant("好的。", "mail", False)[0] == "好的。"
+    assert S.variant("第一段。\n\n第二段。", "chat", False) == ("第一段。\n第二段。", ["blank_lines"])
+    assert S.variant("Run the tests.\n\nThen push.", "code", False) == ("Run the tests. Then push.", ["one_line"])
+    assert S.variant("先跑测试。\n再推上去。", "code", False) == ("先跑测试。再推上去。", ["one_line"])
+    assert S.variant("1. A\n2. B", "code", True) == ("1. A\n2. B", [])
+    assert S.variant("今天先把接口调通。明天我们再一起联调前端页面。", "mail", False) == ("今天先把接口调通。明天我们再一起联调前端页面。", [])
+
+
+def test_shared_final_punct_fixture():
+    fixture = ROOT / "tests" / "fixtures" / "dictation_final_punct.jsonl"
+    rows = [json.loads(ln) for ln in fixture.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) >= 40
+    for r in rows:
+        got = S.drop_final_punct(r["input"])
+        assert (got if got is not None else r["input"]) == r["want"], r
 
 
 def test_categories_match_the_app():
@@ -113,6 +126,12 @@ def test_cli():
     r = subprocess.run([sys.executable, str(SCRIPTS / "dictation_styles.py"), "style", "--text", "第一，跑测试。第二，提交代码。",
                         "--style", "structured", "--structured", "1. 跑测试\n2. 提交代码"], capture_output=True, text=True)
     assert json.loads(r.stdout)["text"] == "1. 跑测试\n2. 提交代码"
+    r2 = subprocess.run([sys.executable, str(SCRIPTS / "dictation_styles.py"), "style", "--text", "执行这个任务。",
+                         "--style", "light"], capture_output=True, text=True)
+    assert json.loads(r2.stdout)["text"] == "执行这个任务"
+    r3 = subprocess.run([sys.executable, str(SCRIPTS / "dictation_styles.py"), "style", "--text", "执行这个任务。",
+                         "--style", "light", "--keep-final-punct"], capture_output=True, text=True)
+    assert json.loads(r3.stdout)["text"] == "执行这个任务。"
 
 
 # ------------------------------------------------------------------ chat keeps its particles: the model is told
@@ -187,4 +206,6 @@ def test_lab_reruns_a_case_per_style_and_light_never_lists(tmp_path, monkeypatch
     rec = Recording({2.0: "好的。"})
     out = L.run_case(L.load_case("c2"), L.parse_spec("current"), rec)
     assert [x["variant"] for x in rec.calls if "polish" in x] == ["chat"]
-    assert out["outputs"]["text"] == "好的" and out["outputs"]["style"]["variant"] == ["final_stop"]
+    assert out["outputs"]["text"] == "好的" and out["outputs"]["style"]["variant"] == ["final_punct"]
+    kept = L.run_case(L.load_case("c2"), L.parse_spec("drop_final_punct=off"), rec)
+    assert kept["outputs"]["text"] == "好的。" and kept["outputs"]["style"]["variant"] == []

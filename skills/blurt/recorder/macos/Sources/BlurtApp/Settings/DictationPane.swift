@@ -90,6 +90,8 @@ final class DictationSettings: ObservableObject {
         if st != styles { styles = st }
         let s = DictationStyleChoice.current(polishOff: !Dictation.polishOn, config: st)
         if s != style { style = s }
+        let dfp = Dictation.dropFinalPunct
+        if dfp != dropFinalPunct { dropFinalPunct = dfp }
         let all = DictationVocabulary.shared.load()
         // the Words tab's own count (its "Yours" group), so the two places never say different numbers
         let wc = (mine: DictationVocabulary.groups(all).own.count,
@@ -192,6 +194,7 @@ final class DictationSettings: ObservableObject {
     @Published var style = DictationStyleChoice.current(polishOff: !Dictation.polishOn, config: Dictation.styleConfig)
     @Published var suggestLists = Dictation.suggestLists
     @Published var learnStyles = Dictation.learnStyles
+    @Published var dropFinalPunct = Dictation.dropFinalPunct
 
     /// The one Style choice: Verbatim turns polish off; the others turn it on with that style as the default.
     func setStyle(_ s: DictationStyle) {
@@ -221,6 +224,7 @@ final class DictationSettings: ObservableObject {
     }
     func setSuggestLists(_ v: Bool) { suggestLists = v; save("suggest_lists", v ? nil : false) }
     func setLearnStyles(_ v: Bool) { learnStyles = v; save("learn_styles", v ? nil : false) }
+    func setDropFinalPunct(_ v: Bool) { dropFinalPunct = v; save("drop_final_punct", v ? nil : false) }
     /// an app's name from its bundle id (AppNames: the running or installed app's; else "Unknown app", never the id)
     func appName(_ bundle: String) -> String { AppNames.displayOrUnknown(name: nil, bundle: bundle) }
 
@@ -821,6 +825,8 @@ struct DictationPane: View {
                     .disabled(!m.enabled)
             }
         }
+        SettingToggle("dictation.drop_final_punct", isOn: Binding(get: { m.dropFinalPunct }, set: { m.setDropFinalPunct($0) }))
+            .disabled(!m.enabled)
         wordsRow
     }
 

@@ -198,6 +198,7 @@ pub struct Prefs {
     pub context: bool,
     pub rehear: bool,
     pub rehear_window: f64,
+    pub drop_final_punct: bool,
     pub styles: Styles,
 }
 
@@ -226,6 +227,7 @@ impl Prefs {
             context: b("context", true),
             rehear: b("rehear", true),
             rehear_window: d.get("rehear_window_s").and_then(Value::as_f64).unwrap_or(super::rehear::CAP),
+            drop_final_punct: b("drop_final_punct", true),
             styles: Styles::from_json(d.get("styles")),
         }
     }
@@ -451,5 +453,7 @@ mod tests {
 
         let mask = dual.key_mask();
         assert!(mask.uses_right_ctrl() && mask.uses_fn() && !mask.uses_right_alt());
+        assert!(base.drop_final_punct);
+        assert!(!Prefs::from_json(&json!({"drop_final_punct": false})).drop_final_punct);
     }
 }

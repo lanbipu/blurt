@@ -45,25 +45,28 @@ final class DictationLastPaste {
     var currentVersion: String
     let field: DictationField?
     var location: Int?
+    let keepFinalPunct: Bool
     var prefix = "", suffix = ""
     let at = Date()
 
     init(id: String, bundle: String?, app: String?, category: DictationAppCategory, original: DictationStyle, raw: String,
-         light: String?, typed: String, currentVersion: String, field: DictationField?, location: Int?) {
+         light: String?, typed: String, currentVersion: String, field: DictationField?, location: Int?,
+         keepFinalPunct: Bool = false) {
         self.id = id; self.bundle = bundle; self.app = app; self.category = category; self.original = original
         self.current = original; self.raw = raw; self.light = light; self.typed = typed; self.currentVersion = currentVersion
-        self.field = field; self.location = location
+        self.field = field; self.location = location; self.keepFinalPunct = keepFinalPunct
     }
 
     /// The text of `style` (nil: it has none yet — light or the structured pass not made).
     func version(_ style: DictationStyle) -> String? {
+        let drop = Dictation.dropFinalPunct && !keepFinalPunct
         switch style {
-        case .verbatim: return DictationStyleVariant.apply(raw, category: category, structured: false).text
-        case .light: return light.map { DictationStyleVariant.apply($0, category: category, structured: false).text }
+        case .verbatim: return DictationStyleVariant.apply(raw, category: category, structured: false, dropFinalPunct: drop).text
+        case .light: return light.map { DictationStyleVariant.apply($0, category: category, structured: false, dropFinalPunct: drop).text }
         case .structured, .auto:
             guard let s = structured else { return nil }
             let p = style.pick(light: light ?? raw, structured: s)
-            return DictationStyleVariant.apply(p.text, category: category, structured: p.list).text
+            return DictationStyleVariant.apply(p.text, category: category, structured: p.list, dropFinalPunct: drop).text
         }
     }
 
@@ -152,13 +155,14 @@ extension Dictation {
     // MARK: after the stitch (deliver)
 
     /// The take's text in its style, and the record for the history: the structured text Structured asked for (made at
-    /// key-up by the stream), the category's variant.
-    func styleText(_ r: DictationStream.Result, take: DictationTake) -> (text: String, record: DictationStyleRecord, ms: Int) {
+    /// key-up by the stream), the category's variant and short-dictation final punctuation removal.
+    func styleText(_ r: DictationStream.Result, take: DictationTake, keepFinalPunct: Bool = false) -> (text: String, record: DictationStyleRecord, ms: Int) {
         let t0 = CACurrentMediaTime()
         let d = take.style ?? DictationStyleRouter.decide(config: Dictation.styleConfig, bundle: take.bundle)
         let pick = d.style.pick(light: r.text, structured: r.structured)
         // translated: the same text in the other language, its layout kept (DictationTranslating.swift)
-        let v = DictationStyleVariant.apply(r.translated ?? pick.text, category: d.category, structured: pick.list)
+        let v = DictationStyleVariant.apply(r.translated ?? pick.text, category: d.category, structured: pick.list,
+                                            dropFinalPunct: Dictation.dropFinalPunct && !keepFinalPunct)
         let rec = DictationStyleRecord(style: d.style.rawValue, source: d.source.rawValue, category: d.category.rawValue,
                                        base: d.base.rawValue, explicit: take.explicit?.style.rawValue,
                                        toggles: take.toggles, rendered: pick.list, variant: v.changes)
@@ -180,7 +184,8 @@ extension Dictation {
     /// After the paste: what reformat-last needs, the ≡ suggestion for a take the model finds a list in, and the
     /// learning check.
     func rememberPaste(id: String, app: NSRunningApplication?, bundle: String?, r: DictationStream.Result, record: DictationStyleRecord,
-                       typed: String, result: DictationInsert.Result, field: DictationField?, location: Int?) {
+                       typed: String, result: DictationInsert.Result, field: DictationField?, location: Int?,
+                       keepFinalPunct: Bool = false) {
         // a translated take has no versions in its own language to cycle through (they are the words as said): ⌥L
         // and the ≡ chip leave it alone
         if r.translated != nil { lastPaste = nil; return }
@@ -192,7 +197,8 @@ extension Dictation {
         let lp = DictationLastPaste(id: id, bundle: bundle, app: AppNames.name(for: bundle, running: app), category: cat,
                                     original: original, raw: r.raw,
                                     light: (r.polished != nil && r.hasLight) || r.fellBack ? r.text : nil,
-                                    typed: typed, currentVersion: "", field: field, location: location)
+                                    typed: typed, currentVersion: "", field: field, location: location,
+                                    keepFinalPunct: keepFinalPunct)
         lp.structured = r.structured
         lp.structuredTried = style.structures && (r.structured != nil || r.structureReason != nil)
         lp.currentVersion = lp.version(original) ?? typed
@@ -366,6 +372,11 @@ extension Dictation {
                    r["fell_back"] as? Bool != true, let t = r["text"] as? String, !t.isEmpty { out = t; fellBack = false }
             case .verbatim:
                 break
+            }
+            if !fellBack {
+                let drop = Dictation.dropFinalPunct && !lp.keepFinalPunct
+                out = DictationStyleVariant.apply(out, category: lp.category, structured: DictationStitch.listLines(out) >= 2,
+                                                  dropFinalPunct: drop).text
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.lastPaste === lp else { return }

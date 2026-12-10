@@ -57,6 +57,8 @@ describe('settings search', () => {
     expect(results('voice', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('cards.voice_end_on_pause');
     expect(results('secondary', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('dictation.secondary_key');
     expect(results('双快捷键', 'zh-Hans').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('dictation.secondary_key');
+    expect(results('punctuation', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('dictation.drop_final_punct');
+    expect(results('句号', 'zh-Hans').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('dictation.drop_final_punct');
   });
   it('Restore Defaults only by its own words', () => {
     expect(results('restore', 'en').flatMap((g) => g.hits.map((h) => h.entry.id))).toContain('shortcuts.restore');

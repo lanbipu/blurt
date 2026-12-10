@@ -58,7 +58,7 @@ public struct DictationStyleRecord: Hashable {
     /// ordered list markers the old rule-based renderer found (entries before the model-first styles; 0 now)
     public var markers: Int
     public var rendered: Bool
-    /// the category variant's changes (final_stop, blank_lines, one_line)
+    /// the category variant's changes (final_punct, blank_lines, one_line)
     public var variant: [String]
     public var reformats: [DictationReformatRecord] = []
 

@@ -32,6 +32,12 @@ public enum DictationFit {
     static func isCJK(_ c: Character) -> Bool { c.unicodeScalars.first.map(DictationStitch.isCJK) ?? false }
     static func isLatinWordChar(_ c: Character) -> Bool { DictationStitch.isWordChar(c) }
 
+    /// True when non-whitespace text continues on the same line after the cursor; final punctuation is then left to
+    /// `DictationFit` so tail overlaps (「的。」 before 「的。」) and between-sentence punctuation stay intact.
+    public static func hasTextAfterCursor(_ after: String) -> Bool {
+        after.prefix { $0 != "\n" }.contains { !$0.isWhitespace }
+    }
+
     /// The cursor is at the end of a list item ("3. 更新文档▮", nothing after it on the line): what comes next is a new
     /// paragraph, not more of that item (a take right after a structured one used to run on into its last line).
     public static func endsInListItem(before: String, after: String) -> Bool {

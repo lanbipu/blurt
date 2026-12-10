@@ -471,7 +471,7 @@
 "dictation.style.keys" = "While talking, double-tap ⇧ for Structured. Press %@ to change the last dictation’s style.";
 "dictation.style.keys.no_hotkey" = "While talking, double-tap ⇧ for Structured.";
 "dictation.style.cat.chat" = "Chat";
-"dictation.style.cat.chat.detail" = "Keeps a casual tone, with no period after a single sentence";
+"dictation.style.cat.chat.detail" = "Keeps a casual tone";
 "dictation.style.cat.code" = "Code and terminals";
 "dictation.style.cat.code.detail" = "No line breaks";
 "dictation.style.cat.mail" = "Mail";
@@ -487,6 +487,8 @@
 "dictation.style.suggest" = "Suggest a list when you dictate several points";
 "dictation.style.learn_toggle" = "Keep Structured and Translate settings for each app";
 "dictation.style.learn_toggle.detail" = "Once turned on in an app, they stay on there until you turn them off";
+"dictation.style.drop_final_punct" = "Remove ending punctuation for short dictations";
+"dictation.style.drop_final_punct.detail" = "Multiple sentences and longer dictations keep their punctuation.";
 "dictation.style.verbatim.detail" = "Types the recognized text without polish.";
 "dictation.history.style" = "Style: %@";
 "dictation.history.style.reformatted" = "style changed %ld×";

@@ -395,7 +395,7 @@ fn retried(old: &Value, heard: &Value) -> Value {
     let mut e = as_stored(old.clone());
     if let (Some(o), Some(h)) = (e.as_object_mut(), heard.as_object()) {
         o.remove("corrected"); // a correction of the text that was there before
-        for stale in ["terms_applied", "repaired", "unspoken", "structure_ms", "cloud", "polish_path", "cloud_error"] {
+        for stale in ["terms_applied", "repaired", "unspoken", "structure_ms", "cloud", "polish_path", "cloud_error", "style_variant"] {
             o.remove(stale);
         }
         for (k, v) in h {
@@ -436,12 +436,21 @@ fn retry(app: &AppHandle, id: &str) -> R<Value> {
     }
     let asr_ms = t0.elapsed().as_millis() as u64;
     let structured = old["style"].as_str() == Some("structured");
-    let p = super::engine::polish_text(&runner, &raw, old["app"].as_str().map(String::from), structured, false);
+    let app_exe = old["app"].as_str();
+    let p = super::engine::polish_text(&runner, &raw, app_exe.map(String::from), structured, false);
+    let drop_on = settings::read_config()
+        .pointer("/record/dictation/drop_final_punct")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let (text, style_variant) = super::style::apply_variant(&p.text, super::apps::category(app_exe), p.list, drop_on);
     let mut heard = json!({
-        "raw": raw, "text": p.text, "polished": p.polished, "model": p.model, "fell_back": p.fell_back,
+        "raw": raw, "text": text, "polished": p.polished, "model": p.model, "fell_back": p.fell_back,
         "reason": p.reason, "asr_ms": asr_ms, "polish_ms": p.ms, "polish_path": p.polish_path,
         "cloud_error": p.cloud_error,
     });
+    if !style_variant.is_empty() {
+        heard["style_variant"] = json!(style_variant);
+    }
     if !p.terms_applied.is_empty() {
         heard["terms_applied"] = json!(p.terms_applied);
     }

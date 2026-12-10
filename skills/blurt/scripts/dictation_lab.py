@@ -558,7 +558,8 @@ def parse_spec(spec: str | dict | None) -> dict:
            "cloud": _cloud_configured() and bool(os.environ.get("BLURT_POLISH_API_KEY")),
            # cloud polish gets macOS's transcript of the same audio as "Also heard" (the app: wherever macOS's
            # recogniser runs, docs/design/dictation.md §Second transcript); second=off replays it without
-           "second": True, "hedge": None, "hedge_after": None}
+           "second": True, "hedge": None, "hedge_after": None,
+           "drop_final_punct": s.get("drop_final_punct", True) is not False}
     onoff = lambda v: v if isinstance(v, bool) else str(v).lower() in ("on", "1", "true", "yes")  # noqa: E731
     for k, v in raw.items():
         if k in ("asr", "asr_model"):
@@ -570,7 +571,7 @@ def parse_spec(spec: str | dict | None) -> dict:
                 cfg["polish"], cfg["polish_model"] = True, v
         elif k == "polish_model":
             cfg["polish_model"] = v or None
-        elif k in ("vocab", "context", "rehear", "cloud"):
+        elif k in ("vocab", "context", "rehear", "cloud", "drop_final_punct"):
             cfg[k] = onoff(v)
         elif k == "hedge":
             cfg["hedge"] = None if str(v).strip().lower() in ("", "default", "none") else onoff(v)
@@ -646,6 +647,8 @@ def config_key(cfg: dict) -> str:
         parts.append(f"hedge={'on' if cfg['hedge'] else 'off'}")
     if cfg.get("hedge_after") is not None:
         parts.append(f"hedge_after={cfg['hedge_after']:g}")
+    if cfg.get("drop_final_punct") is False:
+        parts.append("drop_final_punct=off")
     return ",".join(parts)
 
 
@@ -1262,7 +1265,8 @@ def run_case(c: dict, cfg: dict, backend, wav: Path | None = None) -> dict:
     else:
         light_text = out.get("light") or out["text"]
         s_text = structured.get("text") if structured and not structured.get("fell_back") else None
-        st = styles.apply_style(light_text if s_text is not None else out["text"], style, cat, s_text)
+        st = styles.apply_style(light_text if s_text is not None else out["text"], style, cat, s_text,
+                                drop_final_punct=cfg.get("drop_final_punct", True))
         out.update(text=st["text"], style={"style": style, "category": cat, "rendered": st["rendered"], "variant": st["variant"]})
     if cloud_timings:
         out["cloud"] = cloud_timings[0] if len(cloud_timings) == 1 else cloud_timings

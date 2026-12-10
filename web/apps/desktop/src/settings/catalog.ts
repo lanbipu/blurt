@@ -193,6 +193,7 @@ export const ENTRIES: Entry[] = (() => {
     row('dictation.suggest_lists', 'dictation.text', 'dictation.style.suggest'),
     row('dictation.learn_styles', 'dictation.text', 'dictation.style.learn_toggle', { detail: 'dictation.style.learn_toggle.detail' }),
     row('dictation.polish_timeout', 'dictation.text', 'dictation.polish.timeout'),
+    row('dictation.drop_final_punct', 'dictation.text', 'dictation.style.drop_final_punct', { detail: 'dictation.style.drop_final_punct.detail' }),
     row('dictation.word_list', 'dictation.text', 'dictation.vocab.summary.title', { detail: 'dictation.vocab.summary.detail' }),
     row('dictation.context', 'dictation.text', 'dictation.vocab.context', { detail: 'dictation.vocab.context.detail' }),
     row('dictation.learn', 'dictation.text', 'dictation.vocab.learn', { detail: 'dictation.vocab.learn.detail' }),

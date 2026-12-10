@@ -119,21 +119,41 @@ final class DictationStyleTests: XCTestCase {
         XCTAssertFalse(DictationStyle.verbatim.polishes)
     }
 
-    // MARK: the category variants of light
+    // MARK: the category variants of light and short-dictation final punctuation removal
 
-    func testChatDropsTheFullStopOfOneSentence() {
-        XCTAssertEqual(DictationStyleVariant.apply("好的，那我们晚上七点见吧。", category: .chat, structured: false).text, "好的，那我们晚上七点见吧")
-        XCTAssertEqual(DictationStyleVariant.apply("OK, see you at seven.", category: .chat, structured: false).text, "OK, see you at seven")
-        // two sentences, a question, an ellipsis, a decimal: as they were
-        XCTAssertEqual(DictationStyleVariant.apply("好的。晚上见。", category: .chat, structured: false).text, "好的。晚上见。")
-        XCTAssertEqual(DictationStyleVariant.apply("你来吗？", category: .chat, structured: false).text, "你来吗？")
+    func testShortDictationsDropFinalPunctAcrossAllCategories() {
+        for cat in DictationAppCategory.allCases {
+            XCTAssertEqual(DictationStyleVariant.apply("好的，那我们晚上七点见吧。", category: cat, structured: false).text, "好的，那我们晚上七点见吧", cat.rawValue)
+            XCTAssertEqual(DictationStyleVariant.apply("OK, see you at seven.", category: cat, structured: false).text, "OK, see you at seven", cat.rawValue)
+            XCTAssertEqual(DictationStyleVariant.apply("OK。好的。", category: cat, structured: false).text, "OK。好的", cat.rawValue)
+            XCTAssertEqual(DictationStyleVariant.apply("你来吗？", category: cat, structured: false).text, "你来吗", cat.rawValue)
+            XCTAssertEqual(DictationStyleVariant.apply("执行这个任务！", category: cat, structured: false).text, "执行这个任务", cat.rawValue)
+            XCTAssertEqual(DictationStyleVariant.apply("好的。", category: cat, structured: false).changes, ["final_punct"], cat.rawValue)
+            // setting off (or text continues after cursor): keeps punctuation in every category, chat included
+            XCTAssertEqual(DictationStyleVariant.apply("好的。", category: cat, structured: false, dropFinalPunct: false).text, "好的。", cat.rawValue)
+            XCTAssertEqual(DictationStyleVariant.apply("好的。", category: cat, structured: false, dropFinalPunct: false).changes, [], cat.rawValue)
+        }
+        // long passages, ellipses, initialisms, multi-line: keep punctuation
         XCTAssertEqual(DictationStyleVariant.apply("Well...", category: .chat, structured: false).text, "Well...")
-        XCTAssertEqual(DictationStyleVariant.apply("It costs 3.5 dollars.", category: .chat, structured: false).text, "It costs 3.5 dollars")
+        XCTAssertEqual(DictationStyleVariant.apply("Meet at 9 a.m.", category: .mail, structured: false).text, "Meet at 9 a.m.")
         XCTAssertEqual(DictationStyleVariant.apply("第一段。\n\n第二段。", category: .chat, structured: false).text, "第一段。\n第二段。")
-        XCTAssertEqual(DictationStyleVariant.apply("好的。", category: .chat, structured: false).changes, ["final_stop"])
-        // other apps keep it
-        XCTAssertEqual(DictationStyleVariant.apply("好的。", category: .notes, structured: false).text, "好的。")
-        XCTAssertEqual(DictationStyleVariant.apply("好的。", category: .mail, structured: false).text, "好的。")
+        XCTAssertEqual(DictationStyleVariant.apply("第一段。\n\n第二段。", category: .chat, structured: false).changes, ["blank_lines"])
+        XCTAssertEqual(DictationStyleVariant.apply("今天先把接口调通。明天我们再一起联调前端页面。", category: .other, structured: false).text,
+                       "今天先把接口调通。明天我们再一起联调前端页面。")
+    }
+
+    func testSharedFinalPunctFixture() throws {
+        var u = URL(fileURLWithPath: #filePath)
+        for _ in 0..<7 { u.deleteLastPathComponent() }
+        let rows = try String(contentsOf: u.appendingPathComponent("tests/fixtures/dictation_final_punct.jsonl"), encoding: .utf8)
+            .split(separator: "\n").compactMap { try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        XCTAssertGreaterThanOrEqual(rows.count, 40)
+        for r in rows {
+            let input = r["input"] as! String
+            let want = r["want"] as! String
+            let got = DictationStyleVariant.dropFinalPunct(input) ?? input
+            XCTAssertEqual(got, want, "input=\(input)")
+        }
     }
 
     func testCodeGetsOneLine() {
@@ -142,7 +162,9 @@ final class DictationStyleTests: XCTestCase {
         XCTAssertEqual(DictationStyleVariant.apply("先跑 tests\nthen push", category: .code, structured: false).text, "先跑 tests then push")
         // a list the user asked for keeps its lines
         XCTAssertEqual(DictationStyleVariant.apply("1. A\n2. B", category: .code, structured: true).text, "1. A\n2. B")
-        XCTAssertEqual(DictationStyleVariant.apply("One line.", category: .code, structured: false).changes, [])
+        XCTAssertEqual(DictationStyleVariant.apply("One line.", category: .code, structured: false).text, "One line")
+        XCTAssertEqual(DictationStyleVariant.apply("One line.", category: .code, structured: false).changes, ["final_punct"])
+        XCTAssertEqual(DictationStyleVariant.apply("One line.", category: .code, structured: false, dropFinalPunct: false).changes, [])
     }
 
     // MARK: instructions to an AI agent are content, never a command (no spoken triggers: dictation-styles.md §3.6)
@@ -151,8 +173,8 @@ final class DictationStyleTests: XCTestCase {
         for t in ["帮我列个清单，把这周要做的事情整理一下。", "列个清单：买牛奶，取快递。", "写成邮件发给小王。",
                   "Make a list of the files that changed.", "分点说一下这个方案的优缺点。"] {
             XCTAssertEqual(DictationStyle.light.pick(light: t, structured: nil).text, t)
-            XCTAssertEqual(DictationStyleVariant.apply(t, category: .notes, structured: false).text, t)
-            XCTAssertEqual(DictationStyleVariant.apply(t, category: .code, structured: false).text, t)
+            XCTAssertEqual(DictationStyleVariant.apply(t, category: .notes, structured: false, dropFinalPunct: false).text, t)
+            XCTAssertEqual(DictationStyleVariant.apply(t, category: .code, structured: false, dropFinalPunct: false).text, t)
         }
     }
 

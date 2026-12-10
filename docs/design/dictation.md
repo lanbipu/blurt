@@ -1750,12 +1750,19 @@ polish above — stays the default everywhere and never restructures. Which styl
   ids, then whole parts of the id — never substrings, so 1Password isn't Word): chat (WeChat, QQ, Slack, Telegram,
   Messages, Discord, Feishu / Lark, DingTalk, WhatsApp, Teams…), code (Terminal, iTerm2, Warp, Ghostty, VS Code,
   Cursor, Xcode, JetBrains, Zed…), mail, notes (Notes, Obsidian, Notion, Bear, Pages, Word…), other.
-- **Variants of light** (`DictationStyleVariant`, before the fit): chat — polish's request carries `variant: "chat"`,
-  and the last message says "a chat message: keep its tone words and sentence-final particles" (after the cached
-  prefix, which is the same for every variant; the v0.8 particle list in the repair is gone) — and the closing 。 / .
-  of a one-sentence message goes (not ？！, an ellipsis or a decimal), blank lines become single ones; code and
-  terminals get one line (a multi-line paste collapses into "[Pasted N lines]" in Claude Code), unless a list was
-  typed; mail and notes as light. Layout only.
+- **Variants of light & short-dictation final punctuation** (`DictationStyleVariant`, before the fit): chat — polish's
+  request carries `variant: "chat"`, and the last message says "a chat message: keep its tone words and sentence-final
+  particles" (after the cached prefix, which is the same for every variant; the v0.8 particle list in the repair is
+  gone), and blank lines become single ones; code and terminals get one line (a multi-line paste collapses into
+  "[Pasted N lines]" in Claude Code), unless a list was typed; mail and notes as light. Across **every app and style**
+  (`record.dictation.drop_final_punct`, default on; `DictationStyleVariant.dropFinalPunct`, shared fixture
+  `tests/fixtures/dictation_final_punct.jsonl`), a short dictation drops its trailing sentence-ending punctuation
+  (`。 . ！ ! ？ ?`): 1 sentence ≤ 50 content units (`DictationStitch.contentUnits`: CJK = 1, non-CJK unit = 2), or 2
+  very short sentences ≤ 16 content units (e.g., 「OK。好的。」, 「好的。执行这个任务。」). Longer single sentences,
+  longer 2-sentence takes, ≥ 3 sentences, multi-line / structured list output, ellipses (`...` / `……` / `。。`),
+  initialisms (`e.g.`, `U.S.`, `a.m.`), and insertions where text continues on the same line after the cursor
+  (`DictationFit.hasTextAfterCursor`) keep their ending punctuation (leaving mid-sentence cursor fitting and tail
+  overlaps intact). Layout and mechanical punctuation only.
 - **The structuring pass** (`polish.py` `Engine.structure`, `SYSTEM_STRUCTURE` + 9 examples, its own cached prefix):
   1. resolve self-corrections (§Self-corrections); 2. lists only when the speaker really enumerates — counts off points
   or steps, or announces several items and names them — with the counting words (第一, 首先, first …) becoming the
@@ -1931,7 +1938,7 @@ whole take), **(b)** kept as a mechanical safety net that doesn't interpret mean
 | Unspoken-terms guard (`polish.unspoken_terms`, `dictation_vocab.span_sounds_like`) | reverts vocabulary/app/window-title names introduced in polish when neither `raw` (phonetically or via `sounds_like`) nor `second` contains them | **(b)**: alignment + phonetic similarity |
 | Organize content-retention guard (`polish.kept_content`) | checks numeric value parity, vocab/Latin retention (with `_WRITTEN_NOTATION` symbol bijection), non-numeral CJK bigram recall ≥ 0.55, and unit length ratio 0.65–1.15; falls back to Structured on failure | **(b)**: mechanical coverage only, no filler word lists |
 | TUI chrome sanitizer (`DictationContextSanitizer.clean`, `dictation_vocab.sanitize_context`) | strips ANSI escapes, box-drawing, Braille spinners, block elements and control chars from cursor/title/app context before prompting | **(b)**: Unicode range / escape stripping |
-| CJK–Latin spacing, no space between two CJK characters, overlap trim at the cursor (`DictationFit`), echo strip (`strip_echo`), hard-cut overlap (`dropOverlap`), commit split at marks, `keepCase`, list-line counting, spelled-letter span alignment (`_join_spelled`) | layout and alignment (`_join_spelled` merges ≥ 2 single-letter space-separated runs only when the joined lower-case word appears on the opposite side, keeping separate letters like `A B → A、B` untouched) | **(b)** |
+| CJK–Latin spacing, no space between two CJK characters, overlap trim at the cursor (`DictationFit`), echo strip (`strip_echo`), hard-cut overlap (`dropOverlap`), commit split at marks, `keepCase`, list-line counting, spelled-letter span alignment (`_join_spelled`), short-dictation trailing punctuation (`DictationStyleVariant.dropFinalPunct`, `style.rs`, `dictation_styles.py`) | layout, alignment and mechanical sentence/unit counting (no word lists; skips ellipses, initialisms and mid-line cursor insertions) | **(b)** |
 | Learning from the user's fixes (`DictationLearn.fixes`, `dictation_vocab.fixes`: function-word list, pinyin / consonant similarity) | which edits become vocabulary | kept for now: not on the typed text's path (it only suggests words, the user confirms); a candidate for the same treatment |
 | Eval-only lists (`polish.py score`'s `_EVAL_FILLERS`, the lab scorer's) | measuring | kept: measurement, not the pipeline |
 
@@ -2793,6 +2800,7 @@ never touched.
 | `lab_keep_next` | unset: the Dictation Lab's "keep the audio of my next dictations" — keep the audio of this many more (§Lab) |
 | `lab_mic` | unset (the default input): the Dictation Lab's microphone, by device name |
 | `styles` | unset = light everywhere (§Styles). `{"chat"\|"code"\|"mail"\|"notes"\|"other"\|"default": STYLE, "apps": {BUNDLE: STYLE}, "learned": [BUNDLE]}`, STYLE = `verbatim` \| `light` \| `structured` \| `auto`; written as one dictionary (bundle ids have dots) |
+| `drop_final_punct` | `true`: remove trailing `。 . ！ ! ？ ?` on short dictations (1 sentence ≤ 50 content units, or 2 short sentences ≤ 16 units) in every app and style; longer / multi-sentence / multi-line takes and mid-line cursor insertions keep theirs |
 | `suggest_lists` | `true`: after a light take that may hold a list (24 CJK characters or 12 Latin words), the structuring pass runs in the background (after the paste); when the model made it a list, the island offers *Make a List* |
 | `learn_styles` | `true`: suggest an app's style from the user's switches (asks once; never switches by itself) |
 | `style_asked` | the suggestions already asked (`BUNDLE\|STYLE`), whatever the answer |

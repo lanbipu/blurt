@@ -74,18 +74,23 @@ pub fn nothing_to_polish(text: &str) -> bool {
     units(text).len() < POLISH_MIN_UNITS
 }
 
+/// Language-balanced content length: each CJK character counts as 1, each non-CJK unit (Latin word or digit) as 2.
+pub fn content_units(text: &str) -> usize {
+    let us = units(text);
+    let cjk = us
+        .iter()
+        .filter(|u| u.value.chars().next().is_some_and(is_cjk))
+        .count();
+    cjk + 2 * (us.len() - cjk)
+}
+
 /// Long enough to hold a list worth suggesting (the ≡ chip's structuring pass after the paste): 24 Chinese characters,
 /// or 12 Latin words — a word carries about what two characters do. Counting both alike, a 22-word English list of
 /// three points never got the chip Chinese got for the same three points (v0.9 dogfood).
 pub const LIST_MIN_CONTENT: usize = 24;
 
 pub fn may_hold_list(text: &str) -> bool {
-    let us = units(text);
-    let cjk = us
-        .iter()
-        .filter(|u| u.value.chars().next().is_some_and(is_cjk))
-        .count();
-    cjk + 2 * (us.len() - cjk) >= LIST_MIN_CONTENT
+    content_units(text) >= LIST_MIN_CONTENT
 }
 
 /// Each CJK character, each Latin word, each digit — with its range.

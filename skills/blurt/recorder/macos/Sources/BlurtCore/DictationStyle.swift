@@ -9,7 +9,9 @@
 //   auto         light, and the structured text only when the model made it a list. Ships off
 //
 // The app's category (chat / code / mail / notes) shapes light a little (DictationStyleVariant): chat keeps
-// sentence-final particles and drops the full stop of a one-sentence message, code and terminals get one line.
+// sentence-final particles and collapses blank lines, code and terminals get one line. Short dictations in any app
+// also drop their final punctuation (`record.dictation.drop_final_punct`, default on), while longer / multi-sentence
+// passages keep it.
 // Which style a take gets (DictationStyleRouter): explicit this take (⇧, the island) > the app's own setting >
 // its category's > the global default (light). No spoken commands: "make a list" / 「列个清单」 is content (people
 // dictate instructions to AI agents), never a switch. Config record.dictation.styles:
@@ -181,18 +183,23 @@ public enum DictationStyleRouter {
     }
 }
 
-/// Category variants of light (§3.1), after polish and the stitch guard, before the fit at the cursor. Layout only
-/// (marks and line breaks); chat's tone words are the model's to keep — polish's request says it is a chat message.
+/// Category variants of light (§3.1) and short-dictation final punctuation removal, after polish and the stitch guard,
+/// before the fit at the cursor. Layout and mechanical punctuation only; chat's tone words are the model's to keep.
 public enum DictationStyleVariant {
-    /// → the text for this category, and what changed ("final_stop", "blank_lines", "one_line").
-    public static func apply(_ text: String, category: DictationAppCategory, structured: Bool) -> (text: String, changes: [String]) {
+    /// Maximum weighted content units (CJK = 1, non-CJK unit = 2) for stripping ending punctuation on 1 sentence / 2 sentences.
+    public static let singleSentenceMaxContent = 50
+    public static let twoSentenceMaxContent = 16
+
+    /// → the text for this category, and what changed ("final_punct", "blank_lines", "one_line").
+    public static func apply(_ text: String, category: DictationAppCategory, structured: Bool,
+                             dropFinalPunct: Bool = true) -> (text: String, changes: [String]) {
         var t = text
         var changes: [String] = []
+        let hadNewline = t.contains("\n")
         switch category {
         case .chat:
             let squeezed = t.replacingOccurrences(of: #"\n[ \t]*\n[\n \t]*"#, with: "\n", options: .regularExpression)
             if squeezed != t { t = squeezed; changes.append("blank_lines") }
-            if !structured, let s = dropFinalStop(t) { t = s; changes.append("final_stop") }
         case .code:
             if !structured, t.contains("\n") {
                 t = oneLine(t)
@@ -200,25 +207,63 @@ public enum DictationStyleVariant {
             }
         default: break
         }
+        if dropFinalPunct, !structured, !hadNewline, let s = Self.dropFinalPunct(t) {
+            t = s
+            changes.append("final_punct")
+        }
         return (t, changes)
     }
 
-    /// A one-sentence message without its closing 。 / . (questions and exclamations keep theirs). nil: nothing to do.
-    public static func dropFinalStop(_ text: String) -> String? {
+    /// Drop trailing sentence-ending punctuation (。 . ！ ! ？ ?) on short dictations: 1 sentence up to
+    /// `singleSentenceMaxContent` units, or 2 very short sentences up to `twoSentenceMaxContent` units (e.g. "OK。好的。").
+    /// Longer passages, ≥ 3 sentences, multi-line text, ellipses (... / …… / 。。), and initialisms (e.g., U.S., a.m.)
+    /// keep their ending punctuation. nil: nothing to change.
+    public static func dropFinalPunct(_ text: String) -> String? {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let last = t.last, last == "。" || last == "." else { return nil }
-        if t.hasSuffix("...") || t.hasSuffix("。。") { return nil }
-        let body = t.dropLast()
-        // another sentence end inside (not a decimal point or an abbreviation's dot between letters)
-        let inner = body.enumerated().contains { i, c in
-            if "。！？!?\n".contains(c) { return true }
-            if c == "." {
-                let next = body.index(body.startIndex, offsetBy: i + 1, limitedBy: body.endIndex)
-                return next.map { $0 < body.endIndex && body[$0] == " " } ?? false
-            }
-            return false
+        guard !t.isEmpty, !t.contains("\n"), let last = t.last, "。.！!？?".contains(last) else { return nil }
+        if t.hasSuffix("..") || t.hasSuffix("。。") { return nil }
+        let chars = Array(t)
+        // Initialism / abbreviation ending in ".<letter>." (e.g. "e.g.", "U.S.", "a.m."): keep its period.
+        if last == ".", chars.count >= 3, chars[chars.count - 2].isASCII, chars[chars.count - 2].isLetter,
+           chars[chars.count - 3] == "." {
+            return nil
         }
-        return inner ? nil : String(body)
+        var end = chars.count
+        if last == "。" || last == "." {
+            end -= 1
+        } else {
+            while end > 0, "！!？?".contains(chars[end - 1]) { end -= 1 }
+        }
+        let body = String(chars[..<end]).trimmingCharacters(in: .whitespaces)
+        guard !body.isEmpty, !DictationStitch.units(body).isEmpty else { return nil }
+        // Count inner sentence boundaries mechanically (ignoring decimals, filenames, ellipses, and initialisms).
+        let cs = Array(body)
+        var innerEnds = 0
+        var i = 0
+        while i < cs.count {
+            let c = cs[i]
+            if "。！!？?".contains(c) {
+                innerEnds += 1
+                while i < cs.count, "。！!？?.".contains(cs[i]) { i += 1 }
+            } else if c == "." {
+                if i + 1 < cs.count, cs[i + 1] == "." {
+                    while i < cs.count, cs[i] == "." { i += 1 }
+                } else {
+                    let isInit = i >= 2 && cs[i - 1].isASCII && cs[i - 1].isLetter && cs[i - 2] == "."
+                    let followedByBreak = i + 1 < cs.count
+                        && (cs[i + 1] == " " || (cs[i + 1].unicodeScalars.first.map(DictationStitch.isCJK) ?? false))
+                    if !isInit && followedByBreak { innerEnds += 1 }
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+        }
+        let sentences = innerEnds + 1
+        let content = DictationStitch.contentUnits(body)
+        if sentences == 1 && content <= singleSentenceMaxContent { return body }
+        if sentences == 2 && content <= twoSentenceMaxContent { return body }
+        return nil
     }
 
     /// Line breaks out (terminals, editors, Claude Code: a multi-line paste collapses into "[Pasted N lines]"): a

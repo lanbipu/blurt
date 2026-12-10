@@ -12,6 +12,7 @@ pub mod prefs;
 pub mod rehear;
 pub mod segmenter;
 pub mod stitch;
+pub mod style;
 pub mod style_learn;
 pub mod trigger;
 pub mod voice_rules;

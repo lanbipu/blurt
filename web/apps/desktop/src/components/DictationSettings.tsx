@@ -310,6 +310,8 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
               <p className="st-inset-foot">{reformatKey ? S('dictation.style.keys', reformatKey) : S('dictation.style.keys.no_hotkey')}</p>
             </div>
           )}
+          <Toggle id="dictation.drop_final_punct" on={d.drop_final_punct !== false}
+            set={(v) => set({ drop_final_punct: v ? undefined : false })} />
         </div>
         <Row id="dictation.word_list" detail={words ? (
           <>

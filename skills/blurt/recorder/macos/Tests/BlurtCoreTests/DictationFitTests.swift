@@ -109,6 +109,16 @@ final class DictationFitTests: XCTestCase {
         _ = DictationFit.fit("😀😀", before: String(repeating: "😀", count: 300), after: "")
     }
 
+    func testHasTextAfterCursor() {
+        XCTAssertFalse(DictationFit.hasTextAfterCursor(""))
+        XCTAssertFalse(DictationFit.hasTextAfterCursor("   \t"))
+        XCTAssertFalse(DictationFit.hasTextAfterCursor("\n下一行"))
+        XCTAssertFalse(DictationFit.hasTextAfterCursor("  \n下一行"))
+        XCTAssertTrue(DictationFit.hasTextAfterCursor("的。"))
+        XCTAssertTrue(DictationFit.hasTextAfterCursor(" The rest can wait."))
+        XCTAssertTrue(DictationFit.hasTextAfterCursor("第三句。\n"))
+    }
+
     func testATakeAfterAListItemStartsItsOwnParagraph() {
         // a take dictated right after a structured one (the next take while the last was typed) ran into item 3
         XCTAssertTrue(DictationFit.endsInListItem(before: "这次要做三件事：\n1. 修好登录\n2. 改价格页\n3. 更新文档", after: ""))

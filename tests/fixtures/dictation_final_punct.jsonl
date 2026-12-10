@@ -1,0 +1,51 @@
+{"input": "好的。", "want": "好的"}
+{"input": "OK。", "want": "OK"}
+{"input": "OK.", "want": "OK"}
+{"input": "OK，好的。", "want": "OK，好的"}
+{"input": "执行这个任务。", "want": "执行这个任务"}
+{"input": "执行这个任务！", "want": "执行这个任务"}
+{"input": "你来吗？", "want": "你来吗"}
+{"input": "Are you coming?", "want": "Are you coming"}
+{"input": "Great job!", "want": "Great job"}
+{"input": "真的吗？！", "want": "真的吗"}
+{"input": "Really?!", "want": "Really"}
+{"input": "好的，那我们晚上七点见吧。", "want": "好的，那我们晚上七点见吧"}
+{"input": "OK, see you at seven.", "want": "OK, see you at seven"}
+{"input": "It costs 3.5 dollars.", "want": "It costs 3.5 dollars"}
+{"input": "Check agents.md.", "want": "Check agents.md"}
+{"input": "Use 192.168.1.1.", "want": "Use 192.168.1.1"}
+{"input": "Use e.g. Python.", "want": "Use e.g. Python"}
+{"input": "嗯...好的。", "want": "嗯...好的"}
+{"input": "（见附件）。", "want": "（见附件）"}
+{"input": "OK。好的。", "want": "OK。好的"}
+{"input": "好的。执行这个任务。", "want": "好的。执行这个任务"}
+{"input": "OK. Got it.", "want": "OK. Got it"}
+{"input": "OK.好的。", "want": "OK.好的"}
+{"input": "Sure. Run the tests.", "want": "Sure. Run the tests"}
+{"input": "好的，没问题。就按这个方案执行。", "want": "好的，没问题。就按这个方案执行"}
+{"input": "收到！马上处理！", "want": "收到！马上处理"}
+{"input": "今天先把接口调通。明天我们再一起联调前端页面。", "want": "今天先把接口调通。明天我们再一起联调前端页面。"}
+{"input": "First check the logs. Then fix the bug and run all tests.", "want": "First check the logs. Then fix the bug and run all tests."}
+{"input": "好。行。没问题。", "want": "好。行。没问题。"}
+{"input": "第一句。第二句。第三句。第四句。第五句。", "want": "第一句。第二句。第三句。第四句。第五句。"}
+{"input": "One. Two. Three. Four. Five.", "want": "One. Two. Three. Four. Five."}
+{"input": "我觉得这个方案整体上没有问题，但是还有几个细节需要再确认一下，首先是数据库迁移的兼容性，另外前端状态管理也得同步改掉，还有测试环境配置别忘了更新，这些都搞定了明天一起过一遍。", "want": "我觉得这个方案整体上没有问题，但是还有几个细节需要再确认一下，首先是数据库迁移的兼容性，另外前端状态管理也得同步改掉，还有测试环境配置别忘了更新，这些都搞定了明天一起过一遍。"}
+{"input": "Please review every modified file in the repository carefully, make sure all edge cases are covered by unit tests, update the design documentation to match the implementation, and then run the full continuous integration test suite before pushing.", "want": "Please review every modified file in the repository carefully, make sure all edge cases are covered by unit tests, update the design documentation to match the implementation, and then run the full continuous integration test suite before pushing."}
+{"input": "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十。", "want": "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十"}
+{"input": "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一。", "want": "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一。"}
+{"input": "第一段。\n第二段。", "want": "第一段。\n第二段。"}
+{"input": "1. 跑测试。\n2. 提交。", "want": "1. 跑测试。\n2. 提交。"}
+{"input": "Well...", "want": "Well..."}
+{"input": "好吧……", "want": "好吧……"}
+{"input": "好吧。。", "want": "好吧。。"}
+{"input": "Wait..", "want": "Wait.."}
+{"input": "Meet at 9 a.m.", "want": "Meet at 9 a.m."}
+{"input": "Lives in the U.S.", "want": "Lives in the U.S."}
+{"input": "For example, e.g.", "want": "For example, e.g."}
+{"input": "他说“好的。”", "want": "他说“好的。”"}
+{"input": "。", "want": "。"}
+{"input": "?", "want": "?"}
+{"input": "?!", "want": "?!"}
+{"input": "", "want": ""}
+{"input": "执行这个任务", "want": "执行这个任务"}
+{"input": "OK", "want": "OK"}

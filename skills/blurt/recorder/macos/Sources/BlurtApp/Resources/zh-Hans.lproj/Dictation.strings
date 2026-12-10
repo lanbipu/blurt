@@ -471,7 +471,7 @@
 "dictation.style.keys" = "说话时双击 ⇧ 切换为结构化。按 %@ 更改上一条听写的风格。";
 "dictation.style.keys.no_hotkey" = "说话时双击 ⇧ 切换为结构化。";
 "dictation.style.cat.chat" = "聊天";
-"dictation.style.cat.chat.detail" = "保留“吧、呢、啊”等语气词，只有一句话时不加句号";
+"dictation.style.cat.chat.detail" = "保留“吧、呢、啊”等语气词";
 "dictation.style.cat.code" = "代码和终端";
 "dictation.style.cat.code.detail" = "不换行";
 "dictation.style.cat.mail" = "邮件";
@@ -487,6 +487,8 @@
 "dictation.style.suggest" = "说到多个要点时，建议整理成列表";
 "dictation.style.learn_toggle" = "为每个 App 保留结构化和翻译设置";
 "dictation.style.learn_toggle.detail" = "在 App 中开启后会一直有效，直到你将其关闭";
+"dictation.style.drop_final_punct" = "听写内容较短时，去掉句末标点";
+"dictation.style.drop_final_punct.detail" = "多句或长段仍保留标点。";
 "dictation.style.verbatim.detail" = "直接输入识别出的原文，不润色。";
 "dictation.history.style" = "风格：%@";
 "dictation.history.style.reformatted" = "已更改风格 %ld 次";

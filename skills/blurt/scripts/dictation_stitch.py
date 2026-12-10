@@ -53,6 +53,13 @@ def units(text: str) -> list[str]:
     return out
 
 
+def content_units(text: str) -> int:
+    """Language-balanced content length: each CJK character counts as 1, each non-CJK unit (Latin word or digit) as 2."""
+    us = units(text)
+    cjk = sum(1 for u in us if u and _is_cjk(u[0]))
+    return cjk + 2 * (len(us) - cjk)
+
+
 def join(a: str, b: str) -> str:
     """A space only where two Latin words (or numbers) meet."""
     a, b = (a or "").strip(), (b or "").strip()

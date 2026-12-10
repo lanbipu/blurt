@@ -313,6 +313,8 @@ final class Dictation {
     static var suggestLists: Bool { settings["suggest_lists"] as? Bool ?? true }
     /// suggest an app's style from how the user switches there (never switches by itself)
     static var learnStyles: Bool { settings["learn_styles"] as? Bool ?? true }
+    /// remove ending punctuation on short dictations (record.dictation.drop_final_punct, default on)
+    static var dropFinalPunct: Bool { settings["drop_final_punct"] as? Bool ?? true }
 
     // MARK: modifier tap (structured / translate)
 

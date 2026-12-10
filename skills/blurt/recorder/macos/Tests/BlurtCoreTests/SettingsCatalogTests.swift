@@ -183,6 +183,8 @@ final class SettingsCatalogTests: XCTestCase {
             XCTAssertEqual(ids("countdown").first, "recording.countdown", lang)
             XCTAssertTrue(ids("markdown").contains("cards.drag_note_file"), lang)
             XCTAssertTrue(ids("live caption").contains("general.live_text"), lang)
+            XCTAssertTrue(ids("punctuation").contains("dictation.drop_final_punct"), lang)
+            XCTAssertTrue(ids("句号").contains("dictation.drop_final_punct"), lang)
         }
     }
 

@@ -359,6 +359,8 @@ public enum SettingsCatalog {
             row("dictation.stop_sound", "dictation.main", D("dictation.stop_sound")),
             row("dictation.default_style", "dictation.text", D("dictation.style.default")),
             row("dictation.by_app", "dictation.text", D("dictation.style.by_app"), detail: D("dictation.style.by_app.detail")),
+            row("dictation.drop_final_punct", "dictation.text", D("dictation.style.drop_final_punct"),
+                detail: D("dictation.style.drop_final_punct.detail")),
         ]
         for c in ["chat", "code", "mail", "notes", "other"] {
             e.append(row("dictation.cat.\(c)", "dictation.text", D("dictation.style.cat.\(c)"), detail: D("dictation.style.cat.\(c).detail"),

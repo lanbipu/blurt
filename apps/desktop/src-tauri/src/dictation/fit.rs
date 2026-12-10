@@ -42,6 +42,12 @@ impl Fit {
     }
 }
 
+/// True when non-whitespace text continues on the same line after the cursor; final punctuation is then left to
+/// `fit` so tail overlaps (「的。」 before 「的。」) and between-sentence punctuation stay intact.
+pub fn has_text_after_cursor(after: &str) -> bool {
+    after.chars().take_while(|&c| c != '\n').any(|c| !c.is_whitespace())
+}
+
 /// The cursor is at the end of a list item ("3. 更新文档▮", nothing after it on the line): what comes next is a new
 /// paragraph, not more of that item.
 pub fn ends_in_list_item(before: &str, after: &str) -> bool {
@@ -385,6 +391,17 @@ mod tests {
         assert_eq!(fit("就是从老家回来的。", &before, "的。").text, "从老家回来");
         let _ = fit("hello world", &"长".repeat(500), &"后".repeat(500));
         let _ = fit("😀😀", &"😀".repeat(300), ""); // glyph-ok: text data (an emoji in a field), not an icon
+    }
+
+    #[test]
+    fn has_text_after_cursor_detects_same_line_text() {
+        assert!(!has_text_after_cursor(""));
+        assert!(!has_text_after_cursor("   \t"));
+        assert!(!has_text_after_cursor("\n下一行"));
+        assert!(!has_text_after_cursor("  \n下一行"));
+        assert!(has_text_after_cursor("的。"));
+        assert!(has_text_after_cursor(" The rest can wait."));
+        assert!(has_text_after_cursor("第三句。\n"));
     }
 
     #[test]

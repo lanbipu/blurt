@@ -280,3 +280,9 @@ dogfood 的发现在 `promo/cases/dogfood-win-2026-11-02/dictation/`（修复前
 - **默认键改为右 Ctrl（`right_ctrl`，`VK_RCONTROL` / `0xA3`）**：右 Alt 在 Windows 上会与菜单栏焦点及原位翻译的按住 Alt 对比原文产生冲突。现默认键改为右 Ctrl，选项顺序为「右 Ctrl / Fn / 右 Alt / 任一 Alt」；仅当听写键为右 Alt 或任一 Alt 时才做菜单栏掩码（`AltAlone`、`DICTATION_KEY`）。
 - **听写中翻译切换协调**：当听写键为右 Ctrl 时，`trigger.rs` 先判听写键再判翻译键，听写中由**左 Ctrl**（`B_LCTRL`）负责切换翻译（包括按住右 Ctrl 说话时双击左 Ctrl 不中断、不误判），且设置说明与岛上提示相应写明「左 Ctrl」。
 - **新增 Fn 选项（`fn`，内部码 `vk::FN = 0x1_00FF`）**：`keys_win.rs` 在已有的 `dictation-keys` 消息循环线程上挂一个隐藏的 `HWND_MESSAGE` 窗口，注册 Raw Input（`RIDEV_INPUTSINK | RIDEV_DEVNOTIFY`），通过 `HidP_GetButtonCaps` / `HidP_GetUsagesEx` 按 Report ID 精确识别支持向系统上报 Fn/Globe 的键盘（Consumer `0x000C:0x029D` 与 Apple TopCase `0x00FF/0xFF00/0xFF01:0x0003`），并在 `WH_KEYBOARD_LL` 捕获 `vk=0xFF, scanCode=0x63`（SC163），两路以位掩码去重；`keys_linux.rs` 映射 evdev `KEY_FN`（464）。UI 中选择 Fn 时注明部分键盘不会将 Fn 键发送给系统。
+
+## 2026-12-10 补齐风格变体与「听写内容较短时，去掉句末标点」
+
+- **移植 `DictationStyleVariant`（`apps/desktop/src-tauri/src/dictation/style.rs`）**：补齐桌面端缺失的风格变体——聊天类合并连续空行（`blank_lines`）、代码和终端类非列表多行压成一行（`one_line`），并在 `engine.rs` 的 `deliver`、`LastPaste::version` 与 `reformat`（含已编辑文本重排）统一接入。
+- **全局简短听写去句末标点（`record.dictation.drop_final_punct`，默认开启）**：在全部 App 和全部风格（原话 / 轻度润色 / 结构化 / 自动及翻译）下，对单句 ≤ 50 内容单元或 2 句极短内容 ≤ 16 单元（如“OK。好的。”、“好的。执行这个任务。”）去掉句末 `。 . ！ ! ？ ?`；多句/长段、换行/列表、省略号（`...` / `……` / `。。`）、缩写（`e.g.`、`U.S.`、`a.m.`）以及光标同行后方仍有文字时（`fit::has_text_after_cursor`）保持原样。与 Mac / Python 共享 `tests/fixtures/dictation_final_punct.jsonl` 夹具。
+- **设置项**：桌面端 `DictationSettings.tsx` 与 `catalog.ts` 新增「听写内容较短时，去掉句末标点」开关（置于「按 App 类型」下方、全风格可见），并移除聊天类描述里重复的「只有一句话时不加句号」。

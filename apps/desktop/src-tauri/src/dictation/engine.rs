@@ -3211,7 +3211,6 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
     let skip = || line().lock().unwrap().skip_polish;
     let p = polish_full(&runner, &d.raw, exe.as_deref(), d.context.as_ref(), d.style, d.translate, Some(&skip));
     line().lock().unwrap().polishing = false;
-    let mut text = p.text.clone();
     let polish_ms = t_polish.elapsed().as_millis() as u64;
 
     // the paste
@@ -3229,11 +3228,21 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
     let password = focus.as_ref().is_some_and(|f| f.password);
     let decision = paste_policy::decide(&sit);
     // fitted into the field at the cursor (fit.rs: the words that repeat the field go, punctuation and spacing follow
-    // the sentence); a field that can't be read gets the text as it is — nothing in the field is ever changed
+    // the sentence); a field that can't be read gets the text as it is — nothing in the field is ever changed.
+    // When non-whitespace text continues on the same line after the cursor, keep final punctuation for `fit_at_cursor`.
     let field = focus.as_ref().and_then(|f| f.field.as_ref()).filter(|f| f.cursor_known);
+    let cursor_ctx = match (field, cfg().get("context").and_then(Value::as_bool) != Some(false), decision) {
+        (Some(f), true, Decision::Paste { .. }) => Some(Context::around(&f.text, f.sel_start, f.sel_len)),
+        _ => None,
+    };
+    let keep_final_punct = cursor_ctx.as_ref().is_some_and(|c| super::fit::has_text_after_cursor(&c.after));
+    let into_exe = now.as_ref().map(|f| f.exe.as_str()).or(exe.as_deref());
+    let category = apps::category(into_exe);
+    let drop_on = cfg().get("drop_final_punct").and_then(Value::as_bool).unwrap_or(true);
+    let (styled_text, style_variant) = super::style::apply_variant(&p.text, category, p.list, drop_on && !keep_final_punct);
+    let mut text = styled_text.clone();
     let mut fitted: Vec<&'static str> = vec![];
-    if let (Some(f), true, Decision::Paste { .. }) = (field, cfg().get("context").and_then(Value::as_bool) != Some(false), decision) {
-        let c = Context::around(&f.text, f.sel_start, f.sel_len);
+    if let Some(c) = cursor_ctx {
         // the field's sentence goes on before the cursor: a transcript heard in lower case keeps it (polish's model
         // already lowered a capital that only started a sentence)
         let cased = if !p.list && !p.translated && stitch::mid_sentence(&c.before) { stitch::keep_case(&d.raw, &text) } else { text.clone() };
@@ -3403,14 +3412,14 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
     if result == "pasted" && !ours && line_ != DeliveredLine::NoField {
         if let Some(pid) = now.as_ref().map(|x| x.pid) {
             // a field that can't be read: reformat-last copies its versions instead of replacing
-            set_last_paste(app, &d, &p, &text, pid, now.as_ref().map(|x| x.exe.clone()), field.map_or(0, |f| f.sel_start));
+            set_last_paste(app, &d, &p, &styled_text, &text, pid, now.as_ref().map(|x| x.exe.clone()), field.map_or(0, |f| f.sel_start), keep_final_punct);
             if let Some(f) = field.filter(|_| cfg().get("learn").and_then(Value::as_bool) != Some(false)) {
                 start_watch(app, pid, &text, f.sel_start);
             }
         }
     }
     let into = now.as_ref().or(d.front.as_ref());
-    history(&d, &p, &text, into, result, total_ms, polish_ms, &fitted);
+    history(&d, &p, &text, into, result, total_ms, polish_ms, &fitted, &style_variant);
     // record.dictation.keep_audio off: the recording goes once the text is in (a failed take keeps its own for Retry)
     if !d.keep_audio {
         let _ = std::fs::remove_file(&d.wav);
@@ -3526,6 +3535,8 @@ struct LastPaste {
     at: Instant,
     pid: u32,
     exe: Option<String>,
+    category: apps::Category,
+    keep_final_punct: bool,
     raw: String,
     light: Option<String>,
     structured: Option<String>,
@@ -3542,11 +3553,15 @@ struct LastPaste {
 static LAST: Mutex<Option<LastPaste>> = Mutex::new(None);
 
 impl LastPaste {
-    fn version(&self, s: Style) -> Option<String> {
+    fn version(&self, s: Style, drop_final_punct_on: bool) -> Option<String> {
+        let drop = drop_final_punct_on && !self.keep_final_punct;
         match s {
-            Style::Verbatim => Some(self.raw.clone()),
-            Style::Light => self.light.clone(),
-            Style::Structured | Style::Auto => self.structured.clone(),
+            Style::Verbatim => Some(super::style::apply_variant(&self.raw, self.category, false, drop).0),
+            Style::Light => self.light.as_deref().map(|t| super::style::apply_variant(t, self.category, false, drop).0),
+            Style::Structured | Style::Auto => self.structured.as_deref().map(|t| {
+                let (picked, list) = s.pick(self.light.as_deref().unwrap_or(&self.raw), Some(t));
+                super::style::apply_variant(&picked, self.category, list, drop).0
+            }),
         }
     }
 
@@ -3562,7 +3577,8 @@ impl LastPaste {
     }
 }
 
-fn set_last_paste(app: &AppHandle, d: &Done, p: &Polished, typed: &str, pid: u32, exe: Option<String>, location: usize) {
+#[allow(clippy::too_many_arguments)]
+fn set_last_paste(app: &AppHandle, d: &Done, p: &Polished, styled: &str, typed: &str, pid: u32, exe: Option<String>, location: usize, keep_final_punct: bool) {
     // a translated take has no versions in its own language to cycle through
     if p.translated {
         *LAST.lock().unwrap() = None;
@@ -3571,6 +3587,7 @@ fn set_last_paste(app: &AppHandle, d: &Done, p: &Polished, typed: &str, pid: u32
     let original = if d.style == Style::Auto { if p.list { Style::Structured } else { Style::Light } } else { d.style };
     let light = if d.style.structures() && p.polished.is_some() && p.list { None } else if p.polished.is_some() || p.fell_back { Some(p.text.clone()) } else { None };
     let exe_name = exe.clone().unwrap_or_default();
+    let category = apps::category(exe.as_deref());
     let mut lp = LastPaste {
         id: d.id.clone(),
         app: apps::stem(&exe_name),
@@ -3578,6 +3595,8 @@ fn set_last_paste(app: &AppHandle, d: &Done, p: &Polished, typed: &str, pid: u32
         at: Instant::now(),
         pid,
         exe,
+        category,
+        keep_final_punct,
         raw: d.raw.clone(),
         light: if original == Style::Verbatim { None } else { light },
         structured: if original == Style::Structured { Some(p.text.clone()) } else { None },
@@ -3585,7 +3604,7 @@ fn set_last_paste(app: &AppHandle, d: &Done, p: &Polished, typed: &str, pid: u32
         original,
         current: original,
         typed: typed.to_string(),
-        current_version: p.text.clone(),
+        current_version: styled.to_string(),
         prefix: String::new(),
         suffix: String::new(),
         location,
@@ -3679,13 +3698,14 @@ fn reformat(app: AppHandle, to: Option<Style>, undo: bool) {
                 lp.structured = Some(r.text);
             }
         }
+        let drop_on = cfg().get("drop_final_punct").and_then(Value::as_bool).unwrap_or(true);
         let order = match to {
             Some(s) => vec![s],
             None => vec![lp.current.next(), lp.current.next().next()],
         };
         let Some((style, text)) = order
             .into_iter()
-            .find_map(|s| lp.version(s).filter(|t| *t != lp.current_version).map(|t| (s, t)))
+            .find_map(|s| lp.version(s, drop_on).filter(|t| *t != lp.current_version).map(|t| (s, t)))
         else {
             if to.is_none() {
                 say(&app, "dictation.style.reformat.same", json!({}), keys::TAKE, 2400, None, false);
@@ -3713,7 +3733,8 @@ fn reformat(app: AppHandle, to: Option<Style>, undo: bool) {
                 if style != Style::Verbatim {
                     let r = polish_full(&runner, &edited, lp.exe.as_deref(), None, style, false, None);
                     if !r.fell_back && r.polished.is_some() {
-                        out = r.text;
+                        let list = stitch::list_lines(&r.text) >= 2;
+                        out = super::style::apply_variant(&r.text, lp.category, list, drop_on && !lp.keep_final_punct).0;
                     }
                 }
                 ins::set_text(&out);
@@ -4258,7 +4279,7 @@ fn polish_full(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn history(d: &Done, p: &Polished, text: &str, app: Option<&Front>, insert: &str, total_ms: u64, polish_ms: u64, fitted: &[&str]) {
+fn history(d: &Done, p: &Polished, text: &str, app: Option<&Front>, insert: &str, total_ms: u64, polish_ms: u64, fitted: &[&str], style_variant: &[&str]) {
     if !d.keep_history {
         return; // "Don't keep" (retention_days 0): the text went where it was typed, and nowhere else
     }
@@ -4286,6 +4307,9 @@ fn history(d: &Done, p: &Polished, text: &str, app: Option<&Front>, insert: &str
         "cloud_error": p.cloud_error,
         "fitted": if fitted.is_empty() { Value::Null } else { json!(fitted) },
     });
+    if !style_variant.is_empty() {
+        row["style_variant"] = json!(style_variant);
+    }
     if !d.piece_rows.is_empty() {
         row["pieces"] = Value::Array(d.piece_rows.clone());
     }

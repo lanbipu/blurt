@@ -270,7 +270,7 @@ def test_windows_replay_the_apps_polish_windows(home):
     pol = [x for x in fake.calls if "polish" in x]
     assert [x["polish"] for x in pol] == ["明天要做三件事，第一", "第一把测试全部跑完。"]
     assert pol[0]["context"] is None and pol[1]["context"] == {"dictated": "明天要做三件事，"}
-    assert r["outputs"]["text"] == "明天要做三件事，第一把测试全部跑完。"
+    assert r["outputs"]["text"] == "明天要做三件事，第一把测试全部跑完"
     assert r["outputs"]["windows"] == 2 and r["outputs"]["windows_fell_back"] == 0
     assert L.parse_spec("mode=windows,rehear=off")["key"].endswith("mode=windows")
 

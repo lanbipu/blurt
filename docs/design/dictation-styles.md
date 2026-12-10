@@ -258,8 +258,11 @@ The implementation is described in `dictation.md` §Styles; in short:
   separate polish Off / Light switch in v0.9), with a picker per category folded under *By kind of app*; Light
   (default) everywhere unless the user picks something else; no prompt editor. The history reports the style that ran.
 - **2, variants of light**: chat keeps sentence-final particles (polish's repair puts back the ones the model dropped;
-  the prompt and its cached prefix are unchanged) and drops the closing 。 of a one-sentence message; code and terminals
-  get one line. Mail and notes as light.
+  the prompt and its cached prefix are unchanged) and collapses blank lines; code and terminals get one line. Mail and
+  notes as light. *(2026-12-10: dropping trailing punctuation moved from a Chat-only full-stop rule to a global
+  setting `record.dictation.drop_final_punct`, default on, covering `。 . ！ ! ？ ?` on short dictations across all
+  apps and styles — 1 sentence ≤ 50 content units or 2 very short sentences ≤ 16 units — while longer / multi-sentence
+  passages keep theirs.)*
 - **3, the list renderer, ⇧ and the island chip**: deterministic, < 1 ms (the history event's `style_ms` was 0 on
   every take measured); ⇧ double-tapped during a take (push-to-talk included), Fn+⇧ at the start, a click on the
   island; the ear shows a list mark while Structured. The Fn filter keeps those ⇧ taps from the app in front

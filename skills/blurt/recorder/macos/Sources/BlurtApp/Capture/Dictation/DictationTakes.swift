@@ -489,18 +489,6 @@ extension Dictation {
 
     private func deliver(_ take: DictationTake, _ r: DictationStream.Result) {
         let id = take.id
-        // the take's style: the structured text when Structured asked for it (the model's pass at key-up), the
-        // category's variant of light (DictationStyles.swift)
-        let styled = styleText(r, take: take)
-        var text = styled.text
-        let styleRecord = styled.record
-        // the words this dictation wrote: by polish, or (when the speech model was told the words) by the model itself
-        var terms = r.terms
-        if r.biased {
-            for t in DictationVocabulary.shared.active().map(\.term) where (text.contains(t) || r.text.contains(t)) && !terms.contains(t) {
-                terms.append(t)
-            }
-        }
         // the user is in another app than the one the take started in: the text goes there all the same, the way it
         // goes into any app in front (2026-10-31, the founder: people speak in A meaning to type into B), and a double
         // tap's Return follows it there (by then the user is in that app and sees what was recognised). A switch only
@@ -510,20 +498,34 @@ extension Dictation {
         let appChanged = !fromHistory && take.frontKey != currentFrontKey
         // the app the text goes into: the one in front now when it changed (tests keep the take's: `dictation style app`)
         let app = appChanged && !DictationInsert.testMode ? DictationFrontApp.current : take.front
-        // where the text goes in, read just before pasting: the field the watch then follows for the user's fixes, and
-        // the text on either side of the cursor the dictation is fitted into (DictationFit: the words that repeat the
-        // field go, punctuation and spacing follow the sentence). A field whose text can't be read (WeChat) gets the
-        // text as it is; nothing in the field is ever changed, only what is inserted.
+        // where the text goes in, read just before styling and pasting: the field the watch then follows for the user's
+        // fixes, and the text on either side of the cursor the dictation is fitted into (DictationFit: the words that
+        // repeat the field go, punctuation and spacing follow the sentence). When non-whitespace text continues on the
+        // same line after the cursor, keep final punctuation so DictationFit can match tail overlaps and sentence breaks.
         let field = !fromHistory && (Dictation.learnOn || Dictation.contextOn) ? DictationField.focused() : nil
         let now = field?.read()
         let at = now?.selection.location
-        var fitted: [String] = []
-        if Dictation.contextOn, let f = now {
+        let cursorSides: (before: String, after: String)? = Dictation.contextOn ? now.map { f in
             let ns = f.text as NSString
             let loc = min(max(0, f.selection.location), ns.length)
             let len = min(max(0, f.selection.length), ns.length - loc)
-            let before = String(ns.substring(to: loc).suffix(500))
-            let after = String(ns.substring(from: loc + len).prefix(500))
+            return (String(ns.substring(to: loc).suffix(500)), String(ns.substring(from: loc + len).prefix(500)))
+        } : nil
+        let keepFinalPunct = cursorSides.map { DictationFit.hasTextAfterCursor($0.after) } ?? false
+        // the take's style: the structured text when Structured asked for it (the model's pass at key-up), the
+        // category's variant and short-dictation final punctuation removal (DictationStyles.swift)
+        let styled = styleText(r, take: take, keepFinalPunct: keepFinalPunct)
+        var text = styled.text
+        let styleRecord = styled.record
+        // the words this dictation wrote: by polish, or (when the speech model was told the words) by the model itself
+        var terms = r.terms
+        if r.biased {
+            for t in DictationVocabulary.shared.active().map(\.term) where (text.contains(t) || r.text.contains(t)) && !terms.contains(t) {
+                terms.append(t)
+            }
+        }
+        var fitted: [String] = []
+        if let (before, after) = cursorSides {
             // the field's sentence goes on before the cursor ("I think ▮"): polish's model already lowered a capital
             // that only started a sentence (polish.py `sentence_case`, also for a reply too short to polish; v0.9
             // dogfood: "I think The new layout is fine"). Without polish the words go in as heard, except that a
@@ -617,7 +619,7 @@ extension Dictation {
             // reformat-last's material: the versions, and where the text went (only while it stays untouched) — the
             // app in front at paste time, also after a switch: ⌥L acts on the text where it is
             self.rememberPaste(id: id, app: app, bundle: bundle, r: r, record: styleRecord, typed: text, result: result,
-                               field: result == .pasted ? field : nil, location: at)
+                               field: result == .pasted ? field : nil, location: at, keepFinalPunct: keepFinalPunct)
             DictationHistoryWindow.shared.reloadIfOpen()
             // one line about how it went (DictationDeliveredLine: never two that replace each other in one frame)
             // a double tap soon after a take that was only copied holds its Return (DictationCopiedGuard)
