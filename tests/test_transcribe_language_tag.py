@@ -180,18 +180,19 @@ class LanguageTag(unittest.TestCase):
 
 
 class StableOrder(unittest.TestCase):
-    """The terms' order in the speech model's prompt doesn't follow the hit counts (it moved the tag before, and the
-    Lab sent another order than the app): the app's payload and the file give the same request."""
+    """The terms' order in the speech model's prompt follows coarse tiers of the hit counts (5 or more, 1 or more, none),
+    not the counts themselves (they moved the tag before, and the Lab sent another order than the app): one more hit
+    inside a tier gives the same request."""
 
     def test_hits_choose_which_terms_not_their_order(self):
         terms = V.normalize([{"term": "tmux", "hits": 9, "source": "default"}, {"term": "Codex", "hits": 1, "source": "default"},
                              {"term": "Atlas Web", "hits": 0, "source": "project"}, {"term": "Mine", "source": "manual"}])
         a = [t["term"] for t in V.ranked(terms, limit=64)]
-        terms[0]["hits"], terms[1]["hits"] = 0, 30
+        terms[0]["hits"], terms[1]["hits"] = 30, 4
         self.assertEqual([t["term"] for t in V.ranked(terms, limit=64)], a)
-        self.assertEqual(a, ["Mine", "Atlas Web", "Codex", "tmux"])
+        self.assertEqual(a, ["tmux", "Codex", "Mine", "Atlas Web"])
         # with more terms than room, the most used make the cut
-        self.assertEqual([t["term"] for t in V.ranked(terms, limit=2)], ["Mine", "Codex"])
+        self.assertEqual([t["term"] for t in V.ranked(terms, limit=2)], ["tmux", "Codex"])
 
     def test_a_term_heard_goes_first(self):
         terms = V.normalize([{"term": "Codex"}, {"term": "tmux"}])

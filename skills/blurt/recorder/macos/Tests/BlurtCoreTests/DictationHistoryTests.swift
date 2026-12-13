@@ -464,28 +464,44 @@ final class DictationHistoryTests: XCTestCase {
         XCTAssertEqual(DictationEntry.preview("  plain  "), "plain")
     }
 
-    /// Cached `load()` returns identical results while unchanged and invalidates on internal writes, external appends,
-    /// and clears.
-    func testLoadCacheTracksInternalAndExternalChanges() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dh-cache-\(UUID().uuidString)")
+    /// The read is kept and only what was appended since is parsed: a line another writer (dictation.py) adds shows up,
+    /// a half-written line waits for its end, and a rewrite (clear, prune) starts over.
+    func testLoadReadsOnlyWhatWasAppendedAndStartsOverAfterARewrite() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dh-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let file = dir.appendingPathComponent("history.jsonl")
-        let h = DictationHistory(url: file)
-        XCTAssertEqual(h.load(), [])
-        h.append(entry("d-1", "one", 1000))
-        XCTAssertEqual(h.load().map(\.id), ["d-1"])
-        XCTAssertEqual(h.load().map(\.id), ["d-1"]) // cache hit
-        h.append(entry("d-2", "two", 2000))
-        XCTAssertEqual(h.load().map(\.id), ["d-2", "d-1"])
-        // Simulate an external script appending directly to history.jsonl.
-        var ext = try JSONSerialization.data(withJSONObject: entry("d-3", "three", 3000).json, options: [.sortedKeys])
-        ext.append(0x0A)
-        let fh = try FileHandle(forWritingTo: file)
-        fh.seekToEndOfFile()
-        fh.write(ext)
+        let url = dir.appendingPathComponent("history.jsonl")
+        let h = DictationHistory(url: url), other = DictationHistory(url: url)
+        h.append(entry("d-a", "first", 1000))
+        XCTAssertEqual(h.load().map(\.id), ["d-a"])
+        other.append(entry("d-b", "second", 2000))
+        XCTAssertEqual(h.load().map(\.id), ["d-b", "d-a"])
+        // a line not finished yet is not read (nor lost)
+        let line = try JSONSerialization.data(withJSONObject: entry("d-c", "third", 3000).json, options: [.sortedKeys])
+        let fh = try FileHandle(forWritingTo: url)
+        try fh.seekToEnd()
+        try fh.write(contentsOf: line.prefix(20))
+        XCTAssertEqual(h.load().map(\.id), ["d-b", "d-a"])
+        try fh.write(contentsOf: line.dropFirst(20) + Data([0x0A]))
         try fh.close()
-        XCTAssertEqual(h.load().map(\.id), ["d-3", "d-2", "d-1"])
-        h.clear()
-        XCTAssertEqual(h.load(), [])
+        XCTAssertEqual(h.load().map(\.id), ["d-c", "d-b", "d-a"])
+        other.clear()
+        XCTAssertTrue(h.load().isEmpty)
+        other.append(entry("d-d", "fourth", 4000))
+        XCTAssertEqual(h.load().map(\.id), ["d-d"])
+    }
+
+    /// The hand-read time is the formatter's, for every form `iso` writes (and others still go through it).
+    func testTheHandReadTimeIsTheFormattersTime() {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        for tz in ["Asia/Shanghai", "America/Los_Angeles", "UTC", "Asia/Kolkata"] {
+            f.timeZone = TimeZone(identifier: tz)
+            for t in stride(from: -86400.0 * 400, to: 86400 * 365 * 80, by: 86400 * 17.3 + 3671) {
+                let s = f.string(from: Date(timeIntervalSince1970: t))
+                XCTAssertEqual(DictationEntry.date(s), f.date(from: s), s)
+            }
+        }
+        XCTAssertEqual(DictationEntry.date("2026-02-29T00:00:00Z"), DictationEntry.iso.date(from: "2026-02-29T00:00:00Z"))
+        XCTAssertNil(DictationEntry.date("yesterday"))
     }
 }

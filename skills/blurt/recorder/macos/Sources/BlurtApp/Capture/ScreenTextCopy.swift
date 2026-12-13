@@ -139,26 +139,49 @@ final class ScreenTextCopy {
             // centered "Translating…" BEFORE the picker closes (zero flicker, zero gap during Vision OCR).
             if inPlaceMode { island.dropToasts(key: Self.toastKey) }
             let preloadToken: Int? = inPlaceMode ? ScreenTextOverlay.shared.showLoading(frame: overlayRect, image: img) {} : nil
+            // a busy Mac can take half a minute (measured 35 s at a load of 600): said once it's longer than a moment
+            // (in place, the frame over the text says it already)
+            var done = false
+            if !inPlaceMode {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                    guard !done, self?.captureSeq == seq else { return }
+                    var t = Island.Toast(text: Loc.t("capture.text.reading", table: "Capture"), actionTitle: nil, action: nil)
+                    t.key = Self.toastKey
+                    t.working = true
+                    t.seconds = Self.translateBudget
+                    island.toast(t)
+                }
+            }
             DispatchQueue.global(qos: .userInitiated).async {
-                let r = try? ScreenTextOCRWorker.shared.document(in: img, words: words)
+                let got = Result { try Self.read(img, words: words) }
                 DispatchQueue.main.async {
+                    done = true
                     guard self.captureSeq == seq else { return }
                     // User dismissed the loading frame during OCR (Esc / click outside / new capture): stop quietly.
                     if let tok = preloadToken, !ScreenTextOverlay.shared.isActive(token: tok) { return }
-                    let text = r?.document.text ?? ""
+                    let r = try? got.get()
+                    let text = r?.text ?? ""
                     var ev: [String: Any] = ["event": "screen_text", "via": via, "chars": text.count, "lines": text.split(separator: "\n").count,
                                              "capture_ms": Int((shot - t0) * 1000), "vision_ms": r?.ms ?? 0,
-                                             "second_read": r?.second.ran ?? false, "second_kept": r?.second.kept ?? false,
+                                             "second_read": r?.secondRan ?? false, "second_kept": r?.secondKept ?? false,
                                              "ms": Int((CACurrentMediaTime() - t0) * 1000), "translate": translate,
                                              "target": target != nil]
                     if inPlaceMode { ev["display"] = "in_place" }
                     if ProcessInfo.processInfo.environment["BLURT_TEST_COMMANDS"] == "1" { ev["text"] = text }   // never in a real run's log
+                    if let how = r?.recovered { ev["recovered"] = how }
+                    if case .failure(let e) = got { ev["error"] = "\((e as NSError).domain) \((e as NSError).code)" }
                     emit(ev)
+                    guard r != nil else {
+                        if let tok = preloadToken { ScreenTextOverlay.shared.close(why: "read_failed", token: tok) }
+                        island.toast(Loc.t("capture.text.read_failed", table: "Capture"), key: Self.toastKey, icon: .warning)
+                        return
+                    }
                     guard !text.isEmpty else {
                         if let tok = preloadToken { ScreenTextOverlay.shared.close(why: "no_text", token: tok) }
                         island.toast(Loc.t("capture.text.none", table: "Capture"), key: Self.toastKey, seconds: 3)
                         return
                     }
+                    if inPlaceMode, r?.document == nil, let tok = preloadToken { ScreenTextOverlay.shared.close(why: "no_layout", token: tok) }
                     if inPlaceMode, let doc = r?.document {
                         self.translate(text, image: img, target: nil,
                                        inPlace: InPlaceContext(document: doc, rect: overlayRect, image: img, existingToken: preloadToken))
@@ -170,6 +193,23 @@ final class ScreenTextCopy {
                 }
             }
         }
+    }
+
+    /// One reading of the picture. `document` (where each line sits, for the translation in place) is nil when only the
+    /// way round a failing Vision could read it.
+    private struct Read {
+        var text: String, document: ScreenTextDocument?, ms: Int, secondRan: Bool, secondKept: Bool, recovered: String?
+    }
+
+    /// In the warm worker; when Vision fails there, the worker goes (the failure stays with its process) and
+    /// ScreenText.reading gets past it. Off the main thread.
+    private static func read(_ image: CGImage, words: [String]) throws -> Read {
+        if let r = try? ScreenTextOCRWorker.shared.document(in: image, words: words) {
+            return Read(text: r.document.text, document: r.document, ms: r.ms, secondRan: r.second.ran, secondKept: r.second.kept, recovered: nil)
+        }
+        ScreenTextOCRWorker.shared.stopIfIdle()
+        let r = try ScreenText.reading(of: image, words: words, apart: ScreenTextApart.read)
+        return Read(text: r.text, document: nil, ms: r.ms, secondRan: r.secondRan, secondKept: r.secondKept, recovered: r.recovered ?? "in_app")
     }
 
     // MARK: copy

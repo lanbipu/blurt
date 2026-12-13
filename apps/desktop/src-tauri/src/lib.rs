@@ -86,14 +86,30 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
-/// The main window's title in the UI language (口喷鸡 / Blurt), as the Mac's window is named.
+/// The main window's title: the app's name, as the Mac's window is named.
 pub fn retitle(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.set_title(&l10n::t("tray.tooltip")); // the app's name: 口喷鸡 / Blurt
+        let _ = w.set_title(&l10n::t("tray.tooltip")); // the app's name
     }
 }
 
 /// One place for what a hotkey / tray item / deep link does.
+/// Blurt listens or records now (the Mac's MicUse): a microphone of its own is open, or a screen recording runs. The
+/// Dictation page's player pauses for it (`mic://use`, and `capture://status` for a recording).
+#[tauri::command]
+fn mic_in_use(app: AppHandle) -> bool {
+    #[cfg(dict)]
+    if dictation::mic::in_use() {
+        return true;
+    }
+    app.state::<AppState>().capture.recording()
+}
+
+#[cfg(dict)]
+pub(crate) fn mic_use_changed(app: &AppHandle) {
+    let _ = app.emit("mic://use", json!({"on": mic_in_use(app.clone())}));
+}
+
 pub fn dispatch(app: &AppHandle, action: &str) {
     let st = app.state::<AppState>();
     let recording = st.capture.recording();
@@ -133,6 +149,12 @@ pub fn dispatch(app: &AppHandle, action: &str) {
         #[cfg(dict)]
         "reformat" => {
             dictation::engine::reformat_last();
+            Ok(())
+        }
+        // say what to change in the text (Alt+Shift+E); let go: `edit_key(false)` where the key is heard
+        #[cfg(dict)]
+        "edit" => {
+            dictation::engine::edit_key(true);
             Ok(())
         }
         #[cfg(any(windows, target_os = "linux"))]
@@ -1012,6 +1034,27 @@ fn test_channel(app: &AppHandle) {
     });
 }
 
+/// Alt pressed alone opens a window's menu. Ours have none, and Windows waited for a choice all the same: the page stood still until a click
+/// (which did nothing else) or Esc (2026-12-11). Alt+Space still opens the window's own menu.
+#[cfg(windows)]
+fn no_alt_menu(hwnd: isize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{SC_KEYMENU, WM_NCDESTROY, WM_SYSCOMMAND};
+    const ID: usize = 0xB1;
+    unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize) -> LRESULT {
+        if msg == WM_SYSCOMMAND && (w.0 & 0xFFF0) == SC_KEYMENU as usize && l.0 == 0 {
+            return LRESULT(0);
+        }
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(h, Some(proc), id);
+        }
+        DefSubclassProc(h, msg, w, l)
+    }
+    unsafe {
+        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(proc), ID, 0);
+    }
+}
 pub fn run() {
     location::init(); // where the data is, in our environment before any thread or child starts (location.rs)
     linux_graphics_workarounds();
@@ -1037,9 +1080,14 @@ pub fn run() {
                 .with_handler(|app, sc, ev| {
                     let Some(a) = hotkeys::action_for(app, sc) else { return };
                     match ev.state {
+                        // dictation's own key, when it is a combination: its press and release go to the trigger
+                        #[cfg(dict)]
+                        s if a == hotkeys::KEY => dictation::engine::combo_key(s == ShortcutState::Pressed),
                         ShortcutState::Pressed => hotkeys::fire(app, &a),
                         // K7: the voice key held past 0.35 s is push-to-talk — letting go ends the note
                         ShortcutState::Released if a == "voice" => capture::voice_released(app),
+                        #[cfg(dict)]
+                        ShortcutState::Released if a == "edit" => dictation::engine::edit_key(false),
                         ShortcutState::Released => {}
                     }
                 })
@@ -1047,6 +1095,11 @@ pub fn run() {
         )
         .on_page_load(|wv, _| {
             webview_guard::install(wv);
+            #[cfg(windows)]
+            if let Ok(h) = wv.window().hwnd() {
+                let h = h.0 as isize;
+                let _ = wv.window().run_on_main_thread(move || no_alt_menu(h));
+            }
         })
         .manage(hotkeys::Hotkeys::default())
         .manage(watcher::WatchState::default())
@@ -1175,15 +1228,27 @@ pub fn run() {
             screen_text::history::screen_text_history_delete,
             screen_text::history::screen_text_history_clear,
             dictation::commands::dictation_key_forward,
+            dictation::commands::dictation_key_rows,
+            dictation::commands::dictation_apps,
+            dictation::commands::dictation_app_pick,
+            dictation::commands::dictation_saved,
+            dictation::commands::dictation_saved_put,
+            dictation::commands::dictation_saved_remove,
+            mic_in_use,
             dictation::commands::dictation_words,
             dictation::commands::dictation_words_edit,
+            dictation::commands::dictation_words_import,
+            dictation::commands::dictation_words_export,
             dictation::commands::dictation_mics,
             dictation::commands::app_icon,
             dictation::commands::cloud_summary,
             dictation::commands::cloud_connect,
             dictation::commands::cloud_custom_connect,
             dictation::commands::cloud_disconnect,
+            dictation::commands::cloud_edit,
+            dictation::commands::cloud_edit_speech,
             dictation::history::dictation_history,
+            dictation::history::dictation_audio,
             dictation::history::dictation_history_edit,
             dictation::history::dictation_history_item,
             dictation::history::dictation_retry,

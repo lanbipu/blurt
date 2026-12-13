@@ -19,8 +19,8 @@ import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } fr
 import { Icon, Mascot, type IconName } from '@blurt/icons';
 import { api, listen, type CloudSummary, type HotkeyRow, type LoginItem, type MicState, type Onboarding } from '../api';
 import { i18n, t } from '../i18n';
-import { DICTATION_KEYS, DICTATION_KEY_LOCALE, matchesDictationCode, normDictationKey, normSecondaryDictationKey, type DictationKeyId } from '../dictation';
-import { keyInText } from '../util';
+import { comboLabel, keyInText } from '../util';
+import { DICTATION_KEYS, DICTATION_KEY_LOCALE, isCombo, matchesDictationCode, normDictationKey, normSecondaryDictationKey, type DictationKeyId, type DictationPrimary } from '../dictation';
 import { Popup, Switch } from '../settings/kit';
 import { CAPS, SHOWN_KEYS, type Capability } from '../capabilities';
 import { altKeySep, CAP_ICON, dictationKeyProse } from './SettingsView';
@@ -203,12 +203,14 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
     if (firstRun) api.onboardingStep(ix).catch(() => {});
   }, [ix]);
 
+  const dk = normDictationKey(onb.dictation.key);
+  const sec = normSecondaryDictationKey(onb.dictation.secondary_key, dk);
+
   // the key check on step 2: while this window has the focus the press is only a check — App.tsx sees
   // [data-key-probe] and doesn't pass it on, so no take starts and the island stays out of the way
   useEffect(() => {
     if (step !== 'dictation') return;
-    const dk = normDictationKey(onb.dictation.key);
-    const sec = normSecondaryDictationKey(onb.dictation.secondary_key, dk);
+    // (a combination is a shortcut of the system's: it doesn't come here, the engine says it was pressed)
     const held = new Set<string>();
     const on = (e: KeyboardEvent) => {
       const code = e.code === 'Fn' || e.key === 'Fn' ? 'Fn' : e.code;
@@ -237,7 +239,7 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
       window.removeEventListener('keyup', on, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [step, onb.dictation.key, onb.dictation.secondary_key]);
+  }, [step, dk, sec]);
 
   // the microphone while its step (or the try card) shows: the switches change in another window
   useEffect(() => {
@@ -278,7 +280,7 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
       const d = (await api.settings()).config.record?.dictation ?? {};
       const cleanedSec = normSecondaryDictationKey(d.secondary_key, nextPrimary);
       await api.setSettings({ record: { dictation: { ...d, key: nextPrimary, secondary_key: cleanedSec ?? undefined } } });
-      window.dispatchEvent(new CustomEvent('blurt:dictation-key', { detail: { key: nextPrimary, secondary: cleanedSec } }));
+      window.dispatchEvent(new Event('blurt:dictation-key'));
     } catch (e) {
       onToast(String(e));
     }
@@ -301,11 +303,9 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
     if (step === 'try') pressedHere.current = false;
   }, [step]);
 
-  const dk = normDictationKey(onb.dictation.key);
-  const sec = normSecondaryDictationKey(onb.dictation.secondary_key, dk);
-  const singleCap = (k: DictationKeyId) => t(DICTATION_KEY_LOCALE[k]);
+  const singleCap = (k: DictationPrimary) => (isCombo(k) ? comboLabel(k) : t(DICTATION_KEY_LOCALE[k as DictationKeyId]));
   const keyName = dictationKeyProse(dk, sec);
-  const capDisplayKeys = sec ? [singleCap(dk), singleCap(sec)] : [singleCap(dk)];
+  const capDisplayKeys = sec ? [singleCap(dk), singleCap(sec)] : isCombo(dk) ? caps(singleCap(dk)) : [singleCap(dk)];
   const mode = ['auto', 'tap', 'hold'].includes(onb.dictation.mode) ? onb.dictation.mode : 'auto';
   const micBlocked = !!mic?.supported && (!mic.device || mic.access === 'denied');
 
@@ -409,9 +409,9 @@ export function Welcome({ onb: initial, firstRun, onDone, onToast, onSettings }:
   const dictation = (
     <div className="wl-rows">
       <Row icon="text-cursor" first title={t('welcome.key.title')} detail={t(`welcome.gesture.${mode}`)} testid="welcome-key">
-        {/* the key, chosen here (the Mac's ChoicePopup on this step) */}
+        {/* the key, chosen here (the Mac's ChoicePopup on this step); one of the user's own is recorded in Settings */}
         <Popup label={t('welcome.key.title')} value={dk}
-          choices={DICTATION_KEYS.map((k) => [k, t(DICTATION_KEY_LOCALE[k])] as [string, string])}
+          choices={[...DICTATION_KEYS, ...(isCombo(dk) ? [dk] : [])].map((k) => [k, singleCap(k)] as [string, string])}
           hints={[undefined, t('welcome.key.fn_hint'), undefined, t('welcome.key.either_hint')]} onChange={setKey} />
       </Row>
       {/* the check: a row of its own (the Mac's "Fn key in macOS" row), its status at the trailing edge */}

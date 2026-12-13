@@ -64,7 +64,7 @@ final class DictationTriggerTests: XCTestCase {
     func testDefaultIsFnAuto() {
         XCTAssertEqual(DictationTrigger().key, .fn)
         XCTAssertEqual(DictationTrigger().mode, .auto)
-        XCTAssertEqual(DictationTrigger.Key.allCases.first, .fn)              // Fn first in every picker
+        XCTAssertEqual(DictationTrigger.Key.modifiers.first, .fn)              // Fn first in every picker
         XCTAssertEqual(DictationTrigger.Mode.allCases.first, .auto)
         XCTAssertEqual(DictationTrigger.Key(rawValue: "either_option"), .eitherOption)
         XCTAssertEqual(DictationTrigger.Key(rawValue: "right_option"), .rightOption)   // an explicit choice stays
@@ -736,9 +736,9 @@ final class DictationTriggerTests: XCTestCase {
         XCTAssertFalse(DictationTrigger.Key.fn.overlaps(.eitherOption))
         XCTAssertTrue(DictationTrigger.Key.rightOption.overlaps(.eitherOption))
         XCTAssertTrue(DictationTrigger.Key.eitherOption.overlaps(.rightOption))
-        XCTAssertEqual(DictationTrigger.Key.secondaryChoices(for: .fn), [.rightOption, .eitherOption])
-        XCTAssertEqual(DictationTrigger.Key.secondaryChoices(for: .rightOption), [.fn])
-        XCTAssertEqual(DictationTrigger.Key.secondaryChoices(for: .eitherOption), [.fn])
+        XCTAssertEqual(DictationTrigger.Key.secondaryChoices(for: .fn), [.rightOption, .eitherOption, .rightCommand, .rightControl])
+        XCTAssertEqual(DictationTrigger.Key.secondaryChoices(for: .rightOption), [.fn, .rightCommand, .rightControl])
+        XCTAssertEqual(DictationTrigger.Key.secondaryChoices(for: .eitherOption), [.fn, .rightCommand, .rightControl])
         XCTAssertNil(DictationTrigger.Key.normalizedSecondary(.fn, primary: .fn))
         XCTAssertNil(DictationTrigger.Key.normalizedSecondary(.eitherOption, primary: .rightOption))
         XCTAssertEqual(DictationTrigger.Key.normalizedSecondary(.rightOption, primary: .fn), .rightOption)
@@ -879,7 +879,7 @@ final class DictationTriggerTests: XCTestCase {
 /// The iPhone's talk bar is the same key: a press from elsewhere goes through the same rules.
 final class DictationRemoteKeyTests: XCTestCase {
     func testAPressFromThePhoneActsAsTheKey() {
-        for key in DictationTrigger.Key.allCases {
+        for key in DictationTrigger.Key.modifiers {
             var t = DictationTrigger()
             t.key = key
             var out = t.handle(key.event(down: true, time: 1))

@@ -223,7 +223,7 @@ class GateInNote(unittest.TestCase):
 
     def test_an_interim_request_is_gated_as_interim(self):
         self.fake_gate(True)
-        r = self.note(T.NoteEngine(), stop=lambda: False)
+        r = self.note(T.NoteEngine(), stop=lambda: False, interim=True)
         self.assertEqual((r["ok"], r["text"], self.asked), (True, "heard 1.0s", [True]))
 
     def test_no_profile_fails_open(self):

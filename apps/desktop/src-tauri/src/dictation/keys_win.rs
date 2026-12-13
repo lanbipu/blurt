@@ -2,9 +2,10 @@
 //! thread of its own with a message loop, plus a hidden `HWND_MESSAGE` Raw Input HID listener on the same thread for
 //! keyboards whose Fn / Globe key reaches Windows via HID (`0x000C:0x029D` Consumer AC Next Keyboard Layout Select, or
 //! Apple TopCase `0x00FF/0xFF00/0xFF01:0x0003`). The key is right Ctrl (`VK_RCONTROL`, default), Fn (`vk::FN`), right
-//! Alt (`VK_RMENU`), or either Alt (`record.dictation.key`, `DICTATION_KEY`). What the hook sees goes to the trigger
-//! (trigger.rs) as events stamped with their own time (the hook's `time`, ms since boot), never the time we got round
-//! to them.
+//! Alt (`VK_RMENU`), or either Alt (`record.dictation.key` and `secondary_key`, `DICTATION_KEY`). What the hook sees goes to
+//! the trigger (trigger.rs) as events stamped with their own time (the hook's `time`, ms since boot), never the time we got
+//! round to them. (A combination or an F-key as the key is a registered hotkey — hotkeys.rs — and never reaches the app; the
+//! hook hears what goes with it.)
 //!
 //! * AltGr layouts send a fake left Ctrl (scan code 0x21D) before right Alt: ignored, so AltGr+key stays a shortcut.
 //! * Alt pressed and let go alone opens the menu bar of the app in front, and the caret leaves the field the words are
@@ -12,9 +13,10 @@
 //!   0xE8, unassigned — AutoHotkey's `#MenuMaskKey`), so the app sees "Alt + something" and keeps its menu shut. Right
 //!   Ctrl and Fn don't open menu bars and are never masked.
 //! * Our own injected input (the mask, Ctrl+V, Return) is marked with `INJECT_TAG` and never read back.
+//! * A second hook hears the mouse's buttons, only while a voice edit needs to know of a click (`watch_clicks`).
 //! * Every other key is reported, never eaten: the trigger reads Esc, Shift and Ctrl inside a take. Esc alone is
-//!   reported and kept from the app in front while a dictation listens (`ESC_DICTATION`) or in a voice note's first
-//!   seconds (`ESC_TAKEN`).
+//!   reported and kept from the app in front while a dictation listens or an edit is made (`ESC_DICTATION`) or in a
+//!   voice note's first seconds (`ESC_TAKEN`). Enter and Esc over a rewrite that is shown are its buttons (`PREVIEW`).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -39,12 +41,16 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDI_DEVICEINFO, RIDI_PREPARSEDDATA, RID_DEVICE_INFO, RID_INPUT, RIM_TYPEHID,
 };
 
-use super::trigger::{vk, AltAlone, Key, KeyMask};
+use super::edit::{Kept, PreviewKeys};
+use super::trigger::{vk, AltAlone, ComboKey, KeyMask};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-    SetWindowsHookExW, TranslateMessage, GIDC_ARRIVAL, GIDC_REMOVAL, HWND_MESSAGE,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WindowFromPoint, GA_ROOT, GIDC_ARRIVAL, GIDC_REMOVAL, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    WNDCLASSW,
 };
 
 /// dwExtraInfo of every key Blurt sends itself
@@ -77,7 +83,7 @@ static HOOK: OnceLock<Hook> = OnceLock::new();
 static ALONE: std::sync::Mutex<AltAlone> = std::sync::Mutex::new(AltAlone::new());
 /// The configured dictation key mask (`KeyMask::to_u8`): decides which Alt keys (if any) are menu-masked.
 pub static DICTATION_KEY: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(KeyMask::from_keys(Key::RightCtrl, None).to_u8());
+    std::sync::atomic::AtomicU8::new(KeyMask::RIGHT_CTRL);
 /// Which input sources currently report Fn down (bit 0 = WH_KEYBOARD_LL SC163, bit 1 = Raw Input HID).
 const FN_SRC_HOOK: u8 = 1 << 0;
 const FN_SRC_HID: u8 = 1 << 1;
@@ -117,11 +123,12 @@ fn emit_fn_state(src: u8, down: bool, tick_ms: u32) {
 pub static ESC_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Esc is Blurt's while a dictation listens (the Mac's Esc hotkey, held from the start to the stop): it cancels the
 /// take and never reaches the app in front. Once the take stops it goes back to the app, as on the Mac — Esc then
-/// still cancels the take on its way, with Undo, because it was likely meant for the app.
+/// still cancels the take on its way, with Undo, because it was likely meant for the app. (A voice edit on its way keeps it: the
+/// island's Cancel says Esc.)
 pub static ESC_DICTATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The cancel key's modifier (record.dictation.cancel_key): 0 Esc alone, 1 Ctrl+Esc, 2 Shift+Esc — only that Esc is
-/// kept from the app while a dictation listens.
-pub static CANCEL_MODS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The cancel key (record.dictation.cancel_key; `ComboKey::pack`), Esc alone to start with: only that key is kept from the
+/// app while a dictation listens.
+pub static CANCEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(vk::ESCAPE);
 
 /// Key events routed to the in-place translation overlay (Esc dismiss, bare Alt hold-to-peek) without a second hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,12 +232,9 @@ fn modifiers_before_event() -> [u32; 9] {
     modifiers_before_event_with_fn(held(vk::FN as i32))
 }
 
-fn cancel_esc_now() -> bool {
-    match CANCEL_MODS.load(std::sync::atomic::Ordering::SeqCst) {
-        1 => held(0x11),
-        2 => held(0x10),
-        _ => true,
-    }
+fn cancels_now(code: u32) -> bool {
+    let k = ComboKey::unpack(CANCEL.load(std::sync::atomic::Ordering::SeqCst));
+    code == k.code && k.cancels(code, [held(0x11), held(0x12), held(0x10), held(vk::LWIN as i32) || held(vk::RWIN as i32)])
 }
 const VK_ESC: u32 = 0x1B;
 
@@ -253,8 +257,22 @@ pub fn start(tx: Sender<KeyEvent>) -> Result<(), String> {
                 }
             }
             let _raw_hwnd = start_hid_fn_listener();
+            THREAD.store(GetCurrentThreadId(), std::sync::atomic::Ordering::SeqCst);
+            let mut mouse: Option<HHOOK> = None;
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.hwnd.0.is_null() && msg.message == WM_WATCH_CLICKS {
+                    match (msg.wParam.0 != 0, mouse.take()) {
+                        (true, None) => mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).ok(),
+                        (true, on) => mouse = on,
+                        (false, Some(h)) => {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
+                        (false, None) => {}
+                    }
+                    CLICKS.store(mouse.is_some(), std::sync::atomic::Ordering::SeqCst);
+                    continue;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -277,6 +295,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if down || up {
                 use std::sync::atomic::Ordering::SeqCst;
+                if preview_key(k, down) {
+                    return LRESULT(1);
+                }
                 let dictation_active = ESC_DICTATION.load(SeqCst) || ESC_TAKEN.load(SeqCst);
                 let overlay_active = OVERLAY_ACTIVE.load(SeqCst);
                 // In-place translation overlay coordination (zero second hook):
@@ -424,7 +445,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     ]);
                     return LRESULT(1);
                 }
-                if k.vkCode == VK_ESC && (ESC_TAKEN.load(SeqCst) || (ESC_DICTATION.load(SeqCst) && cancel_esc_now())) {
+                if k.vkCode == VK_ESC && ESC_TAKEN.load(SeqCst) || ESC_DICTATION.load(SeqCst) && cancels_now(k.vkCode) {
                     return LRESULT(1);
                 }
             }
@@ -758,6 +779,80 @@ unsafe fn handle_raw_input(hraw: HRAWINPUT) {
         }
     }
 }
+
+/// Enter and Esc while a voice edit's rewrite is shown (edit.rs `PreviewKeys`).
+static PREVIEW: std::sync::Mutex<PreviewKeys> = std::sync::Mutex::new(PreviewKeys::new());
+
+fn front_window() -> isize {
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// Enter applies and Esc discards from now on, until something else is typed or clicked or another window comes to the front.
+/// `touches`: when the window in front and its text were last known to be the edit's.
+pub fn hold_preview(touches: u64) -> bool {
+    PREVIEW.lock().map(|mut p| p.hold(front_window(), touches)).is_ok()
+}
+
+pub fn preview_held() -> bool {
+    PREVIEW.lock().is_ok_and(|p| p.holds(front_window(), super::edit::touches()))
+}
+
+pub fn release_preview() {
+    if let Ok(mut p) = PREVIEW.lock() {
+        p.release();
+    }
+}
+
+/// The key is the preview's: it doesn't reach the app, nor the trigger.
+fn preview_key(k: &KBDLLHOOKSTRUCT, down: bool) -> bool {
+    let alone = || ![0x10, 0x11, 0x12, vk::LWIN as i32, vk::RWIN as i32].into_iter().any(held);
+    let Ok(mut p) = PREVIEW.lock() else { return false };
+    match p.key(k.vkCode, down, alone(), k.time, front_window(), super::edit::touches()) {
+        Kept::No => false,
+        Kept::Yes => true,
+        Kept::Apply => super::engine::preview_key(true),
+        Kept::Discard => super::engine::preview_key(false),
+    }
+}
+
+/// The hook's thread, for `watch_clicks`, and whether clicks are heard now.
+static THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CLICKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const WM_WATCH_CLICKS: u32 = WM_APP + 1;
+
+/// Hear the mouse's buttons too, or stop: only while a voice edit could take back what is at the cursor (a click moves it). A
+/// mouse hook sees every move of the pointer, so it isn't left standing.
+pub fn watch_clicks(on: bool) {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::SeqCst;
+    let thread = THREAD.load(SeqCst);
+    if thread == 0 || ASKED.swap(on, SeqCst) == on {
+        return;
+    }
+    if unsafe { PostThreadMessageW(thread, WM_WATCH_CLICKS, WPARAM(on as usize), LPARAM(0)) }.is_err() {
+        ASKED.store(!on, SeqCst);
+    }
+}
+
+pub fn hears_clicks() -> bool {
+    CLICKS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wparam.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        // a button on the island isn't a click into the app (the window under it is the web view's: its root is ours)
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetAncestor(WindowFromPoint(m.pt), GA_ROOT), Some(&mut pid));
+        if pid != std::process::id() {
+            super::edit::click();
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// A shortcut's key (hotkeys.rs) as the hook reports it.
+pub use super::trigger::vk::of as code_of;
 
 /// Send (vk, key_up, extended) presses, tagged so the hook skips them.
 pub fn send_keys(keys: &[(u16, bool, bool)]) -> bool {

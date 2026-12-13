@@ -452,10 +452,14 @@ fn set_pairing(g: u64, f: impl FnOnce(&mut Option<Pairing>)) {
 pub fn computers_pair(nearby: Option<String>, link: Option<String>) -> ComputersStatus {
     let Some(v) = viewers() else { return status() };
     let from = match (nearby, link) {
-        (Some(id), _) => match v.nearby.lock().unwrap().iter().find(|f| f.host_id == id).cloned() {
-            Some(f) => PairFrom::Nearby(f),
-            None => return status(),
-        },
+        (Some(id), _) => {
+            // let go of before `status`, which takes it too: a computer gone by the time it is clicked hung every window (2026-12-11)
+            let found = v.nearby.lock().unwrap().iter().find(|f| f.host_id == id).cloned();
+            match found {
+                Some(f) => PairFrom::Nearby(f),
+                None => return status(),
+            }
+        }
         (None, Some(l)) => PairFrom::Link(l),
         _ => return status(),
     };
@@ -1044,16 +1048,8 @@ fn dictation_codes_for(d: &serde_json::Value) -> Vec<&'static str> {
     if d.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
         return vec![];
     }
-    let primary = d
-        .get("key")
-        .and_then(serde_json::Value::as_str)
-        .and_then(crate::dictation::trigger::Key::from_config)
-        .unwrap_or(crate::dictation::trigger::Key::RightCtrl);
-    let secondary = d
-        .get("secondary_key")
-        .and_then(serde_json::Value::as_str)
-        .and_then(crate::dictation::trigger::Key::from_config);
-    let mask = crate::dictation::trigger::KeyMask::from_keys(primary, secondary);
+    // a combination is a shortcut of its own: no app gets it, this one neither
+    let mask = crate::dictation::prefs::Prefs::from_json(d).key_mask();
     let mut out = Vec::new();
     if mask.uses_right_ctrl() {
         out.push("ControlRight");
@@ -1214,6 +1210,12 @@ pub fn type_on_remote(text: &str) -> bool {
     let Some(s) = ws.values().find(|w| w.focused && w.link == Link::Connected).and_then(|w| w.session.as_ref()) else { return false };
     s.send(ToMac::Text(text.to_string()));
     true
+}
+
+/// A computer's window has the keyboard, connected: a voice edit leaves it alone (its text is on that computer, and so is its
+/// edit key).
+pub fn remote_in_front() -> bool {
+    viewers().is_some_and(|v| v.windows.lock().unwrap().values().any(|w| w.focused && w.link == Link::Connected))
 }
 
 /// Send Files… (and files dropped on the picture): to the host's Downloads/Blurt, in order, folders zipped. The window hears each

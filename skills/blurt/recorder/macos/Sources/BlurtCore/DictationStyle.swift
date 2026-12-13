@@ -32,8 +32,17 @@ public enum DictationStyle: String, CaseIterable, Hashable {
     public func pick(light: String, structured: String?) -> (text: String, list: Bool) {
         guard structures, let s = structured?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return (light, false) }
         let list = DictationStitch.listLines(s) >= 2
-        if self == .auto && !list { return (light, false) }
+        if self == .auto && (!list || DictationStyle.frayed(s)) { return (light, false) }
         return (s, list)
+    }
+
+    /// The local model made a list and went on cutting the sentences after it into lines (one of 220 ordinary takes,
+    /// 2026-12-11): nobody asked for a list here, so a doubtful one isn't typed. One closing line is usual.
+    static func frayed(_ text: String) -> Bool {
+        let lines = text.split(separator: "\n").map(String.init)
+        guard let first = lines.firstIndex(where: { DictationStitch.listLines($0) > 0 }),
+              let last = lines.lastIndex(where: { DictationStitch.listLines($0) > 0 }) else { return false }
+        return lines[first...].count - (last - first + 1) > 1
     }
     /// Reformat-last's cycle: verbatim → light → structured → verbatim (auto reformats as structured)
     public var next: DictationStyle {
@@ -112,17 +121,18 @@ public enum DictationAppCategory: String, CaseIterable, Hashable {
     ]
 }
 
-/// record.dictation.styles: what the user chose. Missing = the smart default (light, with the category's variant).
+/// record.dictation.styles: what the user chose. Missing = the smart default (Auto, with the category's variant).
 public struct DictationStyleConfig: Equatable {
     public var categories: [DictationAppCategory: DictationStyle] = [:]
     public var apps: [String: DictationStyle] = [:]
     /// apps whose style came from a learned suggestion the user accepted (Settings shows and resets them)
     public var learned: Set<String> = []
-    /// the global default (unset = light)
+    /// the global default (unset = Auto)
     public var fallback: DictationStyle?
 
-    /// Every default stays light: chat / code / mail / notes only change light's variant (DictationStyleVariant).
-    public static let smartDefault = DictationStyle.light
+    /// Auto in every app since 2026-12-11 (it was Light): over 1522 takes ⇧ changed the style 3 times, and of 234
+    /// takes of 100 characters and more typed in Light, 3 had a line break. A terminal stays one line (the router).
+    public static let smartDefault = DictationStyle.auto
 
     public init() {}
 
@@ -168,18 +178,20 @@ public enum DictationStyleRouter {
     public static func decide(explicit: (style: DictationStyle, source: DictationStyleSource)? = nil,
                               config: DictationStyleConfig, bundle: String?) -> Decision {
         let cat = DictationAppCategory.of(bundle: bundle)
-        let base: (DictationStyle, DictationStyleSource)
+        var base: (DictationStyle, DictationStyleSource)
         if let b = bundle, let s = config.apps[b] { base = (s, .app) }
         else if let s = config.categories[cat] { base = (s, .category) }
         else { base = (config.fallback ?? DictationStyleConfig.smartDefault, .default) }
+        // a command line has no layout: Auto is Light there, unless the user set the app to it
+        if base.1 == .default, base.0 == .auto, DictationAppCategory.isTerminal(bundle: bundle) { base.0 = .light }
         if let e = explicit { return Decision(style: e.style, source: e.source, category: cat, base: base.0) }
         return Decision(style: base.0, source: base.1, category: cat, base: base.0)
     }
 
-    /// ⇧ / the island: Structured, or back from it to the take's own style (light when that was a list style too).
+    /// ⇧ / the island: Structured, or back from it to the take's own style (Light when that is Structured itself).
     public static func toggled(_ current: DictationStyle, base: DictationStyle) -> DictationStyle {
         guard current == .structured else { return .structured }
-        return base == .structured || base == .auto ? .light : base
+        return base == .structured ? .light : base
     }
 }
 
@@ -191,7 +203,8 @@ public enum DictationStyleVariant {
     public static let twoSentenceMaxContent = 16
 
     /// → the text for this category, and what changed ("final_punct", "blank_lines", "one_line").
-    public static func apply(_ text: String, category: DictationAppCategory, structured: Bool,
+    /// `terminal`: a multi-line paste runs or collapses there; an editor's chat or file takes paragraphs.
+    public static func apply(_ text: String, category: DictationAppCategory, structured: Bool, terminal: Bool = true,
                              dropFinalPunct: Bool = true) -> (text: String, changes: [String]) {
         var t = text
         var changes: [String] = []
@@ -201,7 +214,7 @@ public enum DictationStyleVariant {
             let squeezed = t.replacingOccurrences(of: #"\n[ \t]*\n[\n \t]*"#, with: "\n", options: .regularExpression)
             if squeezed != t { t = squeezed; changes.append("blank_lines") }
         case .code:
-            if !structured, t.contains("\n") {
+            if !structured, terminal, t.contains("\n") {
                 t = oneLine(t)
                 changes.append("one_line")
             }

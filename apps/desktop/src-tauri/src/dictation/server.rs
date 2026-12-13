@@ -8,7 +8,8 @@
 //! A server that stopped answering (the Mac's WarmServer.health / DictationASRFailure.hung): at key-down `ensure` pings
 //! it and looks at its CPU time — no answer and no CPU while the ping waited is stuck, and it is ended and started
 //! again; no answer but CPU moving is a model loading or a long decode, left alone. A request in flight is given up on
-//! once it has waited 3 s while the server's CPU stood still for 2 s (`call`); the server is then ended too.
+//! once it has waited 3 s while the server's CPU stood still for 2 s (`call`); the server is then ended too. Not a request
+//! that waits for a cloud service: the polish server answers pings meanwhile (polish.py `answer_beside`).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -288,6 +289,8 @@ pub fn call(
                 if Instant::now() >= deadline || give_up.is_some_and(|g| g()) {
                     return None;
                 }
+                let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+                let _ = rd.get_ref().set_read_timeout(Some(slice.min(left)));
                 if let Some(pid) = watch {
                     match cpu_seconds(pid) {
                         Some(c) if cpu_last.is_none_or(|l| c - l >= 0.005) => {

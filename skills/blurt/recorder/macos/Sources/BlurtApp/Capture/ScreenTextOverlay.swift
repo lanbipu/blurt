@@ -913,7 +913,7 @@ private final class BilingualDocumentView: NSView {
                 let (ts, tlm, ttc, tsz) = layoutBlock(pair.translation, font: transFont, color: fg, width: transW)
                 let transOrigin = CGPoint(x: transX, y: y)
                 let transH = ceil(tsz.height)
-                let accent: CGRect? = showAccent
+                let accentBar: CGRect? = showAccent
                     ? CGRect(x: padX, y: y + 1.5, width: Self.accentWidth, height: max(10, transH - 3))
                     : nil
                 y += transH
@@ -921,7 +921,7 @@ private final class BilingualDocumentView: NSView {
                 built.append(LaidOutPair(topY: topY, bottomY: y + (hasNext ? pairGap : 0),
                                          origStorage: os, origLM: olm, origTC: otc, origOrigin: origOrigin,
                                          transStorage: ts, transLM: tlm, transTC: ttc,
-                                         transOrigin: transOrigin, accentRect: accent, dividerY: divY))
+                                         transOrigin: transOrigin, accentRect: accentBar, dividerY: divY))
             }
 
             if hasNext {

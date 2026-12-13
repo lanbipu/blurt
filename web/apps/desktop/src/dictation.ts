@@ -4,11 +4,15 @@ import type { DictationEntry } from './api';
 import { i18n } from './i18n';
 
 export type DictationKeyId = 'right_ctrl' | 'fn' | 'right_option' | 'either_option';
+/** The dictation key: one of them, or a combination's spec as record.hotkeys writes it ("ctrl+Space", "F5"). */
+export type DictationPrimary = DictationKeyId | (string & {});
+
+export const isCombo = (v: unknown): v is string => typeof v === 'string' && (/^F\d{1,2}$/.test(v) || /^((ctrl|opt|shift|cmd)\+)+[^+]+$/.test(v));
 
 /** All dictation key choices on Windows / Linux, default first (trigger.rs Key::ALL). */
 export const DICTATION_KEYS: readonly DictationKeyId[] = ['right_ctrl', 'fn', 'right_option', 'either_option'];
 
-const DICTATION_KEY_CODES: Record<DictationKeyId, readonly string[]> = {
+const DICTATION_KEY_CODES: Record<string, readonly string[]> = {
   right_ctrl: ['ControlRight'],
   fn: ['Fn'],
   right_option: ['AltRight'],
@@ -35,35 +39,37 @@ export function parseDictationKey(v: unknown): DictationKeyId | null {
 }
 
 /** Normalise `record.dictation.key` from config.json to its canonical choice id (default: right_ctrl). */
-export function normDictationKey(v: unknown): DictationKeyId {
-  return parseDictationKey(v) ?? 'right_ctrl';
+export function normDictationKey(v: unknown): DictationPrimary {
+  return isCombo(v) ? v : parseDictationKey(v) ?? 'right_ctrl';
 }
 
-/** True when two choices share any physical keyboard code (e.g. right_option and either_option). */
-export function dictationKeyOverlaps(a: DictationKeyId, b: DictationKeyId): boolean {
+/** True when two choices share any physical keyboard code (e.g. right_option and either_option), or `b` is a modifier of
+ *  the combination `a`. */
+export function dictationKeyOverlaps(a: DictationPrimary, b: DictationKeyId): boolean {
+  if (isCombo(a)) return a.split('+').some((m) => (m === 'ctrl' && b === 'right_ctrl') || (m === 'opt' && b.endsWith('_option')));
   return DICTATION_KEY_CODES[a].some((c) => DICTATION_KEY_CODES[b].includes(c));
 }
 
 /** Choices eligible as the secondary shortcut alongside `primary` (excludes anything overlapping `primary`). */
-export function secondaryDictationKeys(primary: DictationKeyId): DictationKeyId[] {
+export function secondaryDictationKeys(primary: DictationPrimary): DictationKeyId[] {
   return DICTATION_KEYS.filter((k) => !dictationKeyOverlaps(primary, k));
 }
 
 /** Normalise `record.dictation.secondary_key`, dropping choices that overlap `primary`. */
-export function normSecondaryDictationKey(v: unknown, primary: DictationKeyId): DictationKeyId | null {
+export function normSecondaryDictationKey(v: unknown, primary: DictationPrimary): DictationKeyId | null {
   const k = parseDictationKey(v);
   return k && !dictationKeyOverlaps(primary, k) ? k : null;
 }
 
-/** True when a DOM KeyboardEvent.code ("ControlRight", "Fn", "AltRight", "AltLeft") belongs to primary or secondary. */
-export function matchesDictationCode(code: string, primary: DictationKeyId, secondary: DictationKeyId | null = null): boolean {
-  if (DICTATION_KEY_CODES[primary].includes(code)) return true;
+/** (A combination is a shortcut of the system's: it doesn't come here.) True when a DOM KeyboardEvent.code ("ControlRight", "Fn", "AltRight", "AltLeft") belongs to primary or secondary. */
+export function matchesDictationCode(code: string, primary: DictationPrimary, secondary: DictationKeyId | null = null): boolean {
+  if (DICTATION_KEY_CODES[primary]?.includes(code)) return true;
   const sec = normSecondaryDictationKey(secondary, primary);
   return sec !== null && DICTATION_KEY_CODES[sec].includes(code);
 }
 
 /** True when Right Ctrl is either the primary or secondary dictation shortcut (so Translate uses Left Ctrl). */
-export function usesRightCtrl(primary: DictationKeyId, secondary: DictationKeyId | null = null): boolean {
+export function usesRightCtrl(primary: DictationPrimary, secondary: DictationKeyId | null = null): boolean {
   return primary === 'right_ctrl' || normSecondaryDictationKey(secondary, primary) === 'right_ctrl';
 }
 
@@ -219,7 +225,7 @@ const APP_NAMES_ZH: Record<string, string> = {
   feishu: '飞书', dingtalk: '钉钉', wxwork: '企业微信', qq: 'QQ',
 };
 
-export function appName(e: DictationEntry): string | null {
+export function appName(e: { app?: string | null; bundle?: string | null; app_name?: unknown }): string | null {
   // the apps this page knows by name, in the page's language (Notepad in English, 记事本 in Chinese — the name kept at
   // the take is in the language Windows had then); else Windows' own name kept at the take (the exe's FileDescription)
   const raw = (e.app ?? e.bundle ?? '').replace(/\.exe$/i, '').trim();

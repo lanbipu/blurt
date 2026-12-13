@@ -160,6 +160,18 @@ def test_feedback_never_sends_screen_even_with_context_enabled(home, tmp_path, m
     assert "screen" not in by_hid["t-both"]["context"]
 
 
+def test_saved_info_stays_here(home, tmp_path):
+    (home / "dictation" / "saved.json").write_text(json.dumps([{"id": "a", "name": "the app", "text": "Claude Code"},
+                                                               {"id": "b", "name": "x", "text": "Use"}]))
+    out = tmp_path / "r.zip"
+    F.build(["t-1"], True, out, "1", "1")
+    with zipfile.ZipFile(out) as z:
+        h = z.read("history.jsonl").decode()
+    assert "Claude Code" not in h and "Use the app." in h       # (a text under 4 characters would hit by chance)
+    (home / "dictation" / "saved.json").write_text("broken")
+    F.build(["t-1"], True, out, "1", "1")
+
+
 def test_preview_cli_and_unknown_ids(home):
     env = {**os.environ, "BLURT_HOME": str(home)}
     run = lambda *a: subprocess.run([sys.executable, str(SCRIPTS / "feedback.py"), *a], capture_output=True, text=True, env=env)  # noqa: E731

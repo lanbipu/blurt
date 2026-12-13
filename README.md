@@ -45,7 +45,7 @@ curl -fsSL https://blurt.work/install.sh | sh
 ```
 
 On macOS 26 dictation works right away with the Mac's own speech recognition. For better accuracy and offline use, download a speech model
-(2.5 GB) in Settings → Models. On macOS 13–15, download a model or add a cloud model key first. Local models
+(2.5 GB) in Settings → Models & API. On macOS 13–15, download a model or add a cloud model key first. Local models
 need Apple silicon; Macs with 8 GB use a smaller speech model and don't polish locally.
 
 ## What it does
@@ -80,7 +80,7 @@ Without the app, the skill works on its own: `npx skills add AGIHunt/blurt -g`.
 
 ## Remote Control
 
-On the computer you want to control, open Settings → Remote Control → Add Device…. Scan the code with your phone, or paste the pairing link on
+On the computer you want to control, open Remote Control → Add Device…. Scan the code with your phone, or paste the pairing link on
 another computer. When both show the same digits, click Allow on the computer.
 
 - **Phone to computer**: an iPhone, iPad, or Android phone or tablet controls a Mac, Windows or Linux computer. The phone's talk key dictates on
@@ -119,7 +119,7 @@ More:
 
 ## Community
 
-Questions, feedback and release news are in the WeChat group 口喷鸡狂喷群. To join, reply 口喷 to the WeChat account AGI Hunt. Bugs and ideas
+Questions, feedback and release news are in the WeChat group Blurt 用户群. To join, reply blurt to the WeChat account AGI Hunt. Bugs and ideas
 are welcome as [GitHub issues](https://github.com/AGIHunt/blurt/issues).
 
 <p align="center"><sub>MIT · Made by <a href="https://github.com/AGIHunt">AGI Hunt</a></sub></p>
