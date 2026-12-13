@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Sync local Blurt feature branch with upstream (AGIHunt/blurt), run tests, build a self-contained
 # Blurt.app (without Sparkle auto-update so official pushes never overwrite local features), sign with
-# a persistent local Code Signing certificate ("Blurt Local" by default, falling back to fixed
-# bundle-id ad-hoc signing) so macOS TCC permissions survive every rebuild, and install to
-# /Applications/Blurt.app.
+# an Apple Development certificate (else the self-signed "Blurt Local", else fixed bundle-id ad-hoc signing)
+# so macOS TCC permissions survive every rebuild, and install to /Applications/Blurt.app.
+# Only a certificate from Apple carries a team: the keychain then lets every build read the app's keys. For any
+# other signature it allows one exact build at a time, and asks for the password again after each install.
 #
 # Environment:
-#   BLURT_LOCAL_SIGN_IDENTITY  Code signing identity name or SHA-1 (default: "Blurt Local")
+#   BLURT_LOCAL_SIGN_IDENTITY  Code signing identity name or SHA-1 (default: "Apple Development: …", else "Blurt Local");
+#                              "-" signs ad-hoc
 #
 # Usage:
 #   scripts/sync-and-build-local.sh                  # fetch upstream, rebase current branch, test, build & install
@@ -36,7 +38,7 @@ while [ $# -gt 0 ]; do
     --build-only) MODE="build" ;;
     --no-install) INSTALL=0 ;;
     --skip-tests) RUN_TESTS=0 ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -186,11 +188,19 @@ cat > "$ENT" <<'PLIST'
 </dict></plist>
 PLIST
 
-WANT_SIGN=${BLURT_LOCAL_SIGN_IDENTITY:-Blurt Local}
+WANT_SIGN=${BLURT_LOCAL_SIGN_IDENTITY:-}
 SIGN_HASH=""
-if [ "$WANT_SIGN" != "-" ]; then
-  SIGN_HASH=$(security find-identity -v -p codesigning 2>/dev/null \
-    | awk -v target="$WANT_SIGN" '$2 ~ /^[0-9A-Fa-f]{40}$/ && ($2 == target || index($0, "\"" target "\"") > 0) { print $2; exit }')
+IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
+if [ -z "$WANT_SIGN" ]; then
+  WANT_SIGN="Apple Development"
+  SIGN_HASH=$(awk '$2 ~ /^[0-9A-Fa-f]{40}$/ && index($0, "\"Apple Development: ") > 0 { print $2; exit }' <<<"$IDENTITIES")
+  if [ -z "$SIGN_HASH" ]; then
+    WANT_SIGN="Blurt Local"
+    warn "No Apple Development certificate — the keychain will ask for the password again after each install, and macOS permissions given to a build signed with one need granting again"
+  fi
+fi
+if [ -z "$SIGN_HASH" ] && [ "$WANT_SIGN" != "-" ]; then
+  SIGN_HASH=$(awk -v target="$WANT_SIGN" '$2 ~ /^[0-9A-Fa-f]{40}$/ && ($2 == target || index($0, "\"" target "\"") > 0) { print $2; exit }' <<<"$IDENTITIES")
 fi
 
 if [ -n "$SIGN_HASH" ]; then
