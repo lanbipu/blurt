@@ -1019,7 +1019,10 @@ impl DictationTrigger {
 
     /// A modifier changed: the Mac's flagsChanged.
     fn flags_changed(&mut self, code: u32, t: f64) -> Vec<Output> {
-        if self.key.combo().is_some_and(|c| c.owns(code)) {
+        // while the second key is held, the combination's modifiers are what they are for any other key: the toggles in
+        // push-to-talk, another key joining a press
+        let second_held = self.state != State::Idle && self.holding_code != COMBO;
+        if !second_held && self.key.combo().is_some_and(|c| c.owns(code)) {
             return self.own_modifier(code, t);
         }
         let down = self.held & Key::down_mask(code) != 0;
@@ -1035,6 +1038,10 @@ impl DictationTrigger {
                 return self.other_input(t);
             }
             if self.state == State::WaitRelease {
+                // the combination's release comes as a press of its own (`Event::Press`), never as a modifier's
+                if self.holding_code == COMBO && self.is_active_key(COMBO) {
+                    return vec![];
+                }
                 let other_down = self.active_held_code_except(code);
                 if self.holding_code != code {
                     if self.is_active_key(self.holding_code) && self.held & Key::down_mask(self.holding_code) != 0 {
@@ -3288,6 +3295,24 @@ mod tests {
         assert_eq!(run("hot-down@0 key:67@60 hot-up@120"), [Arm]);
         assert_eq!(run("hot-down@0 tick@510 key:67@700 hot-up@900"), [Arm, Start, Cancel]);
         assert_eq!(run("hot-down@0 hot-up@100 key:32@200 hot-down@300 hot-up@400"), [Arm, Start, Stop]);
+    }
+
+    #[test]
+    fn a_second_key_beside_a_combination_keeps_its_own_rules() {
+        let mut t = DictationTrigger::with_secondary(combo(0x20, &["ctrl", "shift"]), Some(Key::Fn), Mode::Auto);
+        // push-to-talk on the second key: the combination's Shift and Ctrl are the toggles they are for any key
+        assert_eq!(t.run("fn-down@0 tick@510"), [Arm, Start]);
+        assert_eq!(t.run("shift-down@900 shift-up@980"), [Style]);
+        assert_eq!(t.run("ctrl-down@1500 ctrl-up@1580"), [Translate]);
+        assert_eq!(t.run("fn-up@3000"), [Stop]);
+        // … and one that joins before anything started makes the press a shortcut
+        assert_eq!(t.run("fn-down@5000 ctrl-down@5050 ctrl-up@5080 fn-up@5120"), [Arm]);
+        assert!(!t.active());
+        // the combination cancelled while still held: the second key doesn't end the wait
+        assert_eq!(t.run("hot-down@7000 tick@7510 key:67@7700"), [Arm, Start, Cancel]);
+        assert_eq!(t.run("fn-down@7800 fn-up@7900 hot-up@8000"), []);
+        assert!(!t.active());
+        assert_eq!(t.run("fn-down@9000 fn-up@9080"), [Arm, Start]);
     }
 
     #[test]

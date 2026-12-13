@@ -861,6 +861,25 @@ final class DictationTriggerTests: XCTestCase {
         XCTAssertTrue(t.active)
     }
 
+    func testASecondKeyBesideACombinationKeepsItsOwnRules() throws {
+        let combo = try XCTUnwrap(DictationTrigger.Key(rawValue: "cmd+shift+Space"))
+        var t = DictationTrigger(key: combo, secondaryKey: .fn, mode: .auto)
+        XCTAssertEqual(t.activeKeys, [combo, .fn])
+        // push-to-talk on the second key: the combination's ⇧ and ⌘ are the toggles they are for any key
+        XCTAssertEqual(t.run("fn-down@0 tick@510"), [.arm, .start])
+        XCTAssertEqual(t.run("shift-down@900 shift-up@980"), [.style])
+        XCTAssertEqual(t.run("cmd-down@1500 cmd-up@1580"), [.translate])
+        XCTAssertEqual(t.run("fn-up@3000"), [.stop])
+        // … and one that joins before anything started makes the press a shortcut
+        XCTAssertEqual(t.run("fn-down@5000 cmd-down@5050 cmd-up@5080 fn-up@5120"), [.arm])
+        XCTAssertFalse(t.active)
+        // the combination cancelled while still held: the second key doesn't end the wait
+        XCTAssertEqual(t.run("hot-down@7000 tick@7510 key:8@7700"), [.arm, .start, .cancel])
+        XCTAssertEqual(t.run("fn-down@7800 fn-up@7900 hot-up@8000"), [])
+        XCTAssertFalse(t.active)
+        XCTAssertEqual(t.run("fn-down@9000 fn-up@9080"), [.arm, .start])
+    }
+
     func testDualKeysEitherOptionWithFn() {
         var t = DictationTrigger(key: .fn, secondaryKey: .eitherOption, mode: .auto)
         // Left Option starts, Fn stops

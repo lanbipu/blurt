@@ -706,7 +706,7 @@ impl Engine {
     /// Clicks are heard only while something needs to know of one.
     pub(super) fn watch_clicks(&self) {
         let dictating = self.take.is_some() || !self.flight.is_empty() || line().lock().unwrap().busy();
-        let shortcut = self.trigger.key == Key::RightCtrl && self.trigger.key_held(); // Ctrl-click
+        let shortcut = self.trigger.uses_right_ctrl() && self.trigger.key_held(); // Ctrl-click, also as the second key
         keys_win::watch_clicks(dictating || shortcut || self.edits.wants_clicks());
     }
 }

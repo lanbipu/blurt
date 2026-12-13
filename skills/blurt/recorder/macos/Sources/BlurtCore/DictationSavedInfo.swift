@@ -105,6 +105,16 @@ public enum DictationSavedInfo {
         return cjk(a) && latin(b) || latin(a) && cjk(b)
     }
 
+    /// `text` ends with what is kept under a name: its last mark is the content's own ("Acme Corp."), not a sentence's that
+    /// a short dictation drops.
+    public static func endsWithContent(_ text: String, _ items: [SavedInfo]) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return items.contains {
+            let c = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !c.isEmpty && t.hasSuffix(c)
+        }
+    }
+
     /// What is kept, taken out of a text that goes to a cloud service (the field around the cursor, the last dictations):
     /// its name instead. Short content (under 4 characters) would hit by chance and is left alone.
     public static func mask(_ text: String, _ items: [SavedInfo]) -> String {

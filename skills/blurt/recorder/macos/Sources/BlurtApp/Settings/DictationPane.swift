@@ -40,6 +40,7 @@ final class DictationSettings: ObservableObject {
     @Published var inputMonitoring = DictationKeys.inputMonitoring
     @Published var accessibility = DictationKeys.accessibility
     @Published var tap = Dictation.shared.tapInstalled
+    @Published var secondaryHeard = Dictation.shared.secondaryHeard
     @Published var listener = Dictation.shared.listenerKind
     @Published var lastOther = Dictation.shared.lastKeyFromOtherApp
     @Published var mic = SystemAccess.state(.microphone)
@@ -77,6 +78,8 @@ final class DictationSettings: ObservableObject {
         if ff != fnFiltering { fnFiltering = ff }
         if fu != fnUsage { fnUsage = fu; emit(["event": "dictation_pane", "fn_usage": fu?.rawValue ?? NSNull()]) }
         if fa != fnApps { fnApps = fa }
+        let sh = Dictation.shared.secondaryHeard
+        if sh != secondaryHeard { secondaryHeard = sh }
         if t != tap {
             tap = t
             emit(["event": "dictation_pane", "tap": t])
@@ -708,6 +711,11 @@ struct DictationPane: View {
                     }
                 } else if !m.tap, m.key.combo == nil {      // a combination that doesn't work: its row says why
                     SettingsNotice(title: T("dictation.status.off", Dictation.keyInline(m.key, m.secondaryKey)), detail: T("dictation.status.off.detail")) {
+                        Button(T("dictation.status.fix")) { Dictation.shared.openSetup(from: "dictation") }
+                    }
+                } else if !m.secondaryHeard, Dictation.shared.deferredTo == nil, let second = m.secondaryKey {
+                    // the combination works by itself; the key beside it needs the listener
+                    SettingsNotice(title: T("dictation.status.off", Dictation.keyInline(second, nil)), detail: T("dictation.status.off.detail")) {
                         Button(T("dictation.status.fix")) { Dictation.shared.openSetup(from: "dictation") }
                     }
                 } else if m.usesFn, FnUsage.clashes(m.fnUsage) {

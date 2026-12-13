@@ -118,9 +118,16 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
   const key = normDictationKey(d.key);
   const rightCtrl = usesRightCtrl(key, normSecondaryDictationKey(d.secondary_key, key));
   // the window passes the keys on while it has the focus (App.tsx): it reads them again
+  const keysChanged = () => window.dispatchEvent(new Event('blurt:dictation-key'));
   const setKeys = async (patch: Record<string, unknown>) => {
     await set(patch);
-    window.dispatchEvent(new Event('blurt:dictation-key'));
+    keysChanged();
+  };
+  // a recorded key is already in the file (api.setShortcut): only read it back — `d` here is from before it, and writing
+  // it would put the old key back
+  const keysRecorded = async () => {
+    await save({});
+    keysChanged();
   };
   const portal = portalKey !== null;
   // the key as a sentence names it ("the right Ctrl key", "the right Ctrl key or the Fn key", or GNOME's "Menu")
@@ -190,7 +197,7 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
               </Row>
             ) : (
               <>
-                <DictationKeyRow d={d} onPick={(v) => void setKeys({ key: v, secondary_key: normSecondaryDictationKey(d.secondary_key, normDictationKey(v)) ?? undefined })} reload={() => setKeys({})} />
+                <DictationKeyRow d={d} onPick={(v) => void setKeys({ key: v, secondary_key: normSecondaryDictationKey(d.secondary_key, normDictationKey(v)) ?? undefined })} reload={keysRecorded} />
                 <SecondaryKeyRow d={d} onPick={(v) => void setKeys({ secondary_key: v })} />
               </>
             )}

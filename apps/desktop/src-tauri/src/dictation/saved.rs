@@ -147,6 +147,13 @@ pub fn filled(text: &str, hits: &[Hit], fill: &[bool]) -> String {
     out
 }
 
+/// `text` ends with what is kept under a name: its last mark is the content's own ("Acme Corp."), not a sentence's that a
+/// short dictation drops.
+pub fn ends_with_content(text: &str, items: &[Info]) -> bool {
+    let t = text.trim_end();
+    items.iter().map(|i| i.text.trim()).any(|c| !c.is_empty() && t.ends_with(c))
+}
+
 /// What is kept, taken out of a text that goes to a service (the field around the cursor, the last dictations): its name
 /// instead. Short content (under 4 characters) would hit by chance and is left alone.
 pub fn mask(text: &str, items: &[Info]) -> String {
@@ -291,6 +298,18 @@ mod tests {
             let fill = vec![c["fill"] == true; h.len()];
             assert_eq!(filled(text, &h, &fill), c["want"].as_str().unwrap());
         }
+    }
+
+    #[test]
+    fn the_contents_own_last_mark_is_told_from_a_sentences() {
+        let i = |text: &str| Info { id: "x".into(), name: "公司".into(), text: text.into() };
+        let items = [i("Acme Corp."), i("示例路 1 号")];
+        assert!(ends_with_content("Acme Corp.", &items));
+        assert!(ends_with_content("写上 Acme Corp. ", &items));
+        assert!(!ends_with_content("写上 Acme Corp.。", &items));
+        assert!(!ends_with_content("寄到示例路 1 号。", &items));
+        assert!(!ends_with_content("好的。", &items));
+        assert!(!ends_with_content("好的。", &[]));
     }
 
     #[test]

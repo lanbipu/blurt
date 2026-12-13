@@ -1281,6 +1281,8 @@ final class DictationStream {
             let used = oneAnswer || !onlyForLists || s?["list"] as? Bool == true
             if oneAnswer {
                 r.text = DictationStream.after(head, t)      // the words and the layout are one answer: typed as it is
+                // prose is Light's text too (⌥L and Undo go back to it, as typed); a list isn't, Light is made when asked
+                r.hasLight = DictationStitch.listLines(r.text) < 2
             } else if light, !fromCloud, let l = s?["raw"] as? String, !l.isEmpty {
                 r.text = DictationStream.after(head, l)      // the local model answered: its Light text, before the list
                 r.hasLight = true

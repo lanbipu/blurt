@@ -690,6 +690,8 @@ final class Dictation {
     /// The key is heard in other apps: a tap made with Input Monitoring, or the Accessibility monitor — a combination's
     /// Carbon hot key needs neither.
     var tapInstalled: Bool { trigger.key.combo == nil ? keys.installed : Hotkeys.shared.dictationState.worksInMenu }
+    /// Beside a combination, the second key still needs the listener (`tapInstalled` is only about the combination).
+    var secondaryHeard: Bool { trigger.key.combo == nil || trigger.secondaryKey == nil || keys.installed }
     var listenerKind: DictationListenerKind { keys.kind }
     /// The active keys heard now, as published to other running Blurts: a modifier through the listener, a combination
     /// through its hot key.

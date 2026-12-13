@@ -331,5 +331,5 @@ dogfood 的发现在 `promo/cases/dogfood-win-2026-11-02/dictation/`（修复前
 ## 2026-12-10 补齐风格变体与「听写内容较短时，去掉句末标点」
 
 - **移植 `DictationStyleVariant`（`apps/desktop/src-tauri/src/dictation/style.rs`）**：补齐桌面端缺失的风格变体——聊天类合并连续空行（`blank_lines`）、代码和终端类非列表多行压成一行（`one_line`），并在 `engine.rs` 的 `deliver`、`LastPaste::version` 与 `reformat`（含已编辑文本重排）统一接入。
-- **全局简短听写去句末标点（`record.dictation.drop_final_punct`，默认开启）**：在全部 App 和全部风格（原话 / 轻度润色 / 结构化 / 自动及翻译）下，对单句 ≤ 50 内容单元或 2 句极短内容 ≤ 16 单元（如“OK。好的。”、“好的。执行这个任务。”）去掉句末 `。 . ！ ! ？ ?`；多句/长段、换行/列表、省略号（`...` / `……` / `。。`）、缩写（`e.g.`、`U.S.`、`a.m.`）以及光标同行后方仍有文字时（`fit::has_text_after_cursor`）保持原样。与 Mac / Python 共享 `tests/fixtures/dictation_final_punct.jsonl` 夹具。
+- **全局简短听写去句末标点（`record.dictation.drop_final_punct`，默认开启）**：在全部 App 和全部风格（原话 / 轻度润色 / 结构化 / 自动及翻译）下，对单句 ≤ 50 内容单元或 2 句极短内容 ≤ 16 单元（如“OK。好的。”、“好的。执行这个任务。”）去掉句末 `。 . ！ ! ？ ?`；多句/长段、换行/列表、省略号（`...` / `……` / `。。`）、缩写（`e.g.`、`U.S.`、`a.m.`）、以常用信息内容结尾且标点属于该内容时（“Acme Corp.”，`saved::ends_with_content`）以及光标同行后方仍有文字时（`fit::has_text_after_cursor`）保持原样。与 Mac / Python 共享 `tests/fixtures/dictation_final_punct.jsonl` 夹具。
 - **设置项**：桌面端 `DictationSettings.tsx` 与 `catalog.ts` 新增「听写内容较短时，去掉句末标点」开关（置于「按 App 类型」下方、全风格可见），并移除聊天类描述里重复的「只有一句话时不加句号」。

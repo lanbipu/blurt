@@ -421,7 +421,9 @@ public struct DictationTrigger {
 
     public mutating func handle(_ e: Event) -> [Output] {
         switch e {
-        case let .flags(code, _, _) where key.ownsModifier(code):
+        // while the second key is held, the combination's modifiers are what they are for any other key: the toggles in
+        // push-to-talk, another key joining a press
+        case let .flags(code, _, _) where key.ownsModifier(code) && (state == .idle || holdingCode == DictationTrigger.comboCode):
             return ownModifier(e, code)
         case let .press(down, t):
             // the second key is held: the combination is another key joining it, not a press of its own
@@ -439,6 +441,8 @@ public struct DictationTrigger {
                 if case let .down(_, _, held) = state, held != code { return otherInput(t) }
                 if state == .holding, holdingCode != code { return otherInput(t) }
                 if state == .waitRelease {
+                    // the combination's release comes as a press of its own (`.press`), never as a modifier's
+                    if holdingCode == DictationTrigger.comboCode, isActiveKey(code: holdingCode) { return [] }
                     let otherDown = keyCodes.first { $0 != code && Key.isDown($0, flags) }
                     if holdingCode != code {
                         if keyCodes.contains(holdingCode) && Key.isDown(holdingCode, flags) { return [] }

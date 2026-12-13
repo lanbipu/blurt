@@ -62,6 +62,9 @@ Fn down ──▶ DictationTrigger ── arm ──▶ the mic opens now (MicEn
     press, and Fn permission / clash checks apply. Multi-instance registration publishes `dictation_keys` alongside
     `dictation` and checks physical keyCode overlap. A combination or an F-key
     can be the primary key beside a modifier that is not one of its own; the secondary key is always a modifier alone.
+    While the secondary key is held, the combination's own modifiers are any other modifier (⇧ / ⌘ toggle in
+    push-to-talk, any of them spoils a tap); the combination works without a permission, the secondary key doesn't, so
+    Settings → Dictation says when only that one isn't heard (`Dictation.secondaryHeard`).
   - Migration: `record.dictation.key` unset = Fn. ≤ 0.8 stored nothing for right ⌥ (the old default), so a user who
     never changed the key gets Fn; any key picked from now on is stored explicitly, the default included.
   - Stored by name (`right_command`), a combination by its spec (`ctrl+Space`, `F5`: the grammar of `record.hotkeys`).
@@ -1865,8 +1868,9 @@ default in every app but a terminal since 2026-12-11** (§Auto); Light, the defa
   (`。 . ！ ! ？ ?`): 1 sentence ≤ 50 content units (`DictationStitch.contentUnits`: CJK = 1, non-CJK unit = 2), or 2
   very short sentences ≤ 16 content units (e.g., 「OK。好的。」, 「好的。执行这个任务。」). Longer single sentences,
   longer 2-sentence takes, ≥ 3 sentences, multi-line / structured list output, ellipses (`...` / `……` / `。。`),
-  initialisms (`e.g.`, `U.S.`, `a.m.`), and insertions where text continues on the same line after the cursor
-  (`DictationFit.hasTextAfterCursor`) keep their ending punctuation (leaving mid-sentence cursor fitting and tail
+  initialisms (`e.g.`, `U.S.`, `a.m.`), a text that ends with saved info whose own last character the mark is
+  ("Acme Corp.", `DictationSavedInfo.endsWithContent`), and insertions where text continues on the same line after the
+  cursor (`DictationFit.hasTextAfterCursor`) keep their ending punctuation (leaving mid-sentence cursor fitting and tail
   overlaps intact). Layout and mechanical punctuation only.
 - **The structuring pass** (`polish.py` `Engine.structure`, `SYSTEM_STRUCTURE` + 9 examples, its own cached prefix):
   1. resolve self-corrections (§Self-corrections); 2. lists only when the speaker really enumerates — counts off points

@@ -21,6 +21,16 @@ final class DictationSavedInfoTests: XCTestCase {
         }
     }
 
+    func testTheContentsOwnLastMarkIsToldFromASentences() {
+        let items = [SavedInfo(id: "c", name: "公司", text: "Acme Corp."), office]
+        XCTAssertTrue(DictationSavedInfo.endsWithContent("Acme Corp.", items))
+        XCTAssertTrue(DictationSavedInfo.endsWithContent("写上 Acme Corp. ", items))
+        XCTAssertFalse(DictationSavedInfo.endsWithContent("写上 Acme Corp.。", items))
+        XCTAssertFalse(DictationSavedInfo.endsWithContent("寄到上海市示例路 1 号 5 楼。", items))
+        XCTAssertFalse(DictationSavedInfo.endsWithContent("好的。", items))
+        XCTAssertFalse(DictationSavedInfo.endsWithContent("好的。", []))
+    }
+
     func testTheStore() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("saved-\(UUID().uuidString)")
         setenv("BLURT_HOME", dir.path, 1)

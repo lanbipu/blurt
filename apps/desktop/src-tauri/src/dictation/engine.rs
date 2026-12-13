@@ -1084,9 +1084,19 @@ fn prewarm(runner: &crate::scripts::Runner) {
     ASR_LOADING.store(false, SeqCst);
 }
 
+/// The first key as the trigger hears it. GNOME's one shortcut comes as a modifier's code (keys_linux.rs `portal_key`), and
+/// a combination has none: right Ctrl stands for it there, as `KeyMask::first_code` sends it.
+fn trigger_key(p: &Prefs) -> Key {
+    #[cfg(target_os = "linux")]
+    if keys_win::mode() == "portal" && p.key.combo().is_some() {
+        return Key::RightCtrl;
+    }
+    p.key
+}
+
 /// The trigger as the settings say (key, mode, double-tap send, Shift / Ctrl single or double).
 fn make_trigger(p: &Prefs) -> DictationTrigger {
-    let mut t = DictationTrigger::with_secondary(p.key, p.secondary_key, p.mode);
+    let mut t = DictationTrigger::with_secondary(trigger_key(p), p.secondary_key, p.mode);
     t.double_tap_window = DictationTrigger::window(keys_win::double_tap_window());
     t.modifier_tap_shift = p.modifier_tap_shift;
     t.modifier_tap_command = p.modifier_tap_command;
@@ -1323,7 +1333,7 @@ impl Engine {
         if self.rebuild && self.take.is_none() && !self.trigger.armed_down() {
             self.rebuild = false;
             self.trigger.apply_prefs(
-                self.prefs.key,
+                trigger_key(&self.prefs),
                 self.prefs.secondary_key,
                 self.prefs.mode,
                 self.prefs.double_tap_send,
@@ -1331,7 +1341,7 @@ impl Engine {
                 self.prefs.modifier_tap_shift,
                 self.prefs.modifier_tap_command,
             );
-            let active = active_code_bits(self.prefs.key_mask());
+            let active = active_code_bits(self.trigger.key_mask());
             self.held_ours &= active;
             self.forwarded_ours &= active;
             for (slot, ts) in self.last_hook_ours.iter_mut().enumerate() {
@@ -3650,7 +3660,7 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
     let into_exe = now.as_ref().map(|f| f.exe.as_str()).or(exe.as_deref());
     let drop_on = cfg().get("drop_final_punct").and_then(Value::as_bool).unwrap_or(true);
     let (styled_text, style_variant) =
-        super::style::apply_variant(&p.text, apps::category(into_exe), terminal, p.list, drop_on && !keep_final_punct);
+        super::style::apply_variant(&p.text, apps::category(into_exe), terminal, p.list, drops_final_punct(&p.text, drop_on, keep_final_punct));
     let mut text = styled_text.clone();
     let mut fitted: Vec<&'static str> = vec![];
     if let Some(c) = cursor_ctx {
@@ -3935,6 +3945,12 @@ fn fill_saved(id: &str, text: &str) -> String {
     saved::filled(text, &hits, &yes)
 }
 
+/// Whether a short dictation's final mark goes from `text` (record.dictation.drop_final_punct, `on`): not when text follows
+/// at the cursor (`keep`), nor when the mark is saved info's own ("Acme Corp.").
+pub(super) fn drops_final_punct(text: &str, on: bool, keep: bool) -> bool {
+    on && !keep && !saved::ends_with_content(text, &saved::load())
+}
+
 /// An app's name in a line ("Structured stays on in Notepad"): Windows' own name for it (insert_win `app_name`), else
 /// its executable without ".exe".
 fn display_name(f: &Front) -> String {
@@ -4048,7 +4064,7 @@ impl LastPaste {
             Style::Structured | Style::Auto => self.structured.as_ref(),
         }?;
         let list = s.structures() && stitch::list_lines(t) >= 2;
-        let drop = drop_final_punct_on && !self.keep_final_punct;
+        let drop = drops_final_punct(t, drop_final_punct_on, self.keep_final_punct);
         Some(super::style::apply_variant(t, self.category, self.terminal, list, drop).0)
     }
 
@@ -4227,7 +4243,8 @@ fn reformat(app: AppHandle, to: Option<Style>, undo: bool) {
                     let r = polish(&runner, &edited, &Ask { heard: false, ..lp.ask(style) });
                     if !r.fell_back && r.polished.is_some() {
                         let list = stitch::list_lines(&r.text) >= 2;
-                        out = super::style::apply_variant(&r.text, lp.category, lp.terminal, list, drop_on && !lp.keep_final_punct).0;
+                        let drop = drops_final_punct(&r.text, drop_on, lp.keep_final_punct);
+                        out = super::style::apply_variant(&r.text, lp.category, lp.terminal, list, drop).0;
                     }
                 }
                 ins::set_text(&out);
@@ -4578,7 +4595,9 @@ fn polish(runner: &crate::scripts::Runner, raw: &str, ask: &Ask) -> Polished {
     let variant = ask.variant();
     let mut out = Polished::plain(raw, variant);
     // Verbatim types what the speech model wrote (record.dictation.polish off is Verbatim everywhere)
-    if raw.trim().is_empty() || stitch::nothing_to_polish(raw) || !ask.style.polishes() || cfg().get("polish").and_then(Value::as_str) == Some("off") {
+    // a word or two has nothing to polish, but in a terminal it can be a command ("Git status." → "git status")
+    let short = variant != Some("terminal") && stitch::nothing_to_polish(raw);
+    if raw.trim().is_empty() || short || !ask.style.polishes() || cfg().get("polish").and_then(Value::as_str) == Some("off") {
         return out;
     }
     let Some(cloud) = super::cloud::payload("polish") else { return out };
