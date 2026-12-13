@@ -15,27 +15,46 @@ pub fn due(seconds: f64, mid_sentence: bool) -> bool {
 
 /// The service's text for a part, when it is back.
 #[derive(Clone, Default)]
-pub struct Answer(Arc<(Mutex<Option<Option<Laid>>>, Condvar)>);
+pub struct Answer(Arc<(Mutex<Option<Laid>>, Condvar)>);
 
-/// What came back for a part.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What came back for a part, and what the history keeps of it: how long its requests took, the words it used and put back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Laid {
-    pub text: String,
+    /// None: refused
+    pub text: Option<String>,
     pub model: Option<String>,
+    pub timings: Vec<serde_json::Value>,
+    pub terms: Vec<String>,
+    pub repaired: Vec<String>,
+    pub unspoken: Vec<String>,
+}
+
+impl Laid {
+    /// The next part's records after these (its text and model are the caller's).
+    pub fn add(&mut self, next: Laid) {
+        self.timings.extend(next.timings);
+        self.repaired.extend(next.repaired);
+        for (all, more) in [(&mut self.terms, next.terms), (&mut self.unspoken, next.unspoken)] {
+            for t in more {
+                if !all.contains(&t) {
+                    all.push(t);
+                }
+            }
+        }
+    }
 }
 
 impl Answer {
-    /// None: refused.
-    pub fn set(&self, a: Option<Laid>) {
+    pub fn set(&self, a: Laid) {
         *self.0 .0.lock().unwrap() = Some(a);
         self.0 .1.notify_all();
     }
 
-    /// Waits for it until `until`; None: refused, or not back yet.
+    /// Waits for it until `until`; None: not back yet.
     pub fn wait(&self, until: Instant) -> Option<Laid> {
         let g = self.0 .0.lock().unwrap();
         let left = until.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-        self.0 .1.wait_timeout_while(g, left, |a| a.is_none()).unwrap().0.clone().flatten()
+        self.0 .1.wait_timeout_while(g, left, |a| a.is_none()).unwrap().0.clone()
     }
 }
 
@@ -73,17 +92,31 @@ mod tests {
         let a = Answer::default();
         assert_eq!(a.wait(Instant::now()), None);
         let b = a.clone();
-        let laid = Laid { text: "x".into(), model: None };
+        let laid = Laid { text: Some("x".into()), ..Laid::default() };
         let l = laid.clone();
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            b.set(Some(l));
+            b.set(l);
         });
         assert_eq!(a.wait(Instant::now() + Duration::from_secs(5)), Some(laid));
         t.join().unwrap();
         let refused = Answer::default();
-        refused.set(None);
-        assert_eq!(refused.wait(Instant::now() + Duration::from_secs(5)), None);
+        refused.set(Laid::default());
+        assert_eq!(refused.wait(Instant::now() + Duration::from_secs(5)).unwrap().text, None);
+    }
+
+    #[test]
+    fn every_parts_records_are_kept() {
+        let part = |ms: u64, terms: &[&str]| Laid {
+            timings: vec![serde_json::json!({"total_ms": ms})],
+            terms: terms.iter().map(|t| t.to_string()).collect(),
+            ..Laid::default()
+        };
+        let mut all = Laid::default();
+        all.add(part(900, &["Blurt"]));
+        all.add(part(700, &["Blurt", "Codex"]));
+        assert_eq!(all.timings.iter().map(|t| t["total_ms"].as_u64().unwrap()).collect::<Vec<_>>(), [900, 700]);
+        assert_eq!(all.terms, ["Blurt", "Codex"]);
     }
 
     #[test]

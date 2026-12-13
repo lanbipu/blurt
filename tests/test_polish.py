@@ -1319,6 +1319,43 @@ class Stage6ServeConcurrency(unittest.TestCase):
         self.assertFalse(polish.SERVE_FILE.exists())
 
 
+class SavedInfoAnswers(unittest.TestCase):
+    """polish.py `saved`: who is asked, and how long it takes (the app waits 2 s)."""
+    ITEMS = [{"before": "寄到", "name": "公司地址", "after": "，电话留手机号"}, {"before": "寄到公司地址，电话留", "name": "手机号", "after": ""}]
+    CLOUD = {"provider": "deepseek", "key": "k"}
+
+    def ask(self, complete, model=None, cloud=CLOUD):
+        import polish_cloud
+        eng = polish.Engine()
+        eng.model = model
+        with mock.patch.object(polish, "selected", return_value="local"), mock.patch.object(eng, "load") as load, \
+             mock.patch.object(eng, "_insert_margin", return_value=1.0), mock.patch.object(polish_cloud, "complete", side_effect=complete):
+            return eng.saved(self.ITEMS, cloud), load
+
+    def test_a_service_is_asked_rather_than_a_model_that_would_have_to_load(self):
+        insert = lambda *a, **k: {"text": "insert"}  # noqa: E731
+        res, load = self.ask(insert)
+        self.assertEqual((res["insert"], res.get("cloud")), ([True, True], True))
+        load.assert_not_called()
+        for kw in ({"model": object()}, {"cloud": None}):      # in memory, or nobody else to ask
+            res, load = self.ask(insert, **kw)
+            self.assertEqual((res["insert"], res.get("cloud")), ([True, True], None))
+            load.assert_called_once()
+
+    def test_every_name_at_once_and_one_without_an_answer_stays(self):
+        import polish_cloud
+        both = threading.Barrier(2, timeout=5)      # broken when they are asked one after the other
+
+        def one_fails(cfg, msgs, *a, **k):
+            both.wait()
+            if msgs[-1]["content"] == polish.saved_message(self.ITEMS[0]):
+                raise polish_cloud.CloudError("slow", "timeout")
+            return {"text": "insert"}
+        self.assertEqual(self.ask(one_fails)[0]["insert"], [False, True])
+        with self.assertRaises(polish_cloud.CloudError):
+            self.ask(mock.Mock(side_effect=polish_cloud.CloudError("no", "auth")))
+
+
 class ReviewFixesRegression(unittest.TestCase):
     """Regression coverage for all P0/P1/P2 findings from the holistic code review."""
 

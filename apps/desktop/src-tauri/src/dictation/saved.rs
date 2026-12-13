@@ -162,15 +162,73 @@ pub fn mask(text: &str, items: &[Info]) -> String {
     long.iter().fold(text.to_string(), |t, i| t.replace(&i.text, &i.name))
 }
 
-/// The content back in an answer to a text that went out masked: `raw` is that text as it was. (Where the service said the
-/// name in other words, the name's words stay.)
-pub fn unmask(answer: &str, raw: &str, items: &[Info]) -> String {
-    if mask(raw, items) == raw {
-        return answer.to_string();
+/// A text on its way to a service with what is kept taken out, each place with a mark of its own ("SAVED_1"), so the answer
+/// gets exactly that back there: a name in its place couldn't be told from the name when the sentence says both ("我的手机号
+/// 是138…"), and a translation would translate it. Of the marks tried the plain word came back from polish and translation
+/// as it went out; brackets were tidied away (docs/design/dictation.md §Saved info).
+pub struct Held {
+    pub sent: String,
+    mark: String,
+    kept: Vec<String>,
+}
+
+/// `text` without what is kept in it. Short content is left alone, as in `mask`, and so is a longer number it is part of.
+pub fn hold(text: &str, items: &[Info]) -> Held {
+    let mut mark = String::from("SAVED_");
+    while text.contains(&mark) {
+        mark.insert(0, 'X');
     }
-    let mut out: Vec<&Info> = items.iter().filter(|i| i.text.chars().count() >= 4 && raw.contains(&i.text)).collect();
-    out.sort_by_key(|i| std::cmp::Reverse(i.name.chars().count()));
-    out.iter().fold(answer.to_string(), |t, i| t.replace(&i.name, &i.text))
+    let t: Vec<char> = text.chars().collect();
+    let mut long: Vec<Vec<char>> = items.iter().map(|i| i.text.chars().collect::<Vec<_>>()).filter(|c| c.len() >= 4).collect();
+    long.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    let (mut sent, mut kept, mut i) = (String::new(), Vec::<String>::new(), 0);
+    while i < t.len() {
+        match long.iter().find(|c| t[i..].starts_with(c) && whole_word(&t, i, i + c.len())) {
+            Some(c) => {
+                kept.push(c.iter().collect());
+                // a mark is a Latin word: it never runs into another one, or into a number
+                if sent.chars().last().is_some_and(latin) {
+                    sent.push(' ');
+                }
+                sent.push_str(&format!("{mark}{}", kept.len()));
+                i += c.len();
+                if t.get(i).copied().is_some_and(latin) {
+                    sent.push(' ');
+                }
+            }
+            None => {
+                sent.push(t[i]);
+                i += 1;
+            }
+        }
+    }
+    Held { sent, mark, kept }
+}
+
+impl Held {
+    /// The content back in the answer. None: a mark is missing, changed or there twice — the answer can't be used.
+    pub fn back(&self, answer: &str) -> Option<String> {
+        let mut parts = answer.split(&self.mark);
+        let mut out = parts.next().unwrap_or("").to_string();
+        let mut left: Vec<Option<&String>> = self.kept.iter().map(Some).collect();
+        for p in parts {
+            let digits = p.chars().take_while(char::is_ascii_digit).count(); // (ASCII: as many bytes)
+            let n = p[..digits].parse::<usize>().ok()?.checked_sub(1)?;
+            let content = left.get_mut(n)?.take()?;
+            let mut rest = &p[digits..];
+            // the spaces a Latin word has in Chinese text, where the content is Chinese itself
+            let cjk = |c: Option<char>| c.is_some_and(is_cjk);
+            if cjk(content.chars().next()) && cjk(out.trim_end_matches(' ').chars().last()) {
+                out.truncate(out.trim_end_matches(' ').len());
+            }
+            if cjk(content.chars().last()) && cjk(rest.trim_start_matches(' ').chars().next()) {
+                rest = rest.trim_start_matches(' ');
+            }
+            out.push_str(content);
+            out.push_str(rest);
+        }
+        left.iter().all(Option::is_none).then_some(out)
+    }
 }
 
 // ------------------------------------------------------------------ the file
@@ -322,13 +380,41 @@ mod tests {
 
     #[test]
     fn a_text_that_has_it_already_gets_it_back() {
-        let (_, all) = fixture();
-        let raw = "发到 someone@126.com 就行";
-        let sent = mask(raw, &all[..1]);
-        assert_eq!(sent, "发到 126 邮箱 就行");
-        assert_eq!(unmask("发到 126 邮箱就行。", raw, &all[..1]), "发到 someone@126.com就行。");
-        // a name that was only said stays as it was said
-        assert_eq!(unmask("发到 126 邮箱就行。", "发到126邮箱就行", &all[..1]), "发到 126 邮箱就行。");
+        let i = |name: &str, text: &str| Info { id: name.into(), name: name.into(), text: text.into() };
+        let items = [i("手机号", "13800001234"), i("公司地址", "上海市示例路"), i("公司全址", "上海市示例路 1 号"), i("门牌", "1 号")];
+        // the name said beside it stays the name
+        let h = hold("我的手机号是13800001234", &items);
+        assert_eq!(h.sent, "我的手机号是SAVED_1");
+        assert_eq!(h.back("我的手机号是 SAVED_1。").unwrap(), "我的手机号是 13800001234。");
+        // also in another language, where the name would have been translated
+        assert_eq!(h.back("My phone number is SAVED_1.").unwrap(), "My phone number is 13800001234.");
+        // the longest one, every place its own mark, and they may change places
+        let h = hold("寄到上海市示例路 1 号，不是上海市示例路", &items);
+        assert_eq!(h.sent, "寄到SAVED_1，不是SAVED_2");
+        assert_eq!(h.back("不是 SAVED_2，寄到 SAVED_1 就行").unwrap(), "不是上海市示例路，寄到上海市示例路 1 号就行");
+        // lost, changed, made up or said twice: not an answer to this text
+        for bad in ["寄到 SAVED_1", "寄到 SAVED_1，不是 saved_2", "SAVED_1 SAVED_2 SAVED_3", "SAVED_1 SAVED_1 SAVED_2", "SAVED_1 SAVED_2 SAVED_", "SAVED_0 SAVED_1 SAVED_2"] {
+            assert_eq!(h.back(bad), None, "{bad}");
+        }
+        // nothing kept in it: as it is; a longer number isn't the one that is kept
+        for plain in ["发到126邮箱就行", "订单 9138000012345"] {
+            let h = hold(plain, &items);
+            assert_eq!(h.sent, plain);
+            assert_eq!(h.back("好的").unwrap(), "好的");
+        }
+        // a number right after it isn't the mark's
+        let h = hold("在上海市示例路2号楼", &items);
+        assert_eq!(h.sent, "在SAVED_1 2号楼");
+        assert_eq!(h.back(&h.sent).unwrap(), "在上海市示例路 2号楼");
+        // a text that has such a word itself
+        let h = hold("SAVED_1 是 13800001234", &items);
+        assert_eq!(h.sent, "SAVED_1 是 XSAVED_1");
+        assert_eq!(h.back("SAVED_1 是 XSAVED_1。").unwrap(), "SAVED_1 是 13800001234。");
+        // more than nine
+        let many = vec!["13800001234"; 11].join("，");
+        let h = hold(&many, &items);
+        assert!(h.sent.ends_with("SAVED_10，SAVED_11"));
+        assert_eq!(h.back(&h.sent).unwrap(), many);
     }
 
     #[test]

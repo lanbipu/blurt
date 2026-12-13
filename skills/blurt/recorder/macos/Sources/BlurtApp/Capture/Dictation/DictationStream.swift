@@ -183,6 +183,8 @@ final class DictationStream {
         /// recogniser writes a full stop at either
         let rest: String
         var text: String?           // lock
+        /// what came back, for the history (also of a part that was refused)
+        var answer: [String: Any]?  // lock
         init(units: Range<Int>, raw: String, rest: String) { self.units = units; self.raw = raw; self.rest = rest }
     }
     static let sectionSeconds = 150.0
@@ -466,6 +468,7 @@ final class DictationStream {
         if !done.isEmpty { r.fellBackParts = DictationParts(n: us.count - done.count, of: us.count) }
         r.tags = us.compactMap { $0.asr?["tag"] as? [String: Any] }
         r.windows = ws.map(describeWindow)
+        if opt.polishAtKeyUp { addSections(to: &r) }
         return r
     }
 
@@ -654,7 +657,10 @@ final class DictationStream {
             let t0 = CACurrentMediaTime()
             let a = self.cloudCall(s.raw, second: second, style: style)
             let text = (a?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if a?["fell_back"] as? Bool != true, !text.isEmpty { self.lock.locked { s.text = text } }
+            self.lock.locked {
+                s.answer = a
+                if a?["fell_back"] as? Bool != true, !text.isEmpty { s.text = text }
+            }
             emit(["event": "dictation_section", "id": self.id, "units": s.units.count, "seconds": Int(secs), "chars": s.raw.count,
                   "style": style.rawValue, "ms": Int((CACurrentMediaTime() - t0) * 1000), "ok": !text.isEmpty,
                   "reason": a?["reason"] ?? NSNull()])
@@ -681,6 +687,18 @@ final class DictationStream {
         lock.locked {
             (sections.map { $0.text ?? $0.raw }.joined(separator: "\n\n"), sections.last?.units.upperBound ?? 0, sections.last?.rest ?? "")
         }
+    }
+
+    /// What the parts' answers say of themselves, in front of what the take's end says: the history has every part's.
+    private func addSections(to r: inout Result) {
+        let parts = lock.locked { sections.compactMap(\.answer) }
+        guard !parts.isEmpty else { return }
+        func all(_ k: String) -> [String] { parts.flatMap { $0[k] as? [String] ?? [] } }
+        r.cloud = parts.compactMap { ($0["cloud_timing"] as? [String: Any]).flatMap(DictationCloudTiming.init(json:)) } + r.cloud
+        for t in all("terms") where !r.terms.contains(t) { r.terms.append(t) }
+        r.repaired = all("repaired") + r.repaired
+        r.unspoken = all("unspoken") + r.unspoken
+        if parts.contains(where: { $0["context"] as? Bool == true }) { r.contextUsed = true }
     }
 
     /// A part's text, then what came after it.
@@ -1420,6 +1438,7 @@ final class DictationStream {
         } else {
             r.polishPath = "none"
         }
+        addSections(to: &r)
         return r
     }
 

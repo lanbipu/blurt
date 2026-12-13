@@ -2145,12 +2145,14 @@ final class Dictation {
     }
 
     /// For each saved name in a finished text: does the sentence want what is kept under it there? (polish.py `saved`: the
-    /// model on this Mac, else the cloud's; it gets the sentence and the name.) false without an answer in time.
+    /// model on this Mac when it is loaded, else the cloud's; it gets the sentence and the name.) false without an answer in time.
     /// Blocking: off the main thread.
     static func wantsSaved(_ hits: [DictationSavedInfo.Hit], cloud: [String: Any]?) -> [Bool] {
         let no = hits.map { _ in false }
         guard WarmServer.running("polish-serve") else { return no }
-        var req: [String: Any] = ["cmd": "saved", "items": hits.map { ["before": $0.before, "name": $0.said, "after": $0.after] }]
+        let saved = DictationSavedInfoStore.shared.load()
+        func around(_ s: String) -> String { DictationSavedInfo.mask(s, saved) }
+        var req: [String: Any] = ["cmd": "saved", "items": hits.map { ["before": around($0.before), "name": $0.said, "after": around($0.after)] }]
         if let c = cloud { req["cloud"] = c }
         guard let r = WarmServer.call("polish-serve", req, timeout: 2), r["ok"] as? Bool == true,
               let a = r["insert"] as? [Bool], a.count == hits.count else { return no }

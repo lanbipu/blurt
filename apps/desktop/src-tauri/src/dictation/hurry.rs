@@ -16,9 +16,10 @@ pub struct Hurry {
 impl Hurry {
     /// `limit`: `record.dictation.type_by_ms` (None: the default). `list_asked`: the user asked for Structured by hand —
     /// the layout is what they wait for. `cloud`: polish is a request to a service, over the whole take at once, and
-    /// grows with it.
+    /// grows with it. No local model is loaded beside it, so a slow answer is waited for a little longer by default: there
+    /// is nothing but the words as heard to type instead.
     pub fn new(limit: Option<f64>, list_asked: bool, cloud: bool, seconds: f64) -> Hurry {
-        let mut t = limit.unwrap_or(3.0);
+        let mut t = limit.unwrap_or(if cloud { 4.5 } else { 3.0 });
         if list_asked {
             t += 1.5;
         }

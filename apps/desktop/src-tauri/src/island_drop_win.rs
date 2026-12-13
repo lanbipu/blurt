@@ -2,7 +2,7 @@
 //!
 //! The island is a transparent WebView2 window as big as the work area, click-through except over what it draws. It
 //! must never be a drop target itself: under its transparent parts a browser's tab strip or an upload area must still
-//! get their drops (WebView2's own external drops are off for it: lib.rs browser_ui_off). So drops come in through a
+//! get their drops (WebView2's own external drops are off for it: webview_guard.rs). So drops come in through a
 //! window of their own, the catcher: small (the notch + 40 px; the open drawer + 24 px), topmost, never activated, not
 //! on the taskbar, nearly transparent (alpha 1/255: still hit-tested, which OLE's WindowFromPoint needs), shown only
 //! while another app's drag is near the notch, gone at mouse-up (after a 0.5 s grace: OLE hands the drop over from the

@@ -184,10 +184,11 @@ extension Dictation {
 
     /// The fit at the cursor (DictationFit), or for a list: it starts on a line of its own.
     /// `afterOwnList`: the cursor is at the end of the list Blurt's previous take typed here.
-    /// `oneLine`: the field holds one line (DictationField.kind): a value, so one sentence loses its final full stop.
+    /// `oneLine`: the field holds one line (DictationField.kind): a value, so one sentence loses its final full stop — not
+    /// saved info's own ("Example Limited.").
     static func fit(_ text: String, before: String, after: String, list: Bool, afterOwnList: Bool = false,
                     oneLine: Bool = false) -> (text: String, changes: [String]) {
-        if oneLine, !list, let t = DictationFit.asValue(text) {
+        if oneLine, !list, !DictationSavedInfo.endsWithContent(text, DictationSavedInfoStore.shared.load()), let t = DictationFit.asValue(text) {
             let fit = DictationFit.fit(t, before: before, after: after)
             return (fit.trimmed ? fit.text : t, ["one_line"] + fit.changes)
         }

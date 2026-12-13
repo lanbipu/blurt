@@ -1400,13 +1400,18 @@ polish 3 s a window, structuring 10 s.
 3. **One limit for the whole wait** (`BlurtCore/DictationHurry.swift`; `record.dictation.type_by_ms`, 0 = none): 3 s after
    the stop the text goes in with what is there — Light's text when only structuring is missing, the polished windows
    and the rest as heard when polish hangs (reason `late`). Words that came late still get a second of polish. A list
-   asked for by hand gets 4.5 s, a long take in the cloud up to 4.5 s. A translation keeps its own limits: there is
-   nothing shorter to type.
+   asked for by hand gets 1.5 s more. Where a service polishes it is 4.5 s, a long take up to 6 s (2026-12-13): with
+   cloud polish on no local model is loaded beside it (5), so at 3 s there was nothing but the unpolished words to type,
+   while the service's answer was often a moment away. `type_by_ms` set by hand holds as it is. A translation keeps its
+   own limits: there is nothing shorter to type.
 4. **A standby recogniser**: when the speech model hasn't answered 2 s after the stop, macOS's recogniser hears the part
    that is missing, and its words are typed at 3.5 s if the model still hasn't (reason `asr_late`). Only where its
    language files are on the Mac already (`AppleSpeech.look` asks, downloads nothing), never with Only My Voice.
 5. **A slow service has the local model beside it** (`polish.py` `hedged`): past ~1.2 s the local model starts too; the
-   cloud's answer is taken until ~2.6 s (both grow with the text), else the local one, at once.
+   cloud's answer is taken until ~2.6 s (both grow with the text), else the local one, at once. Only a local model that
+   is in memory already, and only without a second service (`_beside_cloud`): with cloud polish on it isn't preloaded
+   (~1.8 GB) and a cold load takes longer than the service; a second service is asked after ~1.2 s instead (§Cloud
+   polish, Stage 5b). Otherwise the local model is asked once the service has failed.
 6. **Every take says what it found** (`machine` in the history: free memory, pressure, swap, load, heat, idle seconds,
    whether the servers were up). The eight slowest takes of 11-23 / 11-24 (up to 23 s) had warm models and nothing on
    record to explain them.
@@ -2111,11 +2116,17 @@ said. The models are told the names (they are in the Words of the request), neve
   words, the longest first, with a 我的 / "my" in front) and puts the content in on this Mac.
 - Whether a sentence wants the content is the model's call: "把合同发到我的 126 邮箱" does, "我的 126 邮箱收不到信" doesn't. `polish.py saved` reads
   one word's probability (insert / keep), nothing is generated: 43 of 44 made-up sentences right, 13 ms. No answer → the
-  words stay. The name alone is always its content.
+  words stay. The name alone is always its content. With cloud polish on the local model isn't in memory, and the app
+  waits 2 s: the service is asked instead, about every name at once (2026-12-13).
 - **The content doesn't reach a service through a dictation**: it goes in after every request, and the text around the
   cursor, the last dictations and the context kept in the history have it taken out again (`mask`). A take with it isn't
   learned from. A voice edit is the exception: it sends the text the user asks to have changed, as it stands.
-- A translated take keeps the name as it was translated.
+- **Content the user says out loud** (Windows, Linux; also a reformat of a text that has it): each place goes out as a mark
+  of its own, `SAVED_1`, and gets its content back from the answer (`saved.rs` `hold`). The name in its place couldn't be
+  told from the name itself ("我的手机号是138…" came back as "我的138…是138…"), and a translation translated it. An answer
+  without every mark exactly once is refused: the words as heard. On five sentences through Gemma 4 E2B's Light, the bare
+  word was kept in all; `{{1}}` in 4, `[[1]]` and `<SAVED_1>` lost their brackets in 4 of 5. Not measured on the services.
+- A translated take keeps the name as it was translated (content that was said comes back as it was said).
 - **Talking about the entry itself (2026-12-12).** "设置好谷歌邮箱" and "我在常用信息里想添加公司地址的时候…公司地址的内容" got the
   content typed in: the prompt's "keep" said nothing of setting the entry up, adding it, or what it contains, and any margin
   above 0 inserted. Added to the prompt, with four examples not in the test set. On 20 labelled sentences
@@ -3039,7 +3050,7 @@ never touched.
 | `lab_keep_next` | unset: the Dictation Lab's "keep the audio of my next dictations" — keep the audio of this many more (§Lab) |
 | `lab_mic` | unset (the default input): the Dictation Lab's microphone, by device name |
 | `styles` | unset = light everywhere (§Styles). `{"chat"\|"code"\|"mail"\|"notes"\|"other"\|"default": STYLE, "apps": {BUNDLE: STYLE}, "learned": [BUNDLE]}`, STYLE = `verbatim` \| `light` \| `structured` \| `auto`; written as one dictionary (bundle ids have dots) |
-| `type_by_ms` | `3000`: the whole wait after the stop (§The slowest takes); `0` = no limit |
+| `type_by_ms` | unset = `3000`, `4500` where a service polishes: the whole wait after the stop (§The slowest takes); `0` = no limit |
 | `styles` | unset = Auto, in a terminal Light (§Styles). `{"chat"\|"code"\|"mail"\|"notes"\|"other"\|"default": STYLE, "apps": {BUNDLE: STYLE}, "learned": [BUNDLE]}`, STYLE = `verbatim` \| `light` \| `structured` \| `auto`; written as one dictionary (bundle ids have dots) |
 | `suggest_lists` | `true`: after a light take that may hold a list (24 CJK characters or 12 Latin words), the structuring pass runs in the background (after the paste); when the model made it a list, the island offers *Make a List* |
 | `learn_styles` | `true`: suggest an app's style from the user's switches (asks once; never switches by itself) |

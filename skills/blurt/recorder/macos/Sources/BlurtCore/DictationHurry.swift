@@ -13,13 +13,17 @@ public struct DictationHurry: Equatable, Sendable {
     /// …and its words are typed if the speech model hasn't answered by then
     public var standbyType = 3.5
 
+    /// `type` where a service polishes
+    public static let cloudType = 4.5
+
     public init() {}
 
     /// The limits of one take. `limit`: record.dictation.type_by_ms (nil: the default). `listAsked`: the user asked for
     /// Structured by hand — the layout is what they wait for. `cloud`: polish is a request to a service, over the whole
-    /// take at once, and grows with it (DeepSeek: ~4 ms a character).
+    /// take at once, and grows with it (DeepSeek: ~4 ms a character). No local model is loaded beside it, so a slow answer
+    /// is waited for a little longer by default: there is nothing but the words as heard to type instead.
     public init(limit: Double? = nil, listAsked: Bool, cloud: Bool, seconds: Double) {
-        if let l = limit { type = l }
+        type = limit ?? (cloud ? DictationHurry.cloudType : type)
         if listAsked { type += 1.5 }
         // ~4 characters a second of speech
         if cloud { type += min(1.5, max(0, seconds - 50) * 4 * 0.004) }

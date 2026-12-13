@@ -2465,12 +2465,13 @@ class Engine:
 
     def saved(self, items: list[dict], cloud: dict | None = None) -> dict:
         """For each {"before", "name", "after"}: does the sentence want the saved text in place of its name? The model
-        here when there is one, else the user's cloud model. → {"ok", "insert": [bool], "margin": [float]}."""
+        here when it is in memory, or the only one; else the user's cloud model (with cloud polish on the local one isn't
+        preloaded, and the app waits 2 s for this: a cold load takes longer). → {"ok", "insert": [bool], "margin": [float]}."""
         t0 = time.perf_counter()
         msgs = [[{"role": "system", "content": SYSTEM_SAVED},
                  *(m for q, a in SAVED_EXAMPLES for m in ({"role": "user", "content": q}, {"role": "assistant", "content": a})),
                  {"role": "user", "content": saved_message(i)}] for i in items[:8]]
-        if selected():
+        if selected() and (self.model is not None or not cloud):
             self.load()
             margins = self.on_model_thread(lambda: [self._insert_margin(m) for m in msgs])
             self.last = time.time()
@@ -2479,7 +2480,17 @@ class Engine:
         elif cloud:
             import polish_cloud
             cfg = polish_cloud.settings(cloud)
-            yes = ["insert" in polish_cloud.complete(cfg, m, 1.8, max_tokens=8)["text"].lower() for m in msgs]
+
+            def one(m):
+                try:
+                    return "insert" in polish_cloud.complete(cfg, m, 1.8, max_tokens=8)["text"].lower()
+                except polish_cloud.CloudError as e:
+                    return e
+            # all at once: one after the other, two names already take longer than the app waits
+            got = list(_cloud_hedge_pool().map(one, msgs))
+            if got and all(isinstance(g, polish_cloud.CloudError) for g in got):
+                raise got[0]
+            yes = [g is True for g in got]      # no answer for one of them: that name stays
             res = {"cloud": True}
         else:
             raise Fail("no model to ask", "model_missing")
@@ -2971,7 +2982,7 @@ def cloud_patience(text: str) -> tuple[float, float]:
 
 
 # DeepSeek Flash: median 1.1 s, 2.4 s for 1000 characters. Past the first the local model starts too; past the second
-# its answer is taken — just before the app types what it has (BlurtCore DictationHurry: 3 s, up to 4.5 s in the cloud)
+# its answer is taken — before the app types what it has (BlurtCore DictationHurry: 4.5 s in the cloud, up to 6 s)
 CLOUD_HEDGE, CLOUD_MOST = 1.2, 2.6
 CLOUD_HEDGE_PER_CHAR = 0.0014
 CLOUD_HEDGE_MAX = 4.2

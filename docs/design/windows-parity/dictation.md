@@ -277,7 +277,7 @@ dogfood 的发现在 `promo/cases/dogfood-win-2026-11-02/dictation/`（修复前
 
 | Mac | Windows / Linux | 处理 |
 |---|---|---|
-| **停下后只有一个总时限**（DictationHurry）：3 s 就输入已有的文字，要了结构化 +1.5 s，长的云端听写最多再 +1.5 s，字来得晚的至少给润色 1 s；识别太慢时用 macOS 识别器顶上 | `hurry.rs`，`type_by_ms` 同一个键（0 = 不限）。时限从停下算，润色服务没起来、请求还没回，到点都按已有的输入，历史写「润色超时」；翻译没有更短的形式，照旧等 | 对齐；**没有第二识别器**，识别照旧等（`TakeDeadline`） |
+| **停下后只有一个总时限**（DictationHurry）：3 s（云端润色 4.5 s）就输入已有的文字，要了结构化 +1.5 s，长的云端听写最多再 +1.5 s，字来得晚的至少给润色 1 s；识别太慢时用 macOS 识别器顶上 | `hurry.rs`，`type_by_ms` 同一个键（0 = 不限）。时限从停下算，润色服务没起来、请求还没回，到点都按已有的输入，历史写「润色超时」；翻译没有更短的形式，照旧等 | 对齐；**没有第二识别器**，识别照旧等（`TakeDeadline`） |
 | 按下键就把润色服务也预热 | 连了云端润色才有润色服务，以前停下后才启动它；现在按下键就启动（`arm`） | 对齐 |
 | 每条听写记 `machine` | 同名的键：`memory`、`swap_mb`（Linux）、`load`、`low_power`（Windows 的节电模式）、`idle_s`、`asr_warm`、`polish_warm`。Windows 没有 load average，`load` 是最近一两分钟处理器的忙碌比例 | 对齐；`pressure`、`thermal` 没有对应 |
 | 模型在内存够时常驻 | CPU 识别服务本来就空闲一小时才退（`CPU_SERVE_IDLE`，pro / standard）。看过了，没有新的测量，不改；`room_idle` 只在 macOS 生效 | 不变 |
@@ -285,7 +285,7 @@ dogfood 的发现在 `promo/cases/dogfood-win-2026-11-02/dictation/`（修复前
 | 列表后面还有散行就不用（frayed）；⇧ 两次回到「自动」 | `prefs.rs` | 对齐 |
 | **终端**有自己的提示词，拿到窗口标题和光标前那一行 | 同一个 `variant: "terminal"`。终端按程序名认（Git Bash 是 mintty；Linux 加了 Guake、Yakuake、COSMIC 等），再加窗口类（python.exe 自己开的控制台）和 AT-SPI 的终端角色；终端的文字去掉光标下面的空行再给。输出压成一行，从不自己按回车。被判定不是命令的，再按普通句子润色一次 | 对齐 |
 | **1 小时**，边录边存，3 分钟没说话结束，长听写分批送 | `flow::Runaway`、`sections.rs`、`recording.rs`（每秒写一次文件；崩溃后下次启动由 `dictation.py recover` 放回历史，可以重试）。一批在重听窗口关闭处结束（这里窗口 ≤ 20 s），攒够 150 s 且一句话说完，或到 225 s | 对齐 |
-| **常用信息** | `saved.rs`，同一个 `saved.json`（Linux 0600；Windows 用用户目录本身的权限）。只说名称时直接填，别的由云端模型判断（`cmd: saved`）。外发的内容都先遮住：光标附近的字、最近的听写、改写上一条时的原文、语音修改前后的字（要改的那段本身不遮，和 Mac 一样）。名称进识别和润色的词表 | 对齐；**没连云端服务时只有「只说名称」能填** |
+| **常用信息** | `saved.rs`，同一个 `saved.json`（Linux 0600；Windows 用用户目录本身的权限）。只说名称时直接填，别的由云端模型判断（`cmd: saved`）。外发的内容都先遮住（直接说出来的内容换成 `SAVED_1` 这样的记号，收到后原处放回；少了或多了记号就不用这个结果）：光标附近的字、最近的听写、改写上一条时的原文、语音修改前后的字（要改的那段本身不遮，和 Mac 一样）。名称进识别和润色的词表 | 对齐；**没连云端服务时只有「只说名称」能填** |
 | **更多按键** | 右 Ctrl：和别的键或鼠标一起按就是快捷键（鼠标只在它按着时监听）；组合键和功能键用系统注册的快捷键（`hotkeys.rs` 的 `dictation_key`），按下和松开都报，前台 App 收不到；和其他快捷键互查、可互换。取消键任意。没有右 Win：单独按会打开开始菜单 | Windows 对齐 |
 | | **Linux**：直接读键盘（evdev）时有右 Ctrl 和自定义取消键，没有组合键作听写键，因为它拦不住按键；走 GNOME 快捷键（portal）时键在 GNOME 里改，没有取消键 | 做不到 |
 | **历史播放录音** | `DictationPlayer.tsx`：播放 / 暂停、拖动、1× / 1.5×、空格；Blurt 开麦或录屏时暂停（`mic://use`、`capture://status`）。WebKitGTK 放不了应用自己的地址，就把文件读进来放（`dictation_audio`） | 对齐 |

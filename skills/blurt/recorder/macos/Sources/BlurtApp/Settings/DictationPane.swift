@@ -759,6 +759,7 @@ struct DictationPane: View {
             }
         }
         SettingToggle("dictation.drop_final_punct", isOn: Binding(get: { m.dropFinalPunct }, set: { m.setDropFinalPunct($0) }))
+            .disabled(!m.enabled)
     }
 
     /// Translate (⌘), its own box (2026-10-30): into what — dictation's own target, not ⌥T's (writing your words in

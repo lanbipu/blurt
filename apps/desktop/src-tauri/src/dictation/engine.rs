@@ -2435,7 +2435,14 @@ impl Engine {
             });
             eprintln!("dictation: a part of {:.0} s, {} characters: {} in {} ms", seconds, raw.chars().count(),
                       p.reason.as_deref().unwrap_or("ok"), t0.elapsed().as_millis());
-            part.answer.set(p.polished.filter(|_| !p.fell_back).map(|text| Laid { text, model: p.model }));
+            part.answer.set(Laid {
+                text: p.polished.filter(|_| !p.fell_back),
+                model: p.model,
+                timings: p.cloud_timings,
+                terms: p.terms_applied,
+                repaired: p.repaired,
+                unspoken: p.unspoken,
+            });
         });
     }
 
@@ -3895,24 +3902,35 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
 /// in time — then what came after them.
 fn polish_parts(runner: &crate::scripts::Runner, d: &Done, ask: &Ask) -> Polished {
     let until = ask.until.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
-    let (mut head, mut model, mut laid) = (String::new(), None, false);
+    let (mut head, mut laid, mut kept) = (String::new(), false, Laid::default());
     for s in &d.sections {
         let skipped = ask.give_up.is_some_and(|g| g());
-        match s.answer.wait(if skipped { Instant::now() } else { until }) {
-            Some(a) => {
+        let a = s.answer.wait(if skipped { Instant::now() } else { until }).unwrap_or_default();
+        match &a.text {
+            Some(t) => {
                 laid = true;
-                model = model.or(a.model);
-                head = sections::after(&head, &a.text);
+                kept.model = kept.model.take().or_else(|| a.model.clone());
+                head = sections::after(&head, t);
             }
             None => head = sections::after(&head, &s.raw),
         }
+        kept.add(a);
     }
     let mut p = polish(runner, &d.tail, ask);
+    // the history has every part's, in order, not only the end's
+    kept.add(Laid {
+        timings: std::mem::take(&mut p.cloud_timings),
+        terms: std::mem::take(&mut p.terms_applied),
+        repaired: std::mem::take(&mut p.repaired),
+        unspoken: std::mem::take(&mut p.unspoken),
+        ..Laid::default()
+    });
+    (p.cloud_timings, p.terms_applied, p.repaired, p.unspoken) = (kept.timings, kept.terms, kept.repaired, kept.unspoken);
     p.text = sections::after(&head, p.text.trim());
     if laid {
         // not polished only when nothing was
         p.fell_back = false;
-        p.model = model.or(p.model);
+        p.model = kept.model.or(p.model);
     }
     if laid || p.polished.is_some() {
         p.polished = Some(p.text.clone());
@@ -3935,7 +3953,8 @@ fn fill_saved(id: &str, text: &str) -> String {
     }
     let Some(cloud) = super::cloud::payload("polish").filter(|_| server::running(server::POLISH)) else { return text.to_string() };
     let t0 = Instant::now();
-    let asked: Vec<Value> = hits.iter().map(|h| json!({"before": h.before, "name": h.said, "after": h.after})).collect();
+    let around = |s: &str| saved::mask(s, &items);
+    let asked: Vec<Value> = hits.iter().map(|h| json!({"before": around(&h.before), "name": h.said, "after": around(&h.after)})).collect();
     let r = server::call(server::POLISH, &json!({"cmd": "saved", "items": asked, "cloud": cloud}), Duration::from_secs(2), None);
     let yes: Vec<bool> = r
         .filter(|v| v["ok"] == json!(true))
@@ -4606,9 +4625,7 @@ fn polish(runner: &crate::scripts::Runner, raw: &str, ask: &Ask) -> Polished {
         return Polished { fell_back: true, reason: Some(why.into()), no_list: ask.style == Style::Structured, ms: t0.elapsed().as_millis() as u64, ..out };
     }
     // what is kept under a name never leaves this computer, also when the text has it already (a reformat)
-    let items = saved::load();
-    let sent = saved::mask(raw, &items);
-    let back = |t: &str| saved::unmask(t, raw, &items);
+    let held = saved::hold(raw, &saved::load());
     // Settings → Dictation's Polish time limit (record.dictation.polish_timeout_ms, the Mac's key) replaces the 4 s base
     let base = cfg().get("polish_timeout_ms").and_then(Value::as_f64).map_or(4.0, |ms| (ms / 1000.0).max(0.5));
     let pad = 0.006 * raw.chars().count() as f64;
@@ -4654,7 +4671,19 @@ fn polish(runner: &crate::scripts::Runner, raw: &str, ask: &Ask) -> Polished {
             timings.borrow_mut().push(ct);
         }
         match answer {
-            Some(v) if v["ok"] == json!(true) && !v["text"].as_str().unwrap_or("").trim().is_empty() => Ok(v),
+            Some(mut v) if v["ok"] == json!(true) && !v["text"].as_str().unwrap_or("").trim().is_empty() => {
+                if v["fell_back"] != json!(true) {
+                    match held.back(v["text"].as_str().unwrap_or("")) {
+                        Some(t) => v["text"] = json!(t),
+                        // what was said would be missing from it: refused, as polish.py refuses any other loss
+                        None => {
+                            v["fell_back"] = json!(true);
+                            v["reason"] = json!("dropped");
+                        }
+                    }
+                }
+                Ok(v)
+            }
             Some(v) => Err(v["code"].as_str().or(v["reason"].as_str()).unwrap_or("error").to_string()),
             None if ask.skipped() => Err("skipped".into()),
             None if ask.left() == Some(0.0) => Err("late".into()),
@@ -4692,7 +4721,7 @@ fn polish(runner: &crate::scripts::Runner, raw: &str, ask: &Ask) -> Polished {
     let mut again = true;
     if ask.style.structures() {
         let auto = ask.style == Style::Auto;
-        let mut req = json!({"cmd": "structure", "text": sent, "light": ask.heard});
+        let mut req = json!({"cmd": "structure", "text": held.sent, "light": ask.heard});
         if ask.heard || auto {
             req["context"] = ctx.clone();
             if let Some(v) = variant {
@@ -4706,7 +4735,7 @@ fn polish(runner: &crate::scripts::Runner, raw: &str, ask: &Ask) -> Polished {
         let r = send(req, structure_budget, 6.0);
         out.structure_ms = Some(asked.elapsed().as_millis() as u64);
         if take(&mut out, &r, if ask.heard { "cloud_structure_light" } else { "cloud_structure" }) {
-            let text = back(r.as_ref().ok().and_then(|v| v["text"].as_str()).unwrap_or(raw));
+            let text = r.as_ref().ok().and_then(|v| v["text"].as_str()).unwrap_or(raw).to_string();
             // Auto's words and layout are one answer: typed as it is, only not called a list when it is a doubtful one
             out.list = ask.style.pick(&text, Some(&text)).1;
             out.polished = (out.reason.as_deref() != Some("short")).then(|| text.clone());
@@ -4720,7 +4749,7 @@ fn polish(runner: &crate::scripts::Runner, raw: &str, ask: &Ask) -> Polished {
     }
     if !done && again {
         let light = |v: Option<&str>| {
-            let mut req = json!({"cmd": "polish", "text": sent, "context": ctx});
+            let mut req = json!({"cmd": "polish", "text": held.sent, "context": ctx});
             if let Some(v) = v {
                 req["variant"] = json!(v);
             }
@@ -4732,7 +4761,7 @@ fn polish(runner: &crate::scripts::Runner, raw: &str, ask: &Ask) -> Polished {
             r = light(None);
         }
         if take(&mut out, &r, "cloud_light") {
-            let text = back(r.as_ref().ok().and_then(|v| v["text"].as_str()).unwrap_or(raw));
+            let text = r.as_ref().ok().and_then(|v| v["text"].as_str()).unwrap_or(raw).to_string();
             out.polished = (out.reason.as_deref() != Some("short")).then(|| text.clone());
             out.text = text;
         }
@@ -4766,13 +4795,18 @@ fn translate(runner: &crate::scripts::Runner, p: &mut Polished, ask: &Ask) {
     use crate::screen_text::direction;
     let direction::Plan::Send(target) = direction::plan(&setting, &direction::language(&p.text), &direction::pair()) else { return };
     // `check`: polish.py's guard looks at the answer and says why it fell back (the Mac's request)
-    let sent = saved::mask(&p.text, &saved::load());
-    let req = json!({"cmd": "translate", "text": sent, "target": target, "cloud": c, "spoken": true, "vocab": vocab(), "check": true});
+    let held = saved::hold(&p.text, &saved::load());
+    let req = json!({"cmd": "translate", "text": held.sent, "target": target, "cloud": c, "spoken": true, "vocab": vocab(), "check": true});
     match server::call(server::POLISH, &req, Duration::from_secs(20), ask.give_up) {
         Some(v) if v["ok"] == json!(true) && v["fell_back"] != json!(true) => {
             if let Some(t) = v["text"].as_str().filter(|t| !t.trim().is_empty()) {
-                p.translated = t != p.text;
-                p.text = t.to_string();
+                match held.back(t) {
+                    Some(t) => {
+                        p.translated = t != p.text;
+                        p.text = t;
+                    }
+                    None => p.translate_error = Some("dropped".into()),
+                }
             }
         }
         Some(v) => {
