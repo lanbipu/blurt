@@ -233,13 +233,29 @@ public enum DictationPasteBridge {
         "com.tart.tart",
     ]
 
+    /// Paste shortcut posted to the frontmost guest window (`paste_key` in `record.dictation.paste_bridges`).
+    public enum PasteKey: String, Equatable {
+        case commandV = "cmd+v"
+        case controlV = "ctrl+v"
+
+        public static func parse(_ raw: String?) -> PasteKey {
+            let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            switch s {
+            case "ctrl+v", "control+v", "ctrl-v", "control-v": return .controlV
+            default: return .commandV
+            }
+        }
+    }
+
     public struct Rule: Equatable {
         public var command: String
         public var explicitCommandKey: Bool
+        public var pasteKey: PasteKey
 
-        public init(command: String, explicitCommandKey: Bool = true) {
+        public init(command: String, explicitCommandKey: Bool = true, pasteKey: PasteKey = .commandV) {
             self.command = command
             self.explicitCommandKey = explicitCommandKey
+            self.pasteKey = pasteKey
         }
     }
 
@@ -311,8 +327,9 @@ public enum DictationPasteBridge {
             guard let rawCmd = dict["command"] as? String else { return nil }
             let cmd = expand(rawCmd)
             guard !cmd.isEmpty else { return nil }
-            let explicit = dict["explicit_command"] as? Bool ?? true
-            return Rule(command: cmd, explicitCommandKey: explicit)
+            let explicit = (dict["explicit_command"] as? Bool) ?? (dict["explicit_modifier"] as? Bool) ?? true
+            let pasteKey = PasteKey.parse(dict["paste_key"] as? String)
+            return Rule(command: cmd, explicitCommandKey: explicit, pasteKey: pasteKey)
         }
 
         if let list = raw as? [[String: Any]] {

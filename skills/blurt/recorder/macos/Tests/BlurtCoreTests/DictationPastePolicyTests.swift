@@ -213,16 +213,24 @@ final class DictationPastePolicyTests: XCTestCase {
         let listCfg: [[String: Any]] = [
             ["bundle": "com.parallels.macvm", "window": "macOS-Dev-VM", "command": "/opt/bridge-dev.sh"],
             ["bundle": "com.parallels.macvm", "window": "macOS-Test-VM", "command": "/opt/bridge-test.sh", "explicit_command": false],
+            ["bundle": "com.moonlight-stream.Moonlight", "window": "office-pc", "command": "/opt/bridge-win.sh", "paste_key": "ctrl+v"],
+            ["bundle": "com.moonlight-stream.Moonlight", "window": "lanPC", "command": "/opt/bridge-lanpc.sh", "paste_key": "Control+V", "explicit_modifier": false],
         ]
         XCTAssertTrue(B.needsWindowTitle(from: listCfg, bundle: "com.parallels.macvm"))
+        XCTAssertTrue(B.needsWindowTitle(from: listCfg, bundle: "com.moonlight-stream.Moonlight"))
         XCTAssertFalse(B.needsWindowTitle(from: listCfg, bundle: "com.mitchellh.ghostty"))
         XCTAssertFalse(B.needsWindowTitle(from: mapCfg, bundle: "com.parallels.macvm"))
         XCTAssertFalse(B.needsWindowTitle(from: nil, bundle: "com.parallels.macvm"))
         XCTAssertFalse(B.isVirtualMachine(bundle: "com.parallels.desktop.console"))
         XCTAssertEqual(B.resolve(from: listCfg, bundle: "com.parallels.macvm", windowTitle: "macOS-Dev-VM"),
-                       B.Rule(command: "/opt/bridge-dev.sh", explicitCommandKey: true))
+                       B.Rule(command: "/opt/bridge-dev.sh", explicitCommandKey: true, pasteKey: .commandV))
         XCTAssertEqual(B.resolve(from: listCfg, bundle: "com.parallels.macvm", windowTitle: "macOS-Test-VM — Running"),
-                       B.Rule(command: "/opt/bridge-test.sh", explicitCommandKey: false))
+                       B.Rule(command: "/opt/bridge-test.sh", explicitCommandKey: false, pasteKey: .commandV))
+        XCTAssertEqual(B.resolve(from: listCfg, bundle: "com.moonlight-stream.Moonlight", windowTitle: "office-pc"),
+                       B.Rule(command: "/opt/bridge-win.sh", explicitCommandKey: true, pasteKey: .controlV))
+        XCTAssertEqual(B.resolve(from: listCfg, bundle: "com.moonlight-stream.Moonlight", windowTitle: "lanPC"),
+                       B.Rule(command: "/opt/bridge-lanpc.sh", explicitCommandKey: false, pasteKey: .controlV))
+        XCTAssertNil(B.resolve(from: listCfg, bundle: "com.moonlight-stream.Moonlight", windowTitle: "Moonlight"))
         XCTAssertNil(B.resolve(from: listCfg, bundle: "com.parallels.macvm", windowTitle: "Other-VM"))
         XCTAssertNil(B.resolve(from: listCfg, bundle: "com.parallels.macvm", windowTitle: nil))
     }

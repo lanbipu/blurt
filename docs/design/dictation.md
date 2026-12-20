@@ -1137,8 +1137,11 @@ piece is all still to do), interim decodes on and off alternately, 4 takes each 
    `no_field`) and brackets `kVK_ANSI_V` with `kVK_Command` down / up (`12 ms` apart). When host↔guest clipboard sync
    is turned off for isolation, `record.dictation.paste_bridges` maps a bundle id (and optional window title) to a
    local helper (`<cmd> put [--transient]` with UTF-8 on `stdin` → prints a token, ~84 ms over a warm SSH
-   `ControlMaster`; `<cmd> restore <token>` after `unconfirmedRestore` = 1.5 s); if the helper fails (e.g. a suspended
-   VM), `DictationInsert` falls back to copying onto the host clipboard (`why: "bridge_failed"`).
+   `ControlMaster`; `<cmd> restore <token>` after `unconfirmedRestore` = 1.5 s); an optional `"paste_key": "ctrl+v"`
+   field switches the synthetic paste chord from `⌘V` to `Ctrl+V` (with explicit `kVK_Control` + `NX_DEVICELCTLKEYMASK`
+   down / up) for Windows/Linux remote-desktop clients such as Moonlight (`com.moonlight-stream.Moonlight`). If the
+   helper fails (e.g. a suspended VM or unreachable host), `DictationInsert` falls back to copying onto the host
+   clipboard (`why: "bridge_failed"`).
 
 **Fitting at the cursor** (before step 1; BlurtCore `DictationFit`, `DictationFitTests`), like Typeless. The field
 holds 「我知道你就是▮的。」 and the user says 「就是从老家回来的。」: pasted as it came, the field became

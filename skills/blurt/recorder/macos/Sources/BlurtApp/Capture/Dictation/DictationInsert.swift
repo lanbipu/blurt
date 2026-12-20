@@ -206,9 +206,10 @@ enum DictationInsert {
                                   "app": bundle ?? ""])
                             return done(.copied)
                         }
-                        postCommandV(explicitCommandKey: bridge.explicitCommandKey) {
+                        postPasteKey(bridge.pasteKey, explicitModifier: bridge.explicitCommandKey) {
                             lastPasted = (CACurrentMediaTime(), bundle)
-                            emit(["event": "dictation_insert", "result": "pasted", "via": "bridge", "app": bundle ?? "",
+                            emit(["event": "dictation_insert", "result": "pasted", "via": "bridge",
+                                  "paste_key": bridge.pasteKey.rawValue, "app": bundle ?? "",
                                   "role": focus.role ?? "", "confirmed": confirmed, "no_field": lastNoField])
                             landBridge(command: bridge.command, done: done)
                         }
@@ -223,7 +224,7 @@ enum DictationInsert {
             hold()
             put(text, transient: true)
             let ours = pasteboard.changeCount
-            postCommandV(explicitCommandKey: explicitCmd) {
+            postPasteKey(.commandV, explicitModifier: explicitCmd) {
                 lastPasted = (CACurrentMediaTime(), bundle)
                 emit(["event": "dictation_insert", "result": "pasted", "app": bundle ?? "", "role": focus.role ?? "",
                       "confirmed": confirmed, "no_field": lastNoField, "foreign": verify])
@@ -443,12 +444,12 @@ enum DictationInsert {
                 DispatchQueue.main.async {
                     guard !IsSecureEventInputEnabled(),
                           targetPID == nil || NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return }
-                    postCommandV(explicitCommandKey: bridge.explicitCommandKey)
+                    postPasteKey(bridge.pasteKey, explicitModifier: bridge.explicitCommandKey)
                 }
             }
             return true
         }
-        postCommandV(explicitCommandKey: DictationPasteBridge.needsExplicitCommandKey(bundle: now.front?.bundleIdentifier))
+        postPasteKey(.commandV, explicitModifier: DictationPasteBridge.needsExplicitCommandKey(bundle: now.front?.bundleIdentifier))
         return true
     }
 
@@ -612,45 +613,59 @@ enum DictationInsert {
         pb.writeObjects([it])
     }
 
-    /// ⌘V as a keyboard would send it (HID level: it goes to the frontmost app's key window).
-    /// `Virtualization.framework`'s `VZVirtualMachineView` (`_VZKeyEvent(event:)`) ignores `modifierFlags` on
-    /// `keyDown` / `keyUp` and only sends a guest Command press on `flagsChanged` of `kVK_Command` carrying the
-    /// left-Command device bit (`NX_DEVICELCMDKEYMASK`, 0x08); without it the guest types a bare `v`.
-    private static func postCommandV(explicitCommandKey: Bool = false, done: (() -> Void)? = nil) {
+    /// ⌘V / Ctrl+V as a keyboard would send it (HID level: it goes to the frontmost app's key window).
+    /// `Virtualization.framework`'s `VZVirtualMachineView` (`_VZKeyEvent(event:)`) and SDL2 remote-desktop clients
+    /// (Moonlight) track modifiers on explicit modifier key down/up (`flagsChanged`) carrying the left-modifier
+    /// device bit (`NX_DEVICELCMDKEYMASK` / `NX_DEVICELCTLKEYMASK`); without it the guest types a bare `v`.
+    private static func postPasteKey(_ key: DictationPasteBridge.PasteKey = .commandV, explicitModifier: Bool = false,
+                                     done: (() -> Void)? = nil) {
         guard !testMode else { done?(); return }          // belt and braces: a test build never posts an event
         let src = CGEventSource(stateID: .hidSystemState)
-        guard explicitCommandKey else {
+        let modKey: CGKeyCode
+        let baseFlag: CGEventFlags
+        let devMask: UInt64
+        switch key {
+        case .commandV:
+            modKey = CGKeyCode(kVK_Command)
+            baseFlag = .maskCommand
+            devMask = UInt64(NX_DEVICELCMDKEYMASK)
+        case .controlV:
+            modKey = CGKeyCode(kVK_Control)
+            baseFlag = .maskControl
+            devMask = UInt64(NX_DEVICELCTLKEYMASK)
+        }
+        guard explicitModifier else {
             let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true)
             let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
-            down?.flags = .maskCommand
-            up?.flags = .maskCommand
+            down?.flags = baseFlag
+            up?.flags = baseFlag
             down?.post(tap: .cghidEventTap)
             up?.post(tap: .cghidEventTap)
             done?()
             return
         }
-        let cmdFlags = CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | UInt64(NX_DEVICELCMDKEYMASK))
-        let cmdDown = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Command), keyDown: true)
-        cmdDown?.flags = cmdFlags
-        cmdDown?.post(tap: .cghidEventTap)
+        let modFlags = CGEventFlags(rawValue: baseFlag.rawValue | devMask)
+        let modDown = CGEvent(keyboardEventSource: src, virtualKey: modKey, keyDown: true)
+        modDown?.flags = modFlags
+        modDown?.post(tap: .cghidEventTap)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
             let down = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true)
             let up = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
-            down?.flags = cmdFlags
-            up?.flags = cmdFlags
+            down?.flags = modFlags
+            up?.flags = modFlags
             down?.post(tap: .cghidEventTap)
             up?.post(tap: .cghidEventTap)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) {
-                let cmdUp = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(kVK_Command), keyDown: false)
-                cmdUp?.flags = []
-                cmdUp?.post(tap: .cghidEventTap)
+                let modUp = CGEvent(keyboardEventSource: src, virtualKey: modKey, keyDown: false)
+                modUp?.flags = []
+                modUp?.post(tap: .cghidEventTap)
                 done?()
             }
         }
     }
 
     private static func runBridge(command: String, args: [String], stdinText: String?,
-                                  timeout: TimeInterval = 3.0) -> (ok: Bool, stdout: String) {
+                                  timeout: TimeInterval = 5.0) -> (ok: Bool, stdout: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: command)
         proc.arguments = args
