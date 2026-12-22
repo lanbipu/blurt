@@ -59,7 +59,7 @@ from _common import uv_bin  # noqa: E402
 from _common import (BLURT_HOME, MODELS_DIR, SERVE_IDLE, global_config, landed_in, load_json, progress_line,  # noqa: E402
                      memory_level, room_idle, save_config_if_readable, save_json, server_exit, serve_exit_reason,
                      serve_said, disk_full)
-from _common import (begin_download, download_lock, download_path, end_download, fetch, folder_complete,  # noqa: E402
+from _common import (begin_download, download_lock, download_path, end_download, fetch_resumable, folder_complete,  # noqa: E402
                      safetensors_complete, watch_parent)
 
 HERE = Path(__file__).parent
@@ -2496,8 +2496,25 @@ class Engine:
             raise Fail("no model to ask", "model_missing")
         return {"ok": True, "insert": yes + [False] * (len(items) - len(yes)), **res, "ms": int((time.perf_counter() - t0) * 1000)}
 
-    def _insert_margin(self, msgs: list[dict]) -> float:
-        """log P(insert) − log P(keep) as the answer's first token."""
+    @staticmethod
+    def names(items: list[dict], cloud: dict | None = None) -> dict:
+        """For each fix the user made by hand ({"heard", "fixed", "before", "after"}): the name it put right, whole, with
+        what was heard in its place, or None (ordinary words, a piece of a word, not sure). The user's cloud model only: a
+        2B model can't tell (dictation.md §Auto-learn). → {"ok", "names": [{"heard", "fixed"} | None], "ms"}."""
+        if not cloud:
+            raise Fail("names are confirmed by a cloud model", "model_missing")
+        import polish_cloud
+        from concurrent.futures import ThreadPoolExecutor
+        t0 = time.perf_counter()
+        cfg = polish_cloud.settings(cloud)
+        ask_one = lambda i: polish_cloud.whole_name(  # noqa: E731
+            i, polish_cloud.complete(cfg, polish_cloud.name_messages(i), NAMES_TIMEOUT, max_tokens=40)["text"])
+        with ThreadPoolExecutor(4) as ex:
+            out = list(ex.map(ask_one, items[:8]))      # an edit has three fixes at most
+        return {"ok": True, "names": out + [None] * (len(items) - len(out)), "ms": int((time.perf_counter() - t0) * 1000)}
+
+    def _insert_margin(self, msgs: list[dict], key: str = "saved", words: tuple[str, str] = ("insert", "keep")) -> float:
+        """log P(words[0]) − log P(words[1]) as the answer's first token (the fixed prompt's cache kept under `key`)."""
         import copy
         import mlx.core as mx
         kw = {"tokenize": False, "add_generation_prompt": True}
@@ -2507,17 +2524,17 @@ class Engine:
             text = self.tok.apply_chat_template(msgs, **kw)
         toks = self.tok.encode(text, add_special_tokens=False)
         # the fixed part once (its cache is kept like a style's prompt)
-        prefix, cache = self.prefixes.get("saved") or ([], None)
+        prefix, cache = self.prefixes.get(key) or ([], None)
         if cache is None or toks[:len(prefix)] != prefix:
             head = self.tok.encode(text[:text.rindex(msgs[-1]["content"])], add_special_tokens=False)
             if toks[:len(head)] == head:
                 cache, _ = prompt_cache(self.model)
                 mx.eval(self.model(mx.array(head)[None], cache=cache))
-                self.prefixes["saved"] = prefix, cache = head, cache
+                self.prefixes[key] = prefix, cache = head, cache
             else:
                 prefix, cache = [], None
         logits = self.model(mx.array(toks[len(prefix):])[None], cache=copy.deepcopy(cache) if cache else None)[0, -1].astype(mx.float32)
-        a, b = (self.tok.encode(w, add_special_tokens=False)[0] for w in ("insert", "keep"))
+        a, b = (self.tok.encode(w, add_special_tokens=False)[0] for w in words)
         return (logits[a] - logits[b]).item()
 
     def structure(self, text: str, model_id: str | None = None, timeout: float | None = None,
@@ -3250,7 +3267,8 @@ def _server_call(req: dict, timeout: float) -> dict | None:
         return None
 
 
-ASKS = ("polish", "structure", "organize", "translate", "saved", "edit")
+ASKS = ("polish", "structure", "organize", "translate", "saved", "names", "edit")
+NAMES_TIMEOUT = 5.0         # s: nobody waits for it, the watch has ended
 
 
 def ask(eng: Engine, req: dict) -> dict:
@@ -3273,6 +3291,8 @@ def ask(eng: Engine, req: dict) -> dict:
     try:
         if cmd == "saved":      # saved info: does the sentence want the content there?
             return eng.saved(req.get("items") or [], req.get("cloud"))
+        if cmd == "names":      # fixes the user made: which put a name right, and the whole of it
+            return eng.names(req.get("items") or [], req.get("cloud"))
         import voice_edit       # ⌥E: a spoken instruction changes text in the field
         return voice_edit.edit(req)
     except polish_cloud.CloudError as e:
@@ -3583,7 +3603,7 @@ def _modelscope(m: dict) -> Path:
             if time.time() - t0[0] > 1:
                 serve_said(progress_line((done + have / 2**20) * 2**20, total * 2**20))
                 t0[0] = time.time()
-        got = fetch(url, tmp, f.get("Size"), progress)
+        got = fetch_resumable(url, tmp, f.get("Size"), progress)
         if f.get("Size") and got != f["Size"]:      # a dropped connection can end the read quietly (kept: next try continues)
             raise RuntimeError(f"{f['Path']} came short ({got} of {f['Size']} bytes)")
         done += got / 2**20

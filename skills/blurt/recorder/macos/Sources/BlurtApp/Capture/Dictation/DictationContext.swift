@@ -513,11 +513,16 @@ final class DictationWatch {
         if DictationReformat.reverted(typed: typed, edited: edited) { onReverted?() }
         let fixes = DictationLearn.fixes(typed: typed, edited: edited, isCommonWord: DictationLearn.isCommonWord)
         emit(["event": "dictation_watch", "state": "learn", "fixes": fixes.count])
+        let found = DictationVocabulary.shared
+        Dictation.confirmNames(fixes, in: edited) { [weak self] names in self?.keep(found.learn(fixes, names: names)) }
+    }
+
+    /// The words the fixes gave: said on the island (a new one waits there, and in the Words tab, for the user's Add).
+    private func keep(_ results: [(fix: DictationLearn.Fix, result: DictationVocabulary.Learned?)]) {
         var suggested: [String] = []
-        for fx in fixes {
-            let r = DictationVocabulary.shared.learn(heard: fx.heard, fixed: fx.fixed)
+        for (fx, r) in results {
             emit(["event": "dictation_learn", "heard": fx.heard, "fixed": fx.fixed, "kind": fx.kind.rawValue,
-                  "result": r.map { "\($0)" } ?? "ignored"])
+                  "result": r.map { "\($0)" } ?? "plain"])
             if case .learned(let t)? = r { onLearned?(t) }
             if case .suggested(let t)? = r, !suggested.contains(t) { suggested.append(t) }
         }

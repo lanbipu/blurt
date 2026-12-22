@@ -110,7 +110,7 @@ from _common import uv_bin  # noqa: E402
 from _common import (BLURT_HOME, CPU_SERVE_IDLE, IS_MAC, IS_WIN, MODELS_DIR, SERVE_IDLE, die, ffmpeg_bin, fmt_ts, global_config,  # noqa: E402
                      landed_in, load_json, probe_duration, progress_line, save_config_if_readable, save_json,
                      server_exit, memory_level, room_idle, serve_exit_reason, serve_said, use_system_certs, disk_full)
-from _common import (begin_download, download_lock, download_path, end_download, fetch, folder_complete,  # noqa: E402
+from _common import (begin_download, download_lock, download_path, end_download, fetch, fetch_resumable, folder_complete,  # noqa: E402
                      safetensors_complete, watch_parent, write_text_atomic)
 
 use_system_certs()
@@ -1210,18 +1210,12 @@ def _modelscope(repo: str, total_mb: float, *, dest: Path | None = None,
             if time.time() - t0[0] > 1:
                 serve_said(f"  {int(done + have / 2**20)}/{int(total_mb)} MB")
                 t0[0] = time.time()
-        got = 0
-        for attempt in range(3):
-            try:
-                got = fetch(url, tmp, size, progress)       # each try continues the last one's bytes
-            except Exception as e:  # noqa: BLE001
-                if attempt == 2:
-                    raise Fail(f"could not download {repo} from ModelScope: {e}", "network")
-                continue
-            if not size or got == size:          # a dropped connection can end the read quietly
-                break
-            if attempt == 2:
-                raise Fail(f"could not download {repo} from ModelScope: {remote} came short", "network")
+        try:
+            got = fetch_resumable(url, tmp, size, progress)
+        except Exception as e:  # noqa: BLE001
+            raise Fail(f"could not download {repo} from ModelScope: {e}", "network")
+        if size and got != size:
+            raise Fail(f"could not download {repo} from ModelScope: {remote} came short", "network")
         if expected is not None and _sha256(tmp) != expected:
             tmp.unlink(missing_ok=True)
             raise Fail(f"could not download {repo} from ModelScope: SHA-256 mismatch for {local}", "network")
@@ -1550,6 +1544,7 @@ class FunAsrOnnx:
     vad_gate = True             # …but a piece with no speech in it isn't decoded (transcribe_track)
     max_terms = 24              # each term costs prompt tokens out of the 512
     app_hint = False            # its hotwords are fixed when the recognizer is built (bias)
+    sticky_vocab = True         # …and kept from one request to the next (request_words): a rebuild is ~3 s on a CPU
 
     def __init__(self, args):
         d = _model_dir(args, "fun-asr-nano-int8")
@@ -1559,9 +1554,12 @@ class FunAsrOnnx:
         if cpu_check(FUN_CPU) is False:
             raise Fail(self.NO_TEXT, "cpu_unsupported")
         self.model = "fun-asr-nano-int8"
-        self.dir, self.threads, self.hotwords = d, _threads(args), ""
-        self.rec = self._build("")
-        if cpu_check(FUN_CPU) is None:
+        self.dir, self.threads = d, _threads(args)
+        probed = cpu_check(FUN_CPU) is not None
+        hw = str(getattr(args, "hotwords", "") or "") if probed else ""
+        self.hotwords = hw
+        self.rec = self._build(hw)
+        if not probed:
             self._probe()
 
     NO_TEXT = "Fun-ASR-Nano (CPU) gives no text on this processor (no AVX-512 VNNI): another model hears instead"
@@ -3825,11 +3823,18 @@ class NoteEngine:
         self.backend = self.name = self.model_id = None
         self.last = time.time()
 
-    def load(self, language: str | None = None, model_id: str | None = None):
+    def load(self, language: str | None = None, model_id: str | None = None, vocab=None, prior: str | None = None,
+             hint: str | None = None):
+        """vocab, prior, hint: the request's, as note() has them — a backend whose words are built in (`sticky_vocab`) is
+        built once, with them, not without them first."""
         a = argparse.Namespace(backend=None, model=None, model_id=model_id, language=language, prompt=None)
         name = resolve_backend(a, "note")
         eff_lang = a.language or None
         if self.backend is None or a.model_id != self.model_id or eff_lang != getattr(self, "language", None):
+            words = None
+            if getattr(BACKENDS.get(name), "sticky_vocab", False):
+                words = request_words(BACKENDS[name], vocab, prior, hint)
+                a.hotwords = dictation_vocab.hotwords(words)
             if self.backend is not None and a.model_id != self.model_id and hasattr(self.backend, "close"):
                 self.backend.close()     # its model goes before the next one loads (a language change keeps it)
             elif self.backend is not None and hasattr(self.backend, "_ex"):
@@ -3839,6 +3844,8 @@ class NoteEngine:
                 serve_loading(True)
             try:
                 self.backend = make_backend(name, a, "note")
+                if words:
+                    self.backend.words = words
             except BaseException:
                 if a.model_id != self.model_id:
                     self.backend = self.name = self.model_id = None     # the old model was closed above
@@ -3904,16 +3911,18 @@ class NoteEngine:
                 return {"ok": True, "text": "", "language": language, "ms": int((time.perf_counter() - t0) * 1000),
                         "model": model_id or self.model_id, "audio_seconds": round(len(x) / SR, 2), "load_ms": 0,
                         "speaker": speaker}
+        hint = dictation_vocab.sanitize_context(hint)
+        before = dictation_vocab.sanitize_context(before)
         was = self.backend
         t_load = time.perf_counter()
         try:
-            self.load(req_lang, model_id)
+            self.load(req_lang, model_id, vocab, prior, hint)
         except Fail as e:
             if e.code != "cpu_unsupported":
                 raise
             # its probe just came back empty (FunAsrOnnx._probe): the next model hears this very request
             model_id = dictation_models()["selected"] if purpose == "dictation" else None
-            self.load(req_lang, model_id)
+            self.load(req_lang, model_id, vocab, prior, hint)
         load_ms = int((time.perf_counter() - t_load) * 1000) if self.backend is not was else 0
         chunk_stop = stop
         if stop is not None and not getattr(self.backend, "interruptible", False):
@@ -3925,8 +3934,6 @@ class NoteEngine:
                 chunk_stop = None
             stop = None     # non-interruptible backend: no per-token stop_check (chunk_stop still bounds multi-chunk rehear)
 
-        hint = dictation_vocab.sanitize_context(hint)
-        before = dictation_vocab.sanitize_context(before)
         biased = bias(self.backend, vocab, prior, hint, app)
         if prior and hasattr(self.backend, "set_prior"):
             self.backend.set_prior(prior_tail(prior))
@@ -3961,7 +3968,7 @@ class NoteEngine:
         finally:
             if stop is not None:
                 self.backend.stop_check = None
-            if biased:
+            if biased and not getattr(self.backend, "sticky_vocab", False):
                 self.backend.set_vocab([])  # a voice note after this gets no dictation words
             if prior and hasattr(self.backend, "set_prior"):
                 self.backend.set_prior("")
@@ -3991,6 +3998,35 @@ class NoteEngine:
         return out
 
 
+class Words(list):
+    """The terms given to a backend, and `known`: the names of every word there was to choose from."""
+    known: frozenset = frozenset()
+
+
+def word_limit(backend, prior: str | None = None) -> int:
+    cap = getattr(backend, "max_terms", dictation_vocab.QWEN_MAX_TERMS)
+    return min(PRIOR_TERMS, cap) if prior else cap
+
+
+def request_words(backend, vocab, prior: str | None = None, hint: str | None = None, app: str | None = None) -> Words:
+    """The request's words for this backend, the most relevant first to make the cut (dictation_vocab.ranked).
+    A backend whose words are built into it (`sticky_vocab`: another list is ~3 s of CPU) keeps the list it has until the
+    user's words change or a word on the screen (`hint`) isn't in it; then the list is chosen anew for this request. The
+    text so far (`prior`) doesn't start a change, so a take costs one at most, on its first piece.
+    app: the target app's name ranks the words too, but not for a backend whose words are built in (`app_hint`).
+    docs/design/windows-models.md §The words."""
+    terms = dictation_vocab.load() if vocab is True else dictation_vocab.normalize(vocab) if vocab else []
+    screen = "\n".join(x for x in (app if getattr(backend, "app_hint", True) else "", hint) if x)
+    use = Words(dictation_vocab.ranked(terms, prior or "", screen, word_limit(backend, prior)))
+    use.known = frozenset(t["term"] for t in terms)
+    have = getattr(backend, "words", None)
+    if getattr(backend, "sticky_vocab", False) and have and have.known == use.known:
+        on_screen = {t["term"] for t in dictation_vocab.relevant(terms, "", hint or "")}
+        if on_screen & {t["term"] for t in use} <= {t["term"] for t in have}:
+            return have
+    return use
+
+
 def bias(backend, vocab, prior: str | None = None, hint: str | None = None, app: str | None = None) -> bool:
     """The request's words (None: none; True: the file's; a list: these) given to a backend that takes them: the most
     relevant `max_terms` of them — ranked() cuts by relevance, then names them in a fixed order (a backend that took
@@ -3998,11 +4034,10 @@ def bias(backend, vocab, prior: str | None = None, hint: str | None = None, app:
     contextual-earnings22) — with the app's name first. True when the backend was biased."""
     if not hasattr(backend, "set_vocab"):
         return False
-    terms = dictation_vocab.load() if vocab is True else dictation_vocab.normalize(vocab) if vocab else []
-    cap = getattr(backend, "max_terms", dictation_vocab.QWEN_MAX_TERMS)
-    limit = min(PRIOR_TERMS, cap) if prior else cap
-    rank_ctx = "\n".join(x for x in (app or "", hint or "") if x)
-    use = dictation_vocab.ranked(terms, prior or "", rank_ctx, limit)
+    use = request_words(backend, vocab, prior, hint, app)
+    limit = word_limit(backend, prior)
+    if use and getattr(backend, "sticky_vocab", False):
+        backend.words = use
     # the app's name goes first — not to a model whose words are built into it (FunAsrOnnx: a new word list is a new
     # recognizer, ~3 s on a CPU; an app switch must not cost that)
     name = " ".join(str(app or "").split())[:40] if getattr(backend, "app_hint", True) else ""
@@ -4323,7 +4358,7 @@ def cmd_serve(a):
             # --no-download: a model that isn't here stays unloaded (the server still answers: model_missing)
             try:
                 with no_download(getattr(a, "no_download", False)):
-                    eng.load(None, mid)
+                    eng.load(None, mid, vocab=True if getattr(a, "purpose", None) == "dictation" else None)
             except Fail as e:
                 if e.code != "model_missing":
                     raise

@@ -748,6 +748,31 @@ takes at a time: 0.52 s median / 0.62 s p90 on 4–7 s takes, 0.62 / 0.69 s on 5
 0.52 / 0.70 s). Settings → Models' comparison shows it as its own row for Chinese speakers (five stars, ~0.5 s,
 ≈ ¥1 an hour of speech, voice to Volcengine; DictationChoices `.volcengine`).
 
+### DeepSeek Speech to Text: measured, not added (2026-11-14)
+
+DeepSeek opened its app's tools as APIs on 2026-11-13, speech recognition among them: `POST
+https://api.deepseek.com/v1/tools/asr`, multipart `file` (16-bit WAV or Ogg Opus, ≤ 120 s, ≤ 8 MiB), answer `{text,
+duration_ms}`. No language, prompt, context or hot-word parameter; no timestamps; no streaming; 50 requests in flight.
+$0.116 an hour of audio, $0.058 (≈ ¥0.4) at the launch discount — half of Qwen3-ASR Flash.
+
+Measured whole takes through the eval's harness and scorer (`harness/run_deepseek.py`, engine `ds:asr`, ~60 min of
+audio, $0.06):
+
+| Set | DeepSeek | Qwen3-ASR Flash (words + field / plain) | Volcengine Seed-ASR 2.0 | Local Qwen3-ASR 1.7B |
+|---|---:|---:|---:|---:|
+| founder's 95 takes, error / terms | 3.08 % / 66 % | 2.00 / 2.24 % · 80 / 74 % | 2.18 % / 79 % | 2.57 % / 78 % |
+| AISHELL | 2.58 % | 1.52 % | 3.28 % | 1.64 % |
+| ASCEND (zh-en switching) | 6.59 % | 7.27 % | 7.95 % | 7.50 % |
+| LibriSpeech clean | 1.08 % | 1.47 % | 1.08 % | 1.16 % |
+| Common Voice ja / de | 15.9 / 6.9 % | 12.2 / 3.7 % | 10.4 / 4.6 % | 16.0 / 7.6 % |
+
+After the request is sent (Beijing): 0.84 s median / 1.25 s p90 on ≤ 10 s takes, 2.35 / 3.02 s on ≥ 40 s ones —
+slower than Flash (0.52 / 1.47 s). On the founder's takes it loses where dictation needs it most: English words in
+Chinese speech (GitHub issue → 「help在艺术上」, feature → 「心肺肠」, Blurt → Blood, iOS → 「IO S」), with nothing to
+pass the word list to, and a full stop at every pause (「然后版本，要改为。1.0.7。」). Worse than the free local model on
+the founder's takes, so it isn't offered; the cheaper price is ¥0.4 an hour. Worth a re-run if it gains hot words or
+context.
+
 ### Punctuation at the seams
 
 What the user saw: the meaning was kept, but there was **a full stop at every pause**, in the middle of sentences
@@ -1415,7 +1440,17 @@ polish 3 s a window, structuring 10 s.
    is in memory already, and only without a second service (`_beside_cloud`): with cloud polish on it isn't preloaded
    (~1.8 GB) and a cold load takes longer than the service; a second service is asked after ~1.2 s instead (§Cloud
    polish, Stage 5b). Otherwise the local model is asked once the service has failed.
-6. **Every take says what it found** (`machine` in the history: free memory, pressure, swap, load, heat, idle seconds,
+6. **A warning keeps the models where there is room, and a server that doesn't come back is replaced** (2026-12-20). On
+   12-18 at 23:21 two takes of the founder's were typed from macOS's recogniser, badly: the speech server was down for at
+   least 85 s, though a start takes 1–4 s (isolated, three runs: run file after 0.4–1.4 s, first answer after 1.0–3.8 s; its
+   process gone 0.04 s after "exit"). What held it up isn't known: nothing was logged. Two causes closed:
+   - macOS's *warning* event ended the idle servers on a 128 GB Mac that could still hand out 40–52 % of its memory. Of 29
+     cold starts in 706 takes, 23 found pressure 2 and 40–52 % of memory left. A warning now keeps them from 32 GB while `kern.memorystatus_level` is ≥ 25
+     (`WarmServerRoom`), the room they stay for anyway; *critical* still ends them.
+   - A process of ours with no run file counted as starting, for as long as it ran. Told to exit it is now replaced at the
+     next key-down, else after 20 s without a run file (`WarmServerSlot`; both servers; `warm_server_replaced`). In the app,
+     with a stand-in server that lingers: `tests/test_warm_server_app.py`. Windows and Linux start one whenever none is up.
+7. **Every take says what it found** (`machine` in the history: free memory, pressure, swap, load, heat, idle seconds,
    whether the servers were up). The eight slowest takes of 11-23 / 11-24 (up to 23 s) had warm models and nothing on
    record to explain them.
 
@@ -2171,7 +2206,7 @@ whole take), **(b)** kept as a mechanical safety net that doesn't interpret mean
 | Organize content-retention guard (`polish.kept_content`) | checks numeric value parity, vocab/Latin retention (with `_WRITTEN_NOTATION` symbol bijection), non-numeral CJK bigram recall ≥ 0.55, and unit length ratio 0.65–1.15; falls back to Structured on failure | **(b)**: mechanical coverage only, no filler word lists |
 | TUI chrome sanitizer (`DictationContextSanitizer.clean`, `dictation_vocab.sanitize_context`) | strips ANSI escapes, box-drawing, Braille spinners, block elements and control chars from cursor/title/app context before prompting | **(b)**: Unicode range / escape stripping |
 | CJK–Latin spacing, no space between two CJK characters, overlap trim at the cursor (`DictationFit`), echo strip (`strip_echo`), hard-cut overlap (`dropOverlap`), commit split at marks, `keepCase`, list-line counting, spelled-letter span alignment (`_join_spelled`), short-dictation trailing punctuation (`DictationStyleVariant.dropFinalPunct`, `style.rs`, `dictation_styles.py`) | layout, alignment and mechanical sentence/unit counting (no word lists; skips ellipses, initialisms and mid-line cursor insertions) | **(b)** |
-| Learning from the user's fixes (`DictationLearn.fixes`, `dictation_vocab.fixes`: function-word list, pinyin / consonant similarity) | which edits become vocabulary | kept for now: not on the typed text's path (it only suggests words, the user confirms); a candidate for the same treatment |
+| Learning from the user's fixes (`DictationLearn.fixes`, `dictation_vocab.fixes`: function-word list, pinyin / consonant similarity) | which edits become vocabulary | finds the candidates; since 2026-12-14 the polish model decides whether a new one is a name or a term (§Auto-learn, Only names and terms) |
 | Eval-only lists (`polish.py score`'s `_EVAL_FILLERS`, the lab scorer's) | measuring | kept: measurement, not the pipeline |
 
 Tests that hold the line: `tests/test_polish.py::Guard::test_no_language_rules_in_the_guard` (none of the old lists in
@@ -2184,7 +2219,7 @@ polish.py; `dictation_corrections.py` gone), `tests/test_dictation_stitch.py::te
 `scripts/dictation_vocab.py`:
 
 ```json
-{"schema": 2, "terms": [{"term": "Claude Code", "sounds_like": ["clod code"], "source": "default",
+{"schema": 3, "terms": [{"term": "Claude Code", "sounds_like": ["clod code"], "source": "default",
                          "state": "active", "added": "2026-10-23T13:00:00+08:00", "hits": 3, "seen": 0}]}
 ```
 
@@ -2192,7 +2227,7 @@ polish.py; `dictation_corrections.py` gone), `tests/test_dictation_stitch.py::te
   relevant ones as its word list. Nothing replaces one string with another (v0.9; the sounds-like substitution that
   turned "a better video codec" into "…video Codex" is gone, §Rules vs model).
 - `source`: `manual` (the user's own), `learned` (from a fix), `project` (the projects' names and keys), `default`
-  (built in). `state`: `active` (used), `suggested` (learned once), `rejected` (a suggestion the user ignored: never
+  (built in). `state`: `active` (used), `suggested` (a confirmed name, waiting for the user), `rejected` (a suggestion the user ignored: never
   suggested again), `removed` (a seed the user removed: never seeded again). A removed manual word just goes.
 - `sounds_like`: what a speech model wrote instead, learned from the user's fixes. Only a hint that the word is
   relevant when it is heard (`ranked` / `relevant` list it first, so the models hear about it); the seed has none.
@@ -2489,18 +2524,44 @@ After a paste, `DictationWatch` follows the same AX element (the one focused jus
   (绘画 BA 三 → 会话，BA-3 is 绘画 → 会话, and BA 三 → BA-3 on its own); a term never has sentence punctuation in it
   (`DictationVocabulary.hasSentencePunctuation`, also refused by `learn`).
 - `DictationVocabulary.learn` learns words, never replacements: a known word gains the sounds-like (a relevance hint,
-  §Custom words); a new one is a suggestion, accepted the second time
+  §Custom words); a new one, once confirmed (below), is a suggestion, accepted the second time
   the same fix is seen, or at once when it is only case or spacing. The first time a word becomes active, the
   island says *Added “pull request” to Words* with **Undo** (已把“pull request”加入词库 · 撤销; one wording with History and Blurt Keyboard
   since 2026-12-03, copy.md). Never from secure
   fields; nothing of the surrounding text is kept; `record.dictation.learn` turns it off.
+- **Only a whole name, confirmed by the cloud model** (2026-12-20). The founder's review list held 派子, 但她, 模型和, 题我在, Sk,
+  Agent; of 16 words they wanted two (SkyDive, Astra). Two causes. 1.4.0 judges nothing. And the fixes are cut out by
+  character (one changed character with up to two before it), so most are pieces of text, which a yes/no question can't make
+  whole: the first judge (`term`, the Mac's E2B, 2026-12-14, never released) kept 48 of 163 learned fixes, with Sk, 们同之 and 成乐昆
+  among them, and real names lost (空中云汇, cut to 空中云, and two people's). Now the question is for the name itself (`polish_cloud.NAME`, `polish.py names`): the
+  corrected sentence with the fix in 【】 and what was typed there → the whole name, or none. `whole_name` holds the answer
+  against the sentence: it must stand there, over the fix (only its capitals may be the model's); what was heard is cut to match
+  (接入【云帆支】付 → 云翻支付 → 云帆支付).
+  - **Where**: the after-typing watch and the Dictation page's Correct (Mac `Dictation.confirmNames`, Windows / Linux
+    `confirmed_names` → `dictation_vocab.py learn --suggest --names JSON`). Only for a fix that would add a word; a word in use gains
+    what was heard, unasked. A confirmed name is a suggestion (the island's Add to Words, the review list), and is used once
+    the user takes it or makes the same fix again. A voice edit's names come from its own cloud answer, as before.
+  - **Cloud only**: with polish on this Mac, no service or no answer, nothing is suggested (the founder: better none than
+    junk). What is sent is the fix and 50 characters each side, to the service that polishes the take anyway; 0.4 s, after the
+    watch ends.
+  - **Measured.** DeepSeek Flash on 120 made-up fixes another agent wrote (the prompt was not changed after): 73 of 75 that name
+    nothing kept out, both misses names cut off at the sentence's end (陆知, 西溪); 36 of 45 names given whole, the others mostly general
+    terms (夏普比率, 要约邀请). On the 68 made-up ones it was written with: 42 / 42 and 24 / 26. The founder's own 163 fixes,
+    answered by a Sonnet agent in the model's place: 35 kept, every one a whole name or term; of the 24 since 12-14, Yann lecun,
+    SkyDive, Astra, Dots and Pass k. DeepSeek itself has not been run on those.
+  - **Schema 3**: the suggestions made before go once (`DictationVocabulary.seed`, `words.rs migrate`): nobody had judged them.
+  - In the app, with stand-ins for speech and the service: `tests/test_learn_names_app.py`.
+- **Words for the topic at hand: not built** (2026-12-20). The idea: an ordinary word the user fixed counts for the same
+  conversation only. Replayed over the history: after 162 learned fixes, 1,630 takes came in the same app within 2 h, and
+  what had been heard wrong came back in 6 of them (12 in 12 h), some of those the word itself said on purpose. The right
+  word standing in the conversation's last answers would have helped 7 of 34 errors. Neither pays for a longer list.
 - **A new word is offered at once** (2026-11-26): every edit that leaves suggestions has the island say 「可加入词库：Claude」
   / "Add to Words: Claude" (the main window's wording for the same offer) with **Add to Words** (8 s; several words in one line, one button; `Dictation.toastSuggested`,
   Windows / Linux `engine.rs` `dictation.accept`). Before, the first fix said nothing — the word waited in the Words
   tab's review list — and a user who fixed a name by hand reported the feature missing next to a product that asks right
-  away. Added → the usual *Added … · Undo*. Left alone → it stays a suggestion, and the same fix a second time adds it as
+  away. (Since 2026-12-20 only for a confirmed name.) Added → the usual *Added … · Undo*. Left alone → it stays a suggestion, and the same fix a second time adds it as
   before. Settings' line under 「从我的改正中学习」 says 「同一个名字改正两次后，会自动加入词库。」 (was 「改正识别错误的名字后，会自动加入词库。」, which the
-  toast now contradicted).
+  toast now contradicted; since 2026-12-20 「使用云端润色时，会建议将改正的名字和术语加入词库。」).
 
 ### Learning from corrections
 
@@ -2511,21 +2572,21 @@ rewrite teaches nothing):
 
 - **The Dictation page**: the typed text has **Correct** (改正); it opens an editor with **Save Correction** (保存改正,
   ⌘↩) and Cancel. Saving appends `{"op":"correct","id","text"}` to the history (the entry keeps `text` and gains
-  `corrected`; the page, copy, search and *Turn into item* use the correction) and offers every fix in it —
-  `DictationVocabulary.learnCorrection` → `learn(…, explicit: false)`: a new word is a suggestion (v0.9: a fix of two
-  words side by side had become one active junk term), a known one gains what was heard as a sounds-like, a rejected
-  or removed one stays out. The note says 「已保存改正 · 发现 Anthropic」 with **加入词库** / "Add to Words" (then
+  `corrected`; the page, copy, search and *Turn into item* use the correction) and offers the
+  names in it, once the cloud model has confirmed them (§Auto-learn; nothing with polish on this Mac) —
+  `Dictation.confirmNames` → `DictationVocabulary.learn(_:names:)`: a new name is a suggestion, a known word gains what was
+  heard as a sounds-like, a rejected or removed one stays out. The note says 「已保存改正 · 发现 Anthropic」 with **加入词库** / "Add to Words" (then
   「已把 Anthropic 加入词库 · 撤销」); `⌘Z` puts the text back (`{"op":"correct","text":null}`) and forgets the words the
   correction suggested. The editor has the caret on open; `E` / `Return` on the list starts it, `Esc` cancels,
   `⌘Return` saves. Test hooks: `dictation history edit [ID]`, `dictation history correct ID TEXT`, `dictation history
   note add|undo` (event `dictation_history` action `correct` with the fixes and their results).
 - **For tools outside the app** (the Dictation Lab): `scripts/dictation_vocab.py`, the same rules ported to Python
   (pinyin through macOS's own `CFStringTransform` via ctypes, as the app; `pypinyin` elsewhere when installed):
-  - `learn(raw, corrected, explicit=True, path=None, dry_run=False)` → `{"ok", "fixes": [{"heard", "fixed",
-    "kind": case|spelling|sound, "result": learned|suggested|known|null}], "path", "written"}`; writes
-    `$BLURT_HOME/dictation/vocabulary.json` (read, change, atomic replace). `explicit=False` makes a suggestion, as
-    the watch does. `fixes(raw, corrected)` only finds them.
-  - CLI: `dictation_vocab.py learn --raw TEXT --corrected TEXT [--suggest] [--dry-run] [--file PATH]`,
+  - `learn(raw, corrected, explicit=True, path=None, dry_run=False, names=None)` → `{"ok", "fixes": [{"heard",
+    "fixed", "kind": case|spelling|sound, "new", "result": learned|suggested|known|plain|null}], "path", "written"}`;
+    writes `$BLURT_HOME/dictation/vocabulary.json` (read, change, atomic replace). `explicit=False` is the watch's way: a fix
+    that would add a word (`new`) adds only the name in `names` for it, as a suggestion (`term`); without one it is `plain`. `fixes(raw, corrected)` only finds them.
+  - CLI: `dictation_vocab.py learn --raw TEXT --corrected TEXT [--suggest [--names JSON]] [--dry-run] [--file PATH]`,
     `dictation_vocab.py fixes --raw … --corrected …`.
   - The app holds no lock another process can see: a tool writing while the app seeds or counts hits can lose one of
     the two writes. Call it while the user isn't dictating (a lab session).
@@ -2846,6 +2907,27 @@ over-deletion sets, before = the committed code in the same conditions:
   text as its context helps is measured on the user's kept takes (`keep_audio` keeps the context too), §Lab Review.
 - Not fixed: two-letter keys (F N) stay apart; 三 D with a space, sometimes.
 
+### Forty-eight hours that felt worse (2026-12-20)
+
+The founder found recognition much worse on 12-19 and 12-20. 228 takes, against 318 of 12-09 to 12-18, mixed and judged blind
+for misheard words (Sonnet agents): **1.84 errors per 1,000 characters before, 1.98 in those 48 hours**. What changed was how
+much was said (≈ 13,000 characters a day against ≈ 4,100 on 12-14 to 12-17) and what: names and coined words for an article;
+5.2 per 1,000 on 12-20 after noon.
+
+- **Not the code**: drafted decoding on and off gave the same words in 382 of 383 windows (the other: one 嗯); the app's
+  requests replayed differ from what it typed by 0.7 % of characters. Runs side by side and alone: 383 of 383 the same.
+- **Not the model**: where v5 and stock differ, blind, v5 161, stock 49 (272 the same, 29 neither).
+- **Not the microphone or the load**: level, noise and pace as before; no more errors at a higher load.
+- **41 confirmed errors** (names, terms, coined words, homophones): local polish (E2B) corrected none. The same
+  request again gets 9 right, with 19 of the topic's words listed 17 (chosen knowing the errors), without any list 9, with
+  the last takes as context 10. Two cloud recognisers on 40 of the clips: gpt-transcribe 20, whisper-large-v3 12.
+- **Cloud polish** (DeepSeek Flash, Auto, macOS's transcript beside it) corrected 17. On 100 takes, blind: misheard words left
+  78 → 30, words changed wrongly or lost 10 → 13; preferred in 46, local in 6. Its 17 and the word list's 17 are mostly
+  different ones: 31 by either, not measured together.
+
+Done: the founder's polish went back to DeepSeek, seven names to Words, the 39 takes into the Lab; what the app learns from a
+fix (§Auto-learn) and how the models stay up (§The slowest takes) changed as written there.
+
 ### Over-deletion (the v0.8 speed eval)
 
 `tests/fixtures/polish_overdelete.jsonl`: 22 synthetic sentences like the user's D and E (a condition, a contrast, an
@@ -2922,7 +3004,7 @@ Why each change helped:
 
 **One speech model.** For Chinese and English speakers on Apple Silicon with 16 GB or more, dictation, voice notes, live captions and recordings now share one Qwen3-ASR: the 1.7B from 32 GB, the 0.6B below (asr-benchmark.md §Real speech). One warm copy replaces a Qwen, a SenseVoice and a Whisper, and voice notes now get the user's words too. Settings → Speech shows them as one Speech recognition row, and every row's pop-up starts with Automatic. The library's Use gives a model every job.
 
-**Memory pressure.** On a warning or critical event (`DispatchSource.makeMemoryPressureSource`), the app asks each idle warm server to exit (App/MemoryPressure.swift), including the isolated Vision OCR helper (`ocr-serve`). A take in progress keeps its servers. The launch prewarm skips for 10 minutes after such an event.
+**Memory pressure.** On a warning or critical event (`DispatchSource.makeMemoryPressureSource`), the app asks each idle warm server to exit (App/MemoryPressure.swift), including the isolated Vision OCR helper (`ocr-serve`); since 2026-12-20 not on a warning with room (§The slowest takes, 6). A take in progress keeps its servers. The launch prewarm skips for 10 minutes after such an event.
 
 **Memory audit (2026-12-02, v1.2.2 on M3 Max 128 GB, 19 h uptime, 101 takes).** Live `vmmap` / `heap` / `leaks` on `blurt-recorder` (568 MB footprint, 924.5 MB peak) and its warm servers (4.3 GB combined) found four leaks and unnecessary allocations, all fixed:
 
@@ -3354,8 +3436,8 @@ what went.)
     app's file and the next dictation lists the word first, suggestions / rejected / dry run, the CLI), the
     polish message (`relevant`, no title line, the English label); `test_polish.py` — the two Dictation Lab cases, lead-in
     words, a custom word in the taken-back words, the repair keeping spoken corrections out;
-  - `swift test`: `DictationVocabularyTests` (the AI names in the seed with no ordinary-word sounds-likes; an explicit
-    correction learned at once, `learnCorrection`), `DictationHistoryTests.testACorrectionIsKeptBesideWhatWasTyped`;
+  - `swift test`: `DictationVocabularyTests` (the AI names in the seed with no ordinary-word sounds-likes; only a
+    confirmed name suggested, whole), `DictationHistoryTests.testACorrectionIsKeptBesideWhatWasTyped`;
   - the isolated test build (`dev.blurt.recorder.namestest`, scratch `BLURT_HOME`, LaunchServices, test hooks only,
     no mic, nothing posted): a WeChat-like entry corrected on the Dictation page (`dictation history edit` /
     `correct`) → `Asopic` became a sounds-like of the seeded Anthropic, the page says 「已保存改正 · 记住了 Anthropic」

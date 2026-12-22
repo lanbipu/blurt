@@ -31,7 +31,7 @@ _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)
 _TUI_NOISE_RE = re.compile(r"[\u2500-\u257F\u2580-\u259F\u2800-\u28FF\u200B-\u200D\uFEFF]+")
 MAX_TERMS = 40           # in an ASR prompt or the polish prompt (Whisper's prompt is ~224 tokens)
 QWEN_MAX_TERMS = 64      # Qwen3-ASR's context: ~2 tokens a word, prefilled with the audio (+64 words ≈ +6 ms)
-SCHEMA = 2               # the file's format (BlurtCore DictationVocabulary.schema; the app migrates older files)
+SCHEMA = 3               # the file's format (BlurtCore DictationVocabulary.schema; the app migrates older files)
 
 
 def sanitize_context(text: str | None) -> str:
@@ -746,27 +746,40 @@ def learn_fix(doc: dict, heard: str, fixed: str, explicit: bool = True) -> str |
     return "learned" if active else "suggested"
 
 
-def learn(raw: str, corrected: str, explicit: bool = True, path: Path | None = None, dry_run: bool = False) -> dict:
+def learn(raw: str, corrected: str, explicit: bool = True, path: Path | None = None, dry_run: bool = False,
+          names: dict[str, dict | None] | None = None) -> dict:
     """The user corrected a dictation (`raw`: what was typed — or heard —; `corrected`: their version). The fixes found
     (fixes()) go into the vocabulary file the app reads: a misheard name becomes a word, with what was heard as its
     sounds-like, so the next dictation that sounds like it tells the models about the word (a word, never a
     replacement rule).
-    explicit (default): the user saved this correction, so a new word is used at once; False = a suggestion, as the
-    after-typing watch makes. → {"ok", "fixes": [{"heard", "fixed", "kind", "result"}], "path", "written"}."""
+    explicit (default): the user saved this correction in a tool of ours, so a new word is used at once. False = as the
+    after-typing watch: a fix that would add a word ("new": not in use yet) adds only the whole name the cloud model
+    confirmed for it (`names`: fixed text → {"heard", "fixed"}, polish.py `names`), as a suggestion; any other is fixed
+    where it is and not learned (result "plain"). → {"ok", "fixes": [{"heard", "fixed", "kind", "new", "result",
+    "term"?}], "path", "written"}."""
     path = Path(path) if path else vocab_file()
     found = fixes(raw, corrected)
-    if not found or dry_run:
-        return {"ok": True, "fixes": found, "path": str(path), "written": False}
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(doc, dict):
             doc = {}
     except (OSError, ValueError):
         doc = {}
+    in_use = {_key(t.get("term") or "") for t in doc.get("terms") or [] if t.get("state", "active") == "active"}
+    for fx in found:
+        fx["new"] = _key(fx["fixed"]) not in in_use
+    if not found or dry_run:
+        return {"ok": True, "fixes": found, "path": str(path), "written": False}
     doc.setdefault("schema", SCHEMA)
     for fx in found:
-        fx["result"] = learn_fix(doc, fx["heard"], fx["fixed"], explicit)
-    written = any(fx["result"] for fx in found)
+        if explicit or not fx["new"]:
+            fx["result"] = learn_fix(doc, fx["heard"], fx["fixed"], explicit)
+        elif name := (names or {}).get(fx["fixed"]):
+            fx["term"] = name["fixed"]
+            fx["result"] = learn_fix(doc, name["heard"], name["fixed"], False)
+        else:
+            fx["result"] = "plain"
+    written = any(fx["result"] not in (None, "plain") for fx in found)
     if written:
         _write_doc(path, doc)
     return {"ok": True, "fixes": found, "path": str(path), "written": written}
@@ -956,7 +969,7 @@ def add_words(words: list, path: Path | None = None) -> dict:
 
 
 def main(argv=None) -> int:
-    """dictation_vocab.py learn --raw TEXT --corrected TEXT [--suggest] [--dry-run] [--file PATH]
+    """dictation_vocab.py learn --raw TEXT --corrected TEXT [--suggest [--names JSON]] [--dry-run] [--file PATH]
     dictation_vocab.py fixes --raw TEXT --corrected TEXT          what would be learned; writes nothing
     dictation_vocab.py read-list LIST.csv                         the words in a file; writes nothing
     dictation_vocab.py add WORD[:heard1,heard2]… | --from LIST.csv [--rename OLD=NEW] [--dry-run] [--file PATH]
@@ -973,6 +986,7 @@ def main(argv=None) -> int:
         if name == "learn":
             p.add_argument("--suggest", action="store_true", help="a new word only as a suggestion (as the watch does)")
             p.add_argument("--dry-run", action="store_true")
+            p.add_argument("--names", metavar="JSON", help="with --suggest: the names polish.py `names` confirmed, {fixed text: {heard, fixed}}")
     p = sub.add_parser("read-list")
     p.add_argument("path")
     p = sub.add_parser("add")
@@ -1001,7 +1015,7 @@ def main(argv=None) -> int:
         print(json.dumps(out, ensure_ascii=False))
         return 0 if out["ok"] else 1
     out = learn(a.raw, a.corrected, explicit=not getattr(a, "suggest", False), path=path,
-                dry_run=a.cmd == "fixes" or getattr(a, "dry_run", False))
+                dry_run=a.cmd == "fixes" or getattr(a, "dry_run", False), names=json.loads(getattr(a, "names", None) or "{}"))
     print(json.dumps(out, ensure_ascii=False))
     return 0
 

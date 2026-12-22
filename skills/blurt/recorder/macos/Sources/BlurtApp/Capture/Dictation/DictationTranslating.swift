@@ -109,6 +109,7 @@ extension Dictation {
     func warmTranslator() {
         if translateEngine == .local, polishModel != nil { warmPolish(preloadLocal: true); return }
         guard let cloud = Dictation.translateCloud, !WarmServer.running("polish-serve"), polishServer?.isRunning != true else { return }
+        polishSlot.started()
         polishServer = WarmSpawn.start("polish.py", ["serve"], server: "polish-serve")
         Self.warmCloudOncePolishUp(cloud: cloud)
     }
