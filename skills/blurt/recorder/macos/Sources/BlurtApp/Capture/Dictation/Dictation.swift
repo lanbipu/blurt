@@ -2181,10 +2181,8 @@ final class Dictation {
         let items: [[String: String]] = asked.map { i in
             let r = ns.range(of: fixes[i].fixed)
             guard r.location != NSNotFound else { return ["heard": fixes[i].heard, "fixed": fixes[i].fixed] }
-            let from = max(0, r.location - 50), end = NSMaxRange(r)
-            return ["heard": fixes[i].heard, "fixed": fixes[i].fixed,
-                    "before": ns.substring(with: NSRange(location: from, length: r.location - from)),
-                    "after": ns.substring(with: NSRange(location: end, length: min(50, ns.length - end)))]
+            let near = DictationLearn.around(r, in: ns)
+            return ["heard": fixes[i].heard, "fixed": fixes[i].fixed, "before": near.before, "after": near.after]
         }
         DispatchQueue.global(qos: .utility).async {
             let t0 = CACurrentMediaTime()

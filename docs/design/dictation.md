@@ -2550,6 +2550,9 @@ After a paste, `DictationWatch` follows the same AX element (the one focused jus
     answered by a Sonnet agent in the model's place: 35 kept, every one a whole name or term; of the 24 since 12-14, Yann lecun,
     SkyDive, Astra, Dots and Pass k. DeepSeek itself has not been run on those.
   - **Schema 3**: the suggestions made before go once (`DictationVocabulary.seed`, `words.rs migrate`): nobody had judged them.
+    `dictation_vocab.py learn` does it too before it adds one: written into a file still at 2, the new suggestion was dropped with the
+    old ones, and Add to Words on Windows and Linux did nothing.
+  - **Correct starts the polish server** when cloud polish is set up: the names are asked for on Save, and after a relaunch it isn't up.
   - In the app, with stand-ins for speech and the service: `tests/test_learn_names_app.py`.
 - **Words for the topic at hand: not built** (2026-12-20). The idea: an ordinary word the user fixed counts for the same
   conversation only. Replayed over the history: after 162 learned fixes, 1,630 takes came in the same app within 2 h, and

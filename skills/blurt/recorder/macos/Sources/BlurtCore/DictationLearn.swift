@@ -21,6 +21,16 @@ public enum DictationLearn {
         public init(heard: String, fixed: String, kind: Kind) { self.heard = heard; self.fixed = fixed; self.kind = kind }
     }
 
+    /// What stands before and after `r`, about 50 UTF-16 units each side, whole characters: half an emoji can't be written as JSON,
+    /// and the request it was in was never sent.
+    public static func around(_ r: NSRange, in ns: NSString, by reach: Int = 50) -> (before: String, after: String) {
+        let from = max(0, r.location - reach), end = NSMaxRange(r), to = min(ns.length, end + reach)
+        guard to > from else { return ("", "") }
+        let near = ns.rangeOfComposedCharacterSequences(for: NSRange(location: from, length: to - from))
+        return (ns.substring(with: NSRange(location: near.location, length: r.location - near.location)),
+                ns.substring(with: NSRange(location: end, length: NSMaxRange(near) - end)))
+    }
+
     static func isCJK(_ c: unichar) -> Bool {
         (0x3400...0x4DBF).contains(c) || (0x4E00...0x9FFF).contains(c) || (0xF900...0xFAFF).contains(c)
     }

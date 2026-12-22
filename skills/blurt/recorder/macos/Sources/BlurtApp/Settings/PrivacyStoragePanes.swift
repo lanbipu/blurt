@@ -686,8 +686,10 @@ final class StorageHover: ObservableObject {
 struct StorageAction: Identifiable {
     /// the same action on the next redraw is the same item: with a new id each time, a page that redraws (sizes coming in, the pointer
     /// leaving the row) had its open menu rebuilt, and AppKit closes a menu that is
-    var id: String { title }
+    var id: String { key ?? title }
     var title: String
+    /// what tells it from another with the same title (two folders of one name)
+    var key: String?
     var disabled = false
     var dividerBefore = false
     var children: [StorageAction] = []
@@ -979,7 +981,7 @@ struct StoragePane: View {
         let title = T("action.reveal_in_finder")
         if rows.count == 1, let r = rows.first { return StorageAction(title: title) { NSWorkspace.shared.activateFileViewerSelecting(r.items) } }
         return StorageAction(title: title, children: rows.map { r in
-            StorageAction(title: r.name) { NSWorkspace.shared.activateFileViewerSelecting(r.items) }
+            StorageAction(title: r.name, key: r.id) { NSWorkspace.shared.activateFileViewerSelecting(r.items) }
         })
     }
 

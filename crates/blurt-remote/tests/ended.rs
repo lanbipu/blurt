@@ -27,6 +27,9 @@ struct World {
     /// starts that fail from now on
     failing: Arc<AtomicBool>,
     sink: Arc<Mutex<Option<FrameSink>>>,
+    displays: Vec<DisplayInfo>,
+    /// how long a stop takes
+    slow: Arc<Mutex<Duration>>,
 }
 
 impl World {
@@ -102,6 +105,7 @@ impl Screen for Scr {
         self.0.ended.load(SeqCst)
     }
     fn stop(&mut self) {
+        std::thread::sleep(*self.0.slow.lock().unwrap());
         *self.0.sink.lock().unwrap() = None;
     }
 }
@@ -126,7 +130,7 @@ impl Backend for Back {
     }
     fn keep_awake(&mut self, _: bool, _: bool) {}
     fn displays(&self) -> Vec<DisplayInfo> {
-        Vec::new()
+        self.1 .0.displays.clone()
     }
 }
 
@@ -195,6 +199,28 @@ async fn a_stream_that_ended_is_started_again_where_it_was() {
     assert_eq!((c.x, c.w), (0.25, 0.5), "at the part in view");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(w.starts.load(SeqCst), 2, "and left alone once it runs");
+    h.stop();
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The phone moves its view while the stream is being started again on another display: that is the part it gets, then and after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_moved_during_a_display_switch_is_kept() {
+    let one = |id: &str, x: f64, height: f64, main: bool| DisplayInfo { id: id.into(), name: id.into(), x, y: 0.0, width: 1600.0, height, main };
+    let (d, w) = (dir(), World { displays: vec![one("a", 0.0, 1000.0, true), one("b", 1600.0, 2400.0, false)], ..World::default() });
+    let (h, mut phone) = on(&d, &w).await;
+    *w.slow.lock().unwrap() = Duration::from_millis(500);
+    phone.send(&ToMac::ShowDisplay(Some("b".into()))).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    phone.send(&ToMac::ScreenCrop(blurt_remote::wire::Crop { x: 0.25, y: 0.25, w: 0.5, h: 0.5 })).await;
+    assert!(view(&mut phone, Duration::from_secs(3)).await, "the other display");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    *w.slow.lock().unwrap() = Duration::ZERO;
+    w.ended.store(true, SeqCst);
+    assert!(view(&mut phone, Duration::from_secs(3)).await, "started again");
+    let c = w.crops.lock().unwrap().clone();
+    assert_eq!(c.len(), 3);
+    assert_eq!((c[2].x, c[2].w), (0.25, 0.5), "at the part in view");
     h.stop();
     let _ = std::fs::remove_dir_all(d);
 }

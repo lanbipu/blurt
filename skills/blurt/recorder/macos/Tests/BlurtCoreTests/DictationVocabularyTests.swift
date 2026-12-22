@@ -371,4 +371,15 @@ final class DictationLearnTests: XCTestCase {
         XCTAssertTrue(DictationVocabulary.seedable(project: "Bug Agent"))
         XCTAssertFalse(DictationVocabulary.seedable(project: "泡泡机 iOS 客户端（第二版重构和设计稿整理）"))
     }
+
+    /// The text around a fix goes out as JSON, which half an emoji can't.
+    func testTheTextAroundAFixIsWholeCharacters() {
+        let s = ("😀" + String(repeating: "字", count: 49) + "Qoder" + String(repeating: "字", count: 49) + "👨‍👩‍👧好") as NSString
+        let near = DictationLearn.around(s.range(of: "Qoder"), in: s)
+        XCTAssertEqual(near.before, "😀" + String(repeating: "字", count: 49))
+        XCTAssertEqual(near.after, String(repeating: "字", count: 49) + "👨‍👩‍👧")
+        XCTAssertTrue(JSONSerialization.isValidJSONObject([near.before, near.after]))
+        let all = DictationLearn.around(NSRange(location: 0, length: 5), in: "Qoder")
+        XCTAssertEqual(all.before + all.after, "")
+    }
 }

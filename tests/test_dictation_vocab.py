@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skills" / "blurt" / "scripts"
@@ -683,6 +684,21 @@ class LearnFromCorrection(unittest.TestCase):
             before = path.read_text()
             self.assertFalse(V.learn("我用Kimmi", "我用Kimi", path=path, dry_run=True)["written"])
             self.assertEqual(path.read_text(), before)
+
+    def test_a_suggestion_in_an_older_file_outlives_the_migration(self):
+        # the desktop app drops every suggestion of a file below schema 3: a new one written at 2 was gone before the user's Add
+        name = {"Typeless": {"heard": "Tipless", "fixed": "Typeless"}}
+        old = [{"term": "派子", "state": "suggested"}, {"term": "豆包", "state": "active"}, {"term": "以便", "state": "rejected"}]
+        for schema, platform, kept in ((2, "darwin", 3), (2, "win32", 3), (1, "win32", 3), (1, "darwin", 1)):
+            with self.subTest(schema=schema, platform=platform), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "vocabulary.json"
+                path.write_text(json.dumps({"schema": schema, "terms": old}))
+                with mock.patch.object(V.sys, "platform", platform):
+                    V.learn("用Tipless听写", "用Typeless听写", explicit=False, path=path, names=name)
+                doc = json.loads(path.read_text())
+                self.assertEqual(doc["schema"], kept)
+                terms = [t["term"] for t in doc["terms"]]
+                self.assertEqual(terms, (["派子"] if kept == 1 else []) + ["豆包", "以便", "Typeless"])
 
     def test_only_a_confirmed_name_is_suggested_and_whole(self):
         # 2026-12-20: 但她, 派子, 模型和, 题我在 filled the founder's review list. A fix that would add a word adds only the name

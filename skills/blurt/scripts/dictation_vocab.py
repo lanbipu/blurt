@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import unicodedata
 from pathlib import Path
 
@@ -771,6 +772,7 @@ def learn(raw: str, corrected: str, explicit: bool = True, path: Path | None = N
     if not found or dry_run:
         return {"ok": True, "fixes": found, "path": str(path), "written": False}
     doc.setdefault("schema", SCHEMA)
+    _migrate(doc)
     for fx in found:
         if explicit or not fx["new"]:
             fx["result"] = learn_fix(doc, fx["heard"], fx["fixed"], explicit)
@@ -783,6 +785,16 @@ def learn(raw: str, corrected: str, explicit: bool = True, path: Path | None = N
     if written:
         _write_doc(path, doc)
     return {"ok": True, "fixes": found, "path": str(path), "written": written}
+
+
+def _migrate(doc: dict) -> None:
+    """Schema 3 before a suggestion is added: the ones from before go once, as the apps do (words.rs `migrate`,
+    DictationVocabulary.seed). Left at 2, the app would take the new one for an old one and drop it. A schema-1 file on a
+    Mac is left to the app, which has more to do with it."""
+    s = doc.get("schema")
+    if isinstance(s, int) and s < SCHEMA and (s == 2 or sys.platform != "darwin"):
+        doc["terms"] = [t for t in doc.get("terms") or [] if t.get("state") != "suggested"]
+        doc["schema"] = SCHEMA
 
 
 def add_terms(terms: list[str | dict], *, rename: dict[str, str] | None = None,

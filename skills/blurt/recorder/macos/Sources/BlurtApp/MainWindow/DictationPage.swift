@@ -365,6 +365,8 @@ final class DictationHistoryModel: ObservableObject {
         draft = e.finalText
         editing = e.id
         savedNote = nil
+        // the names are confirmed through it once saved (Dictation.confirmNames), and it may not have run for a while
+        if DictationCloud.ready { Dictation.shared.warmPolish(preloadLocal: false) }
     }
 
     func cancelEdit() { editing = nil }

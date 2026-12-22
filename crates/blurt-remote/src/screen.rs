@@ -848,7 +848,9 @@ impl Parts {
             return Ok(None);
         }
         let Some(sc) = b.screen() else { return Err(NO_SCREEN.into()) };
-        let info = sc.start(config, self.view.sink.clone())?;
+        // the part in view now, not when the start was asked for: one set from here on waits for this lock and reaches the new stream
+        let config = ScreenConfig { crop: self.view.config.lock().unwrap().crop, ..config.clone() };
+        let info = sc.start(&config, self.view.sink.clone())?;
         // another encoder: its references and what it can do are its own
         let (capped, cheap) = (sc.caps_quantiser(), sc.rate_change_is_cheap());
         let mut s = self.st.lock().unwrap();
@@ -951,7 +953,12 @@ impl Parts {
             }
         };
         let features = self.st.lock().unwrap().repair.names();
-        *self.view.config.lock().unwrap() = config;
+        {
+            // the phone may have moved its view meanwhile (`set_crop`)
+            let mut c = self.view.config.lock().unwrap();
+            config.crop = c.crop;
+            *c = config;
+        }
         *self.view.codec.lock().unwrap() = info.codec.clone();
         self.view.follow.lock().unwrap().shown = Some(d.id.clone());
         self.chan.send(&ToPhone::ScreenView { width: info.width, height: info.height, codec: Some(info.codec), display: Some(d.id.clone()), features });
