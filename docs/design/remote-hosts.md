@@ -132,5 +132,9 @@ crate is also the Windows / Linux viewer (`viewer.rs`, `keys.rs`).
 - The front app is polled once a second while a phone is connected (the Mac is told by NSWorkspace).
 - DNS-SD is mdns-sd's own responder; on Windows and Linux it runs beside the system's (Bonjour / Avahi), not through it.
   A label over 63 bytes panics its thread, and nothing says so: discovery just ends. Until 1.1.3 a name of 22 Chinese characters did it, and so did a
-  host name with its domain (the dots were dropped, not cut at). Now the instance is cut to 55 bytes at a character, dots as spaces, and the host
-  to its first label; 55 leaves room for the " (2)" it adds when the name is taken. Names people see come with the session, uncut.
+  host name with its domain (the dots were dropped, not cut at). Now the instance is cut to 55 bytes at a character, dots as spaces;
+  55 leaves room for the " (2)" it adds when the name is taken. Names people see come with the session, uncut.
+- Its addresses go out under a name of our own, `blurt-<host id>.local`, never the computer's host name (2026-12-22). Under the computer's,
+  the system's responder took them for another computer with its name and renamed this one: a Mac running this crate's tests went from
+  `…-Pro` to `…-Pro-451` in one run. Apps don't see the name: they follow the service (SRV) to it, and the id
+  is in the TXT.

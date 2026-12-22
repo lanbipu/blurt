@@ -3696,13 +3696,16 @@ fn mark_for_wifi(s: &socket2::Socket) {
 /// DNS-SD: instance name = the computer's name, TXT id = this host's id.
 fn advertise(name: &str, id: &str, port: u16) -> Option<(mdns_sd::ServiceDaemon, String)> {
     let d = mdns_sd::ServiceDaemon::new().ok()?;
-    let (name, host) = (mdns_instance(name), mdns_host(&gethostname::gethostname().to_string_lossy()));
-    let info = mdns_sd::ServiceInfo::new(&format!("{SERVICE_TYPE}.local."), &name, &format!("{host}.local."), "", port, &[("id", id)][..])
-        .ok()?
-        .enable_addr_auto();
+    let info = service_info(name, id, port)?;
     let full = info.get_fullname().to_string();
     d.register(info).ok()?;
     Some((d, full))
+}
+
+fn service_info(name: &str, id: &str, port: u16) -> Option<mdns_sd::ServiceInfo> {
+    let (name, host) = (mdns_instance(name), mdns_host(id));
+    let info = mdns_sd::ServiceInfo::new(&format!("{SERVICE_TYPE}.local."), &name, &format!("{host}.local."), "", port, &[("id", id)][..]);
+    Some(info.ok()?.enable_addr_auto())
 }
 
 /// A DNS label holds 63 bytes, and mdns-sd's thread panics on a longer one, ending discovery. Less, for the " (2)" or "-2" it adds when
@@ -3721,11 +3724,13 @@ fn mdns_instance(name: &str) -> String {
     if n.is_empty() { "Computer".into() } else { n.into() }
 }
 
-/// The host name's first label, as a host name may be written.
-fn mdns_host(h: &str) -> String {
-    let h: String = short_host(h).chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(MDNS_LABEL).collect();
-    let h = h.trim_matches('-');
-    if h.is_empty() { "blurt".into() } else { h.into() }
+/// The name our addresses are published under: our own, made of this host's id, never the computer's. The system's responder publishes
+/// that one, takes our records for another computer with its name, and renames the computer (macOS: "-2", "-3", …, on and on;
+/// docs/design/remote-hosts.md). Nobody sees it: apps follow the service to it.
+fn mdns_host(id: &str) -> String {
+    let id = id.chars().filter(char::is_ascii_alphanumeric);
+    let h: String = "blurt-".chars().chain(id).take(MDNS_LABEL).collect();
+    h.trim_end_matches('-').into()
 }
 
 /// The computer's name as people see it.
@@ -3771,11 +3776,20 @@ mod name_tests {
         assert_eq!(mdns_instance(".."), "Computer");
         assert_eq!(mdns_instance(&"电脑".repeat(20)), "电脑".repeat(9));
         assert_eq!(mdns_instance(&"x".repeat(64)).len(), 55);
-        assert_eq!(mdns_host("Studio.local"), "Studio");
-        assert_eq!(mdns_host("sat12-jn145-0f3a9c.vm.us-west-2.compute.internal.example.com"), "sat12-jn145-0f3a9c");
+        assert_eq!(mdns_host("q3_Zk-9aB.x"), "blurt-q3Zk9aBx");
         assert_eq!(mdns_host(&"a".repeat(64)).len(), 55);
         assert_eq!(mdns_host("办公室"), "blurt");
-        assert_eq!(mdns_host(""), "Computer");
+        assert_eq!(mdns_host(""), "blurt");
+    }
+
+    /// Published under the computer's own host name, our addresses make macOS rename the computer.
+    #[test]
+    fn the_computers_host_name_is_not_ours_to_publish() {
+        let system = super::short_host(&gethostname::gethostname().to_string_lossy());
+        let info = super::service_info(&system, &crate::crypto::new_id(), 9).unwrap();
+        assert!(info.get_hostname().starts_with("blurt-"), "{}", info.get_hostname());
+        assert!(!info.get_hostname().eq_ignore_ascii_case(&format!("{system}.local.")));
+        assert!(info.get_fullname().starts_with(&super::mdns_instance(&system))); // the name people see is still the computer's
     }
 
     /// A computer whose name is longer than a DNS label is still found (the mDNS thread used to die on it, taking discovery with it).
