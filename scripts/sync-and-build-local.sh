@@ -162,7 +162,10 @@ SK="$APP/Contents/Resources/skill"
 mkdir -p "$SK"
 git -C "$ROOT/skills/blurt" ls-files -z -- . ':!recorder' \
   | rsync -a --from0 --files-from=- "$ROOT/skills/blurt/" "$SK/"
-printf '%s (%s) %s-local\n' "$VERSION" "$BUILD" "$SHORT_SHA" > "$SK/.version"
+# The app refreshes ~/.blurt/skill only when this stamp changes: with the files' own sum in it, a build of uncommitted
+# changes counts as new too.
+SKILL_SUM=$(cd "$SK" && find . -type f ! -name .version -print0 | LC_ALL=C sort -z | xargs -0 shasum | shasum | cut -c1-8)
+printf '%s (%s) %s-local-%s\n' "$VERSION" "$BUILD" "$SHORT_SHA" "$SKILL_SUM" > "$SK/.version"
 [ -f "$SK/scripts/_common.py" ] && [ -f "$SK/SKILL.md" ] || die "bundled skill is incomplete: $SK"
 
 /usr/libexec/PlistBuddy \
