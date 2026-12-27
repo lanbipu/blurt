@@ -511,8 +511,6 @@
 "main.dictation.correct.cancel" = "Cancel";
 "main.dictation.correct.saved" = "Correction saved";
 "main.dictation.correct.sep" = ", ";
-"main.dictation.correct.found" = "Saved · Add to Words: %@";
-"main.dictation.correct.add" = "Add to Words";
 "main.dictation.correct.added" = "Added “%@” to Words";
 "main.dictation.correct.known" = "Correction saved · “%@” already in Words";
 "main.dictation.correct.undo_name" = "Correction";
@@ -627,7 +625,7 @@
 "main.dictation.correct.title" = "Correct the text";
 "main.dictation.correct.save.tip" = "Save the correction (⌘↩)";
 "main.dictation.correct.cancel.tip" = "Discard the changes (Esc)";
-"main.dictation.correct.caption" = "After you save, you can add corrected names to Words.";
+"main.dictation.correct.caption" = "After you save, corrected names are added to Words.";
 
 /* The Dictation page (v0.9 redesign, round 2) */
 "main.dictation.chip.copied_raw" = "Copied · not polished";

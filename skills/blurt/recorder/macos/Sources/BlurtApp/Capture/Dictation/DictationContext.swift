@@ -450,11 +450,8 @@ final class DictationWatch {
     private var edit: DictationLearn.EditWatch?
     private var until = Date()
     private(set) var watching = false
-    /// a fix was turned into a word (the island says so; tests read it)
-    var onLearned: ((String) -> Void)?
-    /// fixes that named new words, kept as suggestions: the island offers Add to Words (user report 2026-11-26: the
-    /// first fix said nothing, so it looked as if Blurt didn't learn)
-    var onSuggested: (([String]) -> Void)?
+    /// fixes were turned into words (the island says so, with Undo; tests read it)
+    var onLearned: (([String]) -> Void)?
     /// the list the take was typed as was taken apart in the field (a style-learning signal, dictation-styles.md §3.5)
     var onReverted: (() -> Void)?
 
@@ -517,15 +514,14 @@ final class DictationWatch {
         Dictation.confirmNames(fixes, in: edited) { [weak self] names in self?.keep(found.learn(fixes, names: names)) }
     }
 
-    /// The words the fixes gave: said on the island (a new one waits there, and in the Words tab, for the user's Add).
+    /// The words the fixes gave: in use now, and said on the island.
     private func keep(_ results: [(fix: DictationLearn.Fix, result: DictationVocabulary.Learned?)]) {
-        var suggested: [String] = []
+        var learned: [String] = []
         for (fx, r) in results {
             emit(["event": "dictation_learn", "heard": fx.heard, "fixed": fx.fixed, "kind": fx.kind.rawValue,
                   "result": r.map { "\($0)" } ?? "plain"])
-            if case .learned(let t)? = r { onLearned?(t) }
-            if case .suggested(let t)? = r, !suggested.contains(t) { suggested.append(t) }
+            if case .learned(let t)? = r, !learned.contains(t) { learned.append(t) }
         }
-        if !suggested.isEmpty { onSuggested?(suggested) }
+        if !learned.isEmpty { onLearned?(learned) }
     }
 }

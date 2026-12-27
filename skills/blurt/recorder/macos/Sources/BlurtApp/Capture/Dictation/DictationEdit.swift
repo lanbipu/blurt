@@ -520,7 +520,7 @@ extension Dictation {
         guard Dictation.learnOn else { return }
         for term in a.remember {
             guard let c = a.changes.first(where: { $0.new.contains(term) }), !c.old.isEmpty else { continue }
-            let r = DictationVocabulary.shared.learn(heard: c.old, fixed: term)
+            let r = DictationVocabulary.shared.learn(heard: c.old, fixed: term, explicit: true)
             emit(["event": "dictation_learn", "fixed": term, "kind": "edit", "result": r.map { "\($0)" } ?? "ignored"])
         }
     }

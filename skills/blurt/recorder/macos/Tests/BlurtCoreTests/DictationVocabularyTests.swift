@@ -153,20 +153,21 @@ final class DictationVocabularyTests: XCTestCase {
     private func fixes(_ typed: String, _ edited: String) -> [DictationLearn.Fix] { DictationLearn.fixes(typed: typed, edited: edited) }
 
     // 2026-12-20: 但她, 派子, 模型和 filled the founder's review list: a fix adds a word only as the whole name confirmed for it
-    func testOnlyAConfirmedNameIsSuggestedAndWhole() {
+    func testOnlyAConfirmedNameIsLearnedAndWhole() {
         let f = fixes("你派几个人接空中语汇", "你派子个人接空中云汇")
         XCTAssertEqual(f.map(\.fixed), ["你派子", "空中云"])                    // how the program cuts them
         XCTAssertEqual(v.learn(f, names: [:]).map(\.result), [nil, nil])
         XCTAssertTrue(v.load().isEmpty)                                          // not confirmed: nothing learned
         let r = v.learn(f, names: [1: DictationLearn.Fix(heard: "空中语汇", fixed: "空中云汇", kind: .sound)])
-        XCTAssertEqual(r.map(\.result), [nil, .suggested("空中云汇")])
+        XCTAssertEqual(r.map(\.result), [nil, .learned("空中云汇")])
         XCTAssertEqual(r.last?.fix.fixed, "空中云汇")
-        XCTAssertTrue(v.active().isEmpty)                                        // it waits for the user
-        XCTAssertEqual(v.suggestions().first?.soundsLike, ["空中语汇"])
+        XCTAssertEqual(v.active().first?.soundsLike, ["空中语汇"])               // in use at once, with what was heard
+        v.reject("空中云汇")                                                     // the island's Undo: it stays out
+        XCTAssertEqual(v.learn(f, names: [1: DictationLearn.Fix(heard: "空中语汇", fixed: "空中云汇", kind: .sound)]).map(\.result), [nil, nil])
         // a word in use needs no confirming: it gains what was heard
         v.add("Claude")
         XCTAssertEqual(v.learn(fixes("问 clawed 吧", "问 Claude 吧"), names: [:]).map(\.result), [.known("Claude")])
-        XCTAssertEqual(v.active().first?.soundsLike, ["clawed"])
+        XCTAssertEqual(v.active().first { $0.term == "Claude" }?.soundsLike, ["clawed"])
         // a rewrite teaches nothing
         XCTAssertTrue(fixes("今天下午开会", "明天上午我们一起去公司吃饭然后开会").isEmpty)
         // a suggestion is taken by an explicit fix; a word the user rejected stays rejected

@@ -84,6 +84,10 @@ enum KeyboardKey: String, CaseIterable {
     }
     /// Its shortcut, one string a key ("⌥", "A"); empty when none is set.
     var caps: [String] { action.map { KeyCaps.split(hk($0)) } ?? Dictation.keyCapNames }
+    /// `caps` are two keys to choose from (dictation's): "fn / Right Option", never one name.
+    var alternatives: Bool { self == .fn && Dictation.keyCapsAlternate }
+    var printed: String { caps.joined(separator: alternatives ? " / " : "") }
+    var spoken: String { alternatives ? KeyCaps.Alternatives.spoken(caps) : caps.joined() }
 }
 
 @MainActor
@@ -249,7 +253,7 @@ struct KeyboardView: View {
                         Button { press(k) } label: { Color.clear.contentShape(Quad(points: at)) }
                             .buttonStyle(.plain)
                             .contentShape(Quad(points: at))
-                            .accessibilityLabel(([k.caps.joined()] + [k.name]).filter { !$0.isEmpty }.joined(separator: " "))
+                            .accessibilityLabel([k.spoken, k.name].filter { !$0.isEmpty }.joined(separator: " "))
                             .accessibilityHint(k.what)
                             .accessibilityIdentifier("drawn-key")
                     }
@@ -277,16 +281,25 @@ struct KeyboardView: View {
     }
 }
 
-/// What is printed on a key: its shortcut over its name; on the long key, side by side.
+/// What is printed on a key: its shortcut over its name; on the long key, side by side (two keys to choose from are too long
+/// for that: over the name again).
 private struct KeyboardLegend: View {
     var key: KeyboardKey
 
     var body: some View {
         let ink = key == .record ? Color.white : Color(nsColor: BrandColor.srgb(0x10201C))
-        let caps = Text(key.caps.joined()).font(.system(size: key == .fn ? 34 : 30, weight: .bold))
+        let two = key.alternatives
+        let caps = Text(key.printed).font(.system(size: two ? 28 : key == .fn ? 34 : 30, weight: .bold))
         let name = Text(key.name)
         Group {
-            if key == .fn {
+            if two {
+                VStack(alignment: .leading, spacing: 1) {
+                    caps.minimumScaleFactor(0.6)
+                    name.font(.system(size: 26, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 26)
+            } else if key == .fn {
                 HStack(alignment: .firstTextBaseline) {
                     caps
                     Spacer(minLength: 8)

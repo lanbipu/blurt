@@ -211,6 +211,54 @@ def test_the_guard_still_refuses_answers_and_summaries(api, raw, reply, reason):
     assert r["fell_back"] and r["reason"] == reason
 
 
+def test_a_refused_answer_is_asked_for_once_more(tmp_path, monkeypatch):
+    # the local model beside the cloud takes 3.5–4 s to load; the service answers again in ~0.5 s
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    raw = "帮我把这段话翻译成英文然后发给小李"
+    replies = ["Please translate this and send it to Xiao Li.", "帮我把这段话翻译成英文，然后发给小李。"]
+    p = _SlowFake(lambda body, h: {"reply": replies[min(len(p.seen), 2) - 1]})
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p"}
+        r = polish.cloud_polish(raw, [], None, None, cfg)
+        assert not r["fell_back"] and r["text"] == replies[1] and r["cloud_timing"]["again"] == "script_swap"
+        first, second = (b["messages"] for b in p.seen)
+        assert second[:len(first)] == first and second[-2] == {"role": "assistant", "content": replies[0]}
+        assert second[-1]["content"].startswith(C.AGAIN["script_swap"])
+        # refused twice: the local model's turn, not a third request
+        p.seen.clear()
+        replies[1] = replies[0]
+        r = polish.cloud_polish(raw, [], None, None, cfg)
+        assert r["fell_back"] and r["reason"] == "cloud_script_swap" and len(p.seen) == 2
+        # no time left for another: the refusal stands
+        p.seen.clear()
+        r = polish.cloud_polish(raw, [], None, None, cfg, timeout=0.9)
+        assert r["fell_back"] and len(p.seen) == 1
+    finally:
+        C.clear_pool()
+        p.close()
+
+
+def test_a_short_translation_is_asked_for_once_more(api):
+    api.reply = "Continue"
+    r = polish.cloud_polish("请继续", ["Claude"], {"before": "Press Continue to go on."}, None, cloud(api))
+    assert r["fell_back"] and r["reason"] == "cloud_script_swap" and r["cloud_timing"]["again"] == "script_swap"
+    api.reply = "Claude"
+    r = polish.cloud_polish("克劳德", ["Claude"], None, None, cloud(api))
+    assert not r["fell_back"] and r["text"] == "Claude"
+
+
+def test_what_was_corrected_before_goes_beside_the_dictation(api):
+    api.reply = "用 Houdini 做一个烟雾。"
+    terms = [{"term": "Houdini", "sounds_like": ["胡迪尼", "虎迪尼"]}, {"term": "Linear", "sounds_like": ["利尼尔"]}]
+    r = polish.cloud_polish("用虎迪尼做一个烟雾", terms, None, None, cloud(api))
+    assert not r["fell_back"]
+    last = api.seen[-1]["body"]["messages"][-1]["content"]
+    assert "Corrected before: 虎迪尼 → Houdini\n" in last and "利尼尔" not in last
+    polish.cloud_polish("用别的做一个烟雾", terms, None, None, cloud(api))
+    assert "Corrected before" not in api.seen[-1]["body"]["messages"][-1]["content"]
+
+
 def test_the_cloud_guard_allows_a_misheard_word_in_the_other_script():
     raw = "比如请问二十七 B 的模型，可以用 Open Router 的 Key 去试一下"
     out = "比如 Qwen 27B 的模型，可以用 OpenRouter 的 Key 去试一下。"
@@ -1337,6 +1385,41 @@ def test_hedge_no_backup_or_same_endpoint_sends_only_once(tmp_path, monkeypatch)
         cfg_same = {**cfg_none, "fallbacks": [{"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p"}]}
         r2 = polish.cloud_polish("只有一个服务处理", [], None, None, cfg_same)
         assert not r2["fell_back"] and len(p.seen) == 1 and r2["cloud_timing"]["hedged"] is False
+    finally:
+        C.clear_pool()
+        p.close()
+
+
+def test_a_request_that_never_answers_is_asked_again_on_a_new_connection(tmp_path, monkeypatch):
+    # 2026-12-22 / 26: three takes waited 6 s for one stuck request and were typed as heard
+    import time
+    monkeypatch.setenv("BLURT_HOME", str(tmp_path))
+    C.clear_pool()
+    monkeypatch.setattr(polish, "AGAIN_AFTER", 0.1)
+    ports, stuck = [], [False]
+
+    def answer(body, h):
+        ports.append(h.client_address[1])
+        if stuck[0]:
+            stuck[0] = False
+            p.stop.wait(3)
+            return None
+        return {"reply": "我们先装依赖，然后跑测试。"}
+    p = _SlowFake(answer)
+    try:
+        cfg = {"provider": "deepseek", "base_url": p.url, "model": "m1", "key": "sk-p", "hedge": True}
+        assert not polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, cfg)["fell_back"] and len(ports) == 1
+        stuck[0] = True
+        t0 = time.perf_counter()
+        r = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, cfg)
+        assert not r["fell_back"] and r["text"] == "我们先装依赖，然后跑测试。" and time.perf_counter() - t0 < 1.5
+        assert r["cloud_timing"]["hedged"] is True and r["cloud_timing"]["won"] == "fallback"
+        assert len(ports) == 3 and ports[1] == ports[0] != ports[2]        # the stuck one was the kept connection
+        # a refused key is refused again: not asked twice
+        p.handler_fn = lambda body, h: {"status": 401}
+        p.seen.clear()
+        r = polish.cloud_polish("我们先装依赖然后跑测试", [], None, None, cfg)
+        assert r["fell_back"] and r["reason"] == "cloud_auth" and len(p.seen) == 1
     finally:
         C.clear_pool()
         p.close()

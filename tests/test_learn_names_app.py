@@ -111,16 +111,18 @@ class LearnNames(unittest.TestCase):
             time.sleep(0.1)
         return got
 
-    def test_only_the_whole_name_waits_for_the_user(self):
+    def test_only_the_whole_name_is_added(self):
         self.start({"service": "custom-1", "model": "test"})
         self.assertEqual(self.words()["suggestions"], [], "the unjudged one from before is gone")
         got = self.dictate_and_fix()
         self.assertEqual(len(Cloud.asked), len(got))
         self.assertGreater(len(got), 1)
-        self.assertEqual([w.split("|")[0] for w in self.words()["suggestions"]], ["空中云汇"])
-        self.assertEqual(sorted({e["result"] for e in got}), ["plain", 'suggested("空中云汇")'])
+        words = self.words()
+        self.assertEqual(words["suggestions"], [])
+        self.assertIn("空中云汇", [w.split("|")[0] for w in words["active"]])
+        self.assertEqual(sorted({e["result"] for e in got}), ['learned("空中云汇")', "plain"])
 
-    def test_nothing_is_offered_with_polish_on_this_mac(self):
+    def test_nothing_is_added_with_polish_on_this_mac(self):
         self.start("local")
         got = self.dictate_and_fix()
         self.assertEqual({e["result"] for e in got}, {"plain"})

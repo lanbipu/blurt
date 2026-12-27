@@ -1450,7 +1450,21 @@ polish 3 s a window, structuring 10 s.
    - A process of ours with no run file counted as starting, for as long as it ran. Told to exit it is now replaced at the
      next key-down, else after 20 s without a run file (`WarmServerSlot`; both servers; `warm_server_replaced`). In the app,
      with a stand-in server that lingers: `tests/test_warm_server_app.py`. Windows and Linux start one whenever none is up.
-7. **Every take says what it found** (`machine` in the history: free memory, pressure, swap, load, heat, idle seconds,
+7. **One user's 1,075 cloud takes, 2026-12-10 to 27** (M3 Max 128 GB, DeepSeek Flash, no second service, the local model not loaded).
+   The service itself answered in 0.5–0.75 s at the median up to 400 characters (p95 1.1–1.8 s); the long 「优化」 came from
+   three things around it:
+   - **Good answers refused** as a translation, 24 of 380 takes after 12-22 (§Content-loss guard): the local model was then
+     loaded for them, 3.5–4 s. The check is fixed, and a refused answer is asked for once more with what was wrong with it
+     (`polish_cloud.AGAIN`, ≤ 2.5 s and only with ≥ 1 s left; `again` in the history's cloud timing) before the local model's turn.
+   - **A request that never answered**, 3 takes typed as heard after 6 s: with no second service, the same one is asked again
+     on a new connection after 1.5 s + 5 ms a character (`AGAIN_AFTER`; 18 of 1,764 answers were slower than that). Not after a
+     refused key or a rate limit.
+   - **macOS's words typed as heard** (`asr_late`), 15 takes on 12-23 / 24 with the Mac at 3.7 load per core: the standby's words
+     went in unpolished (三零幺三, V P S). They now go through the service as soon as they are in (`polishStandby`) and get a second
+     more for it (`DictationHurry.standbyPolish`), else they are typed as before.
+   The stuck request, the refusal and the limits are checked with stand-in services (`test_polish_cloud.py`, `DictationHurryTests`);
+   the polished standby has not been heard in the app.
+8. **Every take says what it found** (`machine` in the history: free memory, pressure, swap, load, heat, idle seconds,
    whether the servers were up). The eight slowest takes of 11-23 / 11-24 (up to 23 s) had warm models and nothing on
    record to explain them.
 
@@ -1661,6 +1675,11 @@ names 79 → 89 %). macOS's own recogniser runs on every Mac with macOS 26, in-p
   DeepSeek V4.1 Flash on Model Studio with `enable_thinking: false` and `deepseek-flash` on deepseek.com with
   `thinking: disabled` answer with no reasoning tokens, 0.72 / 0.84 s). The history keeps each window's `second`
   (`windows[].second`), and `dictation_second` / `dictation_polish_take` are logged.
+- **`Corrected before: 虎迪尼 → Houdini`** (2026-12-27; `dictation_vocab.heard_before`): what a word in use was heard as before, when
+  that stands in the dictation again. Not for an ordinary English word, which is said for itself too: of one user's 81 cloud takes with
+  "cloud" in them, polished before there was a hint, the model wrote Claude in 73 from the words alone and mostly kept it where it was meant
+  (Google Cloud, Volume Cloud); all 6 with Git (→ IT, once) kept Git. Where there is no word list (Windows) the hint is sent, and the prompt
+  says to keep the first where the sentence means it. The hint's own effect on the service's answers is not measured.
 - **The Lab** replays it: `cloud=on` hears each window with macOS's recogniser (`Servers.second`: the Blurt executable's
   `--speech`) and polishes the take once (`second=off`: window by window without it, as before); `second=whole` or
   `second=<asr_model_id>` (on a dedicated `asr-second-serve` warm server) lets the Lab compare local second
@@ -1768,7 +1787,7 @@ no filler, correction-marker, question or preface word lists; what the words mea
 |---|---|
 | `empty` | the output has no units |
 | `term` | a custom word that was spoken (any case or spacing) is missing from the output |
-| `script_swap` (was `translated` until 1.1.0: with Translate off it read as a translated take in History and in feedback reports; old entries keep it) | a spoken Latin word vanished while ≥ 2 new CJK characters appeared, or the reverse |
+| `script_swap` (was `translated` until 1.1.0: with Translate off it read as a translated take in History and in feedback reports; old entries keep it) | a spoken Latin word vanished while ≥ 2 new CJK characters appeared, or the reverse. A cloud answer: the share of CJK units over the whole take moved by more than 25 points and the script that grew gained ≥ 2 words nobody said, or nothing is left of the script that was spoken and the new words are no name heard in it (`_translated`) |
 | `shrunk` | loss > max(min(8 units, 60 % of the input), 25 % of the input); Structured: max(min(12, 60 %), 40 %) + 2 per list line (the counting word its number stands for). The 60 % cap is for short takes (2026-12-09: Structured turned 「是字识别成 is。」 into 「是」, 5 of 6 units, under the flat 12; a correction such as 「颜色改成蓝色算了还是改成绿色吧」 → 「颜色改成绿色吧。」 loses 8 of 15 and still passes) |
 | `grew` | output > 1.25 × input + 8 units |
 | `chatty` | ≥ 3 units in a row at the start or the end of the output that follow nothing that was said (each unit and the next were never said one after the other, and neither is a custom or context word): a preface ("好的，下面是…", "Sure, here is…"), a sign-off ("Hope this helps"), an answer. A run ends at a line break: one-word list items ("1. Speed\n2. Cost") are neighbours only on the page |
@@ -1794,6 +1813,14 @@ Why these thresholds:
   every item, a 5-item list cut to 3: short enough to see at a glance, and the model wrote none of them in 35 runs.
   14 units per run: a correction that repeats its counting word (第四是酒店，不对，酒店不用，第四是保险). Fixture:
   `tests/fixtures/structured_guard.jsonl`. A refused list says so on the island (「没能排成清单，文字保持原样」).
+- `script_swap` for a cloud answer (2026-12-27): it left the custom words, the context and, since the second transcript counted as
+  said, all of that out of the share, so 「呃」 and one English word stood for a whole sentence, and dropping the 呃 read as a
+  translation: 1 of 698 takes before 12-22, 24 of 380 after. Those words now only excuse a new word. Replayed over one user's
+  history: all 29 refused takes pass, none of 927 passed ones is refused, 5 made-up translations still are.
+  Two new words alone let short translations through (「请继续」 → Continue, 「可以了」 → Done; 「请把这个文件发给我」 with its English near the
+  cursor), so nothing left of a script that was spoken is refused too, whatever the count. A name that was the whole take still
+  passes: 「克劳德」 → Claude, a custom word that sounds like it; 「飞博」 → Fable, corrected before; 「起米」 → Kimi, as the second transcript has it;
+  「维特」 → Vite, close in sound. Pauses (呃, um) count for neither side. Replayed again: all 30 pass, none of 1,422 is refused.
 - A summary or a list rewrite loses 30–60 % of a long input, well past 25 %.
 - Short inputs get the flat 8, because one dropped clause in a 12-unit sentence is still a meaningful loss, and a
   pure ratio would allow almost nothing there.
@@ -2524,8 +2551,7 @@ After a paste, `DictationWatch` follows the same AX element (the one focused jus
   (绘画 BA 三 → 会话，BA-3 is 绘画 → 会话, and BA 三 → BA-3 on its own); a term never has sentence punctuation in it
   (`DictationVocabulary.hasSentencePunctuation`, also refused by `learn`).
 - `DictationVocabulary.learn` learns words, never replacements: a known word gains the sounds-like (a relevance hint,
-  §Custom words); a new one, once confirmed (below), is a suggestion, accepted the second time
-  the same fix is seen, or at once when it is only case or spacing. The first time a word becomes active, the
+  §Custom words); a new one, once confirmed (below), is in use at once. The first time a word becomes active, the
   island says *Added “pull request” to Words* with **Undo** (已把“pull request”加入词库 · 撤销; one wording with History and Blurt Keyboard
   since 2026-12-03, copy.md). Never from secure
   fields; nothing of the surrounding text is kept; `record.dictation.learn` turns it off.
@@ -2539,9 +2565,9 @@ After a paste, `DictationWatch` follows the same AX element (the one focused jus
   (接入【云帆支】付 → 云翻支付 → 云帆支付).
   - **Where**: the after-typing watch and the Dictation page's Correct (Mac `Dictation.confirmNames`, Windows / Linux
     `confirmed_names` → `dictation_vocab.py learn --suggest --names JSON`). Only for a fix that would add a word; a word in use gains
-    what was heard, unasked. A confirmed name is a suggestion (the island's Add to Words, the review list), and is used once
-    the user takes it or makes the same fix again. A voice edit's names come from its own cloud answer, as before.
-  - **Cloud only**: with polish on this Mac, no service or no answer, nothing is suggested (the founder: better none than
+    what was heard, unasked. A confirmed name was a suggestion until 2026-12-27; now it is in use at once (below). A voice edit's
+    names come from its own cloud answer.
+  - **Cloud only**: with polish on this Mac, no service or no answer, nothing is learned (the founder: better none than
     junk). What is sent is the fix and 50 characters each side, to the service that polishes the take anyway; 0.4 s, after the
     watch ends.
   - **Measured.** DeepSeek Flash on 120 made-up fixes another agent wrote (the prompt was not changed after): 73 of 75 that name
@@ -2558,13 +2584,20 @@ After a paste, `DictationWatch` follows the same AX element (the one focused jus
   conversation only. Replayed over the history: after 162 learned fixes, 1,630 takes came in the same app within 2 h, and
   what had been heard wrong came back in 6 of them (12 in 12 h), some of those the word itself said on purpose. The right
   word standing in the conversation's last answers would have helped 7 of 34 errors. Neither pays for a longer list.
-- **A new word is offered at once** (2026-11-26): every edit that leaves suggestions has the island say 「可加入词库：Claude」
-  / "Add to Words: Claude" (the main window's wording for the same offer) with **Add to Words** (8 s; several words in one line, one button; `Dictation.toastSuggested`,
-  Windows / Linux `engine.rs` `dictation.accept`). Before, the first fix said nothing — the word waited in the Words
-  tab's review list — and a user who fixed a name by hand reported the feature missing next to a product that asks right
-  away. (Since 2026-12-20 only for a confirmed name.) Added → the usual *Added … · Undo*. Left alone → it stays a suggestion, and the same fix a second time adds it as
-  before. Settings' line under 「从我的改正中学习」 says 「同一个名字改正两次后，会自动加入词库。」 (was 「改正识别错误的名字后，会自动加入词库。」, which the
-  toast now contradicted; since 2026-12-20 「使用云端润色时，会建议将改正的名字和术语加入词库。」).
+- **A confirmed name is added at once** (2026-12-27): the island says *Added “Claude” to Words · Undo*, several in one line. From
+  2026-11-26 it asked first (「可加入词库：Claude」 with Add to Words, 8 s), and the same fix a second time added it. A user who had fixed
+  words by hand for weeks reported that they never got in: two suggestions were waiting in the review list, and nobody looks at
+  the island 60 s after an edit. The reason to ask was the junk of before the names were confirmed; what is left of it is one Undo
+  away. **Undo is a no**: the word goes to Rejected (Windows / Linux: removed), not away, so the next edit doesn't add it again.
+  Suggestions from before stay in the review list. Settings' line under 「从我的改正中学习」 says so.
+- **Names polish keeps putting right** (Mac, 2026-12-27; `BlurtCore/DictationRepeats`, `Dictation.learnRepeats`): most misheard names
+  are never edited, since the cloud model repairs them, every time anew. After a take polished in the cloud, a name with Latin
+  letters it changed that way in this take and two before is learned like a fix of the user's (toast with Undo; a rejected word stays
+  out), with every form heard twice, and a word in use gains those forms. One of the three has to be a mishearing: linear → Linear
+  or A P P → App alone needs no word, and an ordinary word it begins with is that word (Agent → AGENTS). Counted, not judged: no word list
+  but the dictionary the fixes already use. Replayed over 1,885 takes of one user's: FreeCAD, Claude, MCP, lanPC, macOS, Linear, CLI, VPS,
+  Surge, 1Password, Houdini, all theirs; two takes instead of three brought in symlink, md and Wi-Fi. Follows 「从我的改正中学习」. Windows
+  and Linux don't have it yet.
 
 ### Learning from corrections
 
@@ -2575,20 +2608,19 @@ rewrite teaches nothing):
 
 - **The Dictation page**: the typed text has **Correct** (改正); it opens an editor with **Save Correction** (保存改正,
   ⌘↩) and Cancel. Saving appends `{"op":"correct","id","text"}` to the history (the entry keeps `text` and gains
-  `corrected`; the page, copy, search and *Turn into item* use the correction) and offers the
+  `corrected`; the page, copy, search and *Turn into item* use the correction) and adds the
   names in it, once the cloud model has confirmed them (§Auto-learn; nothing with polish on this Mac) —
-  `Dictation.confirmNames` → `DictationVocabulary.learn(_:names:)`: a new name is a suggestion, a known word gains what was
-  heard as a sounds-like, a rejected or removed one stays out. The note says 「已保存改正 · 发现 Anthropic」 with **加入词库** / "Add to Words" (then
-  「已把 Anthropic 加入词库 · 撤销」); `⌘Z` puts the text back (`{"op":"correct","text":null}`) and forgets the words the
-  correction suggested. The editor has the caret on open; `E` / `Return` on the list starts it, `Esc` cancels,
+  `Dictation.confirmNames` → `DictationVocabulary.learn(_:names:)`: a new name is in use at once, a known word gains what was
+  heard as a sounds-like, a rejected or removed one stays out. The note says 「已把“Anthropic”加入词库 · 撤销」 (until 2026-12-27 it asked);
+  `⌘Z` puts the text back (`{"op":"correct","text":null}`) and forgets the words the correction added. The editor has the caret on open; `E` / `Return` on the list starts it, `Esc` cancels,
   `⌘Return` saves. Test hooks: `dictation history edit [ID]`, `dictation history correct ID TEXT`, `dictation history
-  note add|undo` (event `dictation_history` action `correct` with the fixes and their results).
+  note undo` (event `dictation_history` action `correct` with the fixes and their results).
 - **For tools outside the app** (the Dictation Lab): `scripts/dictation_vocab.py`, the same rules ported to Python
   (pinyin through macOS's own `CFStringTransform` via ctypes, as the app; `pypinyin` elsewhere when installed):
   - `learn(raw, corrected, explicit=True, path=None, dry_run=False, names=None)` → `{"ok", "fixes": [{"heard",
     "fixed", "kind": case|spelling|sound, "new", "result": learned|suggested|known|plain|null}], "path", "written"}`;
     writes `$BLURT_HOME/dictation/vocabulary.json` (read, change, atomic replace). `explicit=False` is the watch's way: a fix
-    that would add a word (`new`) adds only the name in `names` for it, as a suggestion (`term`); without one it is `plain`. `fixes(raw, corrected)` only finds them.
+    that would add a word (`new`) adds only the name in `names` for it (`term`), in use at once; without one it is `plain`. `fixes(raw, corrected)` only finds them.
   - CLI: `dictation_vocab.py learn --raw TEXT --corrected TEXT [--suggest [--names JSON]] [--dry-run] [--file PATH]`,
     `dictation_vocab.py fixes --raw … --corrected …`.
   - The app holds no lock another process can see: a tool writing while the app seeds or counts hits can lose one of

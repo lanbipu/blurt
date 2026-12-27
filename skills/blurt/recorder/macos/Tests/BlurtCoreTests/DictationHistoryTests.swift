@@ -102,7 +102,7 @@ final class DictationHistoryTests: XCTestCase {
                                       totalMS: 3804, reused: true, waitMS: 0, hedged: true, won: "primary",
                                       promptTokens: 2853, completionTokens: 23, cachedTokens: 2688,
                                       hedgeDelayMS: 1293, backupService: "dashscope", backupState: "cloud_server",
-                                      backupMS: 420, backupConnectMS: 35, backupReused: false)
+                                      backupMS: 420, backupConnectMS: 35, backupReused: false, again: "script_swap")
         auto.cloud = [t1, t2, t3]
         XCTAssertTrue(auto.json["cloud"] is [[String: Any]])
         h.append(single)
@@ -129,6 +129,7 @@ final class DictationHistoryTests: XCTestCase {
         XCTAssertEqual(backAuto.cloud?.last?.backupMS, 420)
         XCTAssertEqual(backAuto.cloud?.last?.backupConnectMS, 35)
         XCTAssertEqual(backAuto.cloud?.last?.backupReused, false)
+        XCTAssertEqual(backAuto.cloud?.last?.again, "script_swap")
         // Booleans in numeric fields and numbers in bool fields are ignored rather than coerced
         let boolRaw = try JSONSerialization.jsonObject(
             with: Data(#"{"service":"deepseek","prompt_tokens":true,"cached_tokens":false,"hedge_delay_ms":true,"backup_ms":false,"backup_reused":1}"#.utf8)

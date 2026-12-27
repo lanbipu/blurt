@@ -768,6 +768,33 @@ final class DictationTriggerTests: XCTestCase {
         XCTAssertEqual(t.run("lopt-down@6000 lopt-up@6080"), [])
     }
 
+    /// The first run's drawn key and the Shortcuts page's row go down with either key, and up when neither is held.
+    func testEitherKeyIsSeenGoingDown() {
+        typealias K = DictationTrigger.Key
+        let fn: UInt64 = 0x80_0000, ropt: UInt64 = 0x8_0040, lopt: UInt64 = 0x8_0020
+        let two = DictationTrigger(key: .fn, secondaryKey: .rightOption, mode: .auto)
+        func after(_ t: DictationTrigger, _ code: Int, _ flags: UInt64, combo: Bool = false) -> Bool? {
+            t.keyDown(after: .flags(keyCode: code, flags: flags, time: 0), comboDown: combo)
+        }
+        XCTAssertEqual(after(two, 63, fn), true)
+        XCTAssertEqual(after(two, 63, 0), false)
+        XCTAssertEqual(after(two, 61, ropt), true)
+        XCTAssertEqual(after(two, 61, 0), false)
+        XCTAssertEqual(after(two, 61, ropt | fn), true)
+        XCTAssertEqual(after(two, 61, fn), true, "fn is still held")
+        XCTAssertNil(after(two, 58, lopt), "left Option is neither key")
+        XCTAssertNil(two.keyDown(after: .keyDown(keyCode: 0, time: 0), comboDown: false))
+        XCTAssertNil(after(DictationTrigger(key: .fn, mode: .auto), 61, ropt), "one key: the other is nothing")
+        // a combination, with a second key beside it
+        guard let combo = K(rawValue: "ctrl+Space") else { return XCTFail("ctrl+Space is a key") }
+        let mixed = DictationTrigger(key: combo, secondaryKey: .rightOption, mode: .auto)
+        XCTAssertEqual(mixed.activeKeys, [combo, .rightOption])
+        XCTAssertEqual(mixed.keyDown(after: .press(down: true, time: 0), comboDown: false), true)
+        XCTAssertEqual(after(mixed, 61, 0, combo: true), true)
+        XCTAssertEqual(mixed.keyDown(after: .press(down: false, time: 0), comboDown: true), false)
+        XCTAssertEqual(after(mixed, 61, ropt), true)
+    }
+
     func testDualKeysCrossKeyDoubleTapSend() {
         var t = DictationTrigger(key: .fn, secondaryKey: .rightOption, mode: .auto)
         // tap Fn (starts), then quick tap Right Option within doubleTapWindow → cancels + sends

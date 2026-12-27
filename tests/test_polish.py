@@ -1250,6 +1250,17 @@ class Stage4WrittenFormsAndCloudNumbers(unittest.TestCase):
             self.assertGreaterEqual(polish.list_lines(r["reference"]), r["min_list_lines"], r["id"])
 
 
+class StructureLightPrompt(unittest.TestCase):
+    def test_its_end_does_not_take_back_what_light_asks_for(self):
+        # "every number as it was said", structure's own closing for a text already tidied, kept 二十集 as 二十集
+        p = polish.structure_light_system()
+        self.assertNotIn("as it was said", p)
+        self.assertNotIn("Everything else stays exactly as said", p)
+        self.assertEqual(p.count("Then format it:"), 1)
+        for field in ('"Words:"', '"Recent dictations:"', '"Near the cursor:"', '"Corrected before:"'):
+            self.assertEqual(p.count(field), 1, field)
+
+
 class Stage5eOrganizeAndKeptContent(unittest.TestCase):
     def test_organize_examples_and_good_edits_pass_kept_content(self):
         # All 3 few-shot examples in ORGANIZE_EXAMPLES (strip prompt header) pass kept_content
@@ -1505,3 +1516,37 @@ class ReviewFixesRegression(unittest.TestCase):
         # Heavy filler deletion must NOT falsely trigger chatty
         g3 = polish.guard("然后我就是去那个看然后一下这个文档", "我去看一下这个文档。", cloud=True)
         self.assertTrue(g3["pass"], g3)
+
+    def test_taking_a_filler_out_is_no_translation(self):
+        # 2026-12-22 to 27: 24 of 380 takes. The second transcript's words were left out of the language check, so 呃 and one
+        # English word were all it saw of the sentence
+        raw, out = "呃，你帮我看一下这个 Cloud 的订阅什么时候到期", "你帮我看一下这个 Claude 的订阅什么时候到期？"
+        said = set(polish.units("你帮我看一下这个 Claude 的订阅什么时候到期"))
+        g = polish.guard(raw, out, allowed=said | {"claude"}, cloud=True)
+        self.assertTrue(g["pass"], g)
+        # a translation is still one, with a second transcript too, and in either direction
+        for a, b in (("你帮我看一下这个订阅什么时候到期", "Please check when this subscription expires."),
+                     ("please check when this subscription expires", "请看一下这个订阅什么时候到期。")):
+            self.assertEqual(polish.guard(a, b, allowed=set(polish.units(a)), cloud=True)["reason"], "script_swap")
+
+    def test_a_short_take_that_was_translated_is_refused(self):
+        # one new word, or words that all stand near the cursor: nothing is left of the script that was spoken
+        for raw, out, near in (("请继续", "Continue", ""), ("请继续", "Continue", "continue"), ("可以了", "Done", ""),
+                               ("嗯，停", "Stop", ""), ("现在开始部署", "Deploy now", "deploy now"), ("Thanks", "谢谢", "谢谢"),
+                               ("请把这个文件发给我", "Please send me this file", "please send me this file")):
+            with self.subTest(raw=raw, near=near):
+                self.assertEqual(polish.guard(raw, out, allowed=set(polish.units(near)), cloud=True)["reason"], "script_swap")
+
+    def test_a_name_that_was_the_whole_take_is_no_translation(self):
+        terms = polish.vocab.normalize([{"term": "Claude"}, {"term": "Claude Code"}, {"term": "Blender"},
+                                        {"term": "Fable", "sounds_like": ["飞博"]}])
+        for raw, out, second in (("克劳德", "Claude", ""), ("可劳德扣的", "Claude Code", ""), ("打开布兰德", "Blender", ""),
+                                 ("飞博", "Fable", ""),                              # heard so before (heard_as)
+                                 ("起米", "Kimi", "Kimi"),                           # as the second recognizer heard it
+                                 ("呃，cloud code", "Claude Code", ""), ("呃 deploy the app", "Deploy the app.", ""),
+                                 ("杠杠 help", "--help", "")):
+            with self.subTest(raw=raw):
+                heard = polish.heard_as(terms, raw, {"second": second})
+                allowed = polish.vocab.allowed_units(terms) | set(polish.units(second))
+                g = polish.guard(raw, out, allowed, [t["term"] for t in terms], cloud=True, heard=heard)
+                self.assertTrue(g["pass"], g)

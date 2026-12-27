@@ -2980,14 +2980,6 @@ impl Engine {
                     let _ = super::commands::dictation_words_edit("remove".into(), t.to_string(), None);
                 }
             }
-            // "New word from your edit: X · Add to Words"
-            "dictation.accept" => {
-                let terms: Vec<String> = arg.split('\n').filter(|t| !t.is_empty()).map(String::from).collect();
-                for t in &terms {
-                    let _ = super::commands::dictation_words_edit("accept".into(), t.clone(), None);
-                }
-                say_learned(&self.app, &terms);
-            }
             // a voice edit's buttons; and its rewrite, closed or replaced without an answer
             "dictation.edit_apply" | "dictation.edit_discard" | "dictation.edit_undo" | "dictation.edit_offer" | "dictation.edit_done"
             | "dictation.edit_cancel" => {
@@ -4622,19 +4614,17 @@ fn start_watch(app: &AppHandle, pid: u32, typed: &str, location: usize) {
         let mut args: Vec<String> = ["learn", "--raw", &typed, "--corrected", &edited, "--suggest"].iter().map(|s| s.to_string()).collect();
         args.extend(["--names".to_string(), confirmed_names(&runner, &typed, &edited).to_string()]);
         let Ok(v) = runner.run("dictation_vocab.py", &args, None, Duration::from_secs(30)) else { return };
-        let mut suggested: Vec<String> = Vec::new();
+        // a confirmed name is in Words now: one line says so, with Undo (user report 2026-12-27: asked first, a word fixed by
+        // hand never got in)
+        let mut learned: Vec<String> = Vec::new();
         for fx in v["fixes"].as_array().cloned().unwrap_or_default() {
             let Some(term) = fx["term"].as_str().or(fx["fixed"].as_str()) else { continue };
-            if fx["result"] == "learned" {
-                say_learned(&app, &[term.to_string()]);
-            } else if fx["result"] == "suggested" && !suggested.iter().any(|t| t == term) {
-                suggested.push(term.to_string());
+            if fx["result"] == "learned" && !learned.iter().any(|t| t == term) {
+                learned.push(term.to_string());
             }
         }
-        // every time an edit names a word Words doesn't have yet: Add to Words (the Mac's toastSuggested; user report
-        // 2026-11-26: the first fix said nothing). Left alone it stays a suggestion; the same fix again adds it.
-        if !suggested.is_empty() {
-            say_suggested(&app, &suggested, false);
+        if !learned.is_empty() {
+            say_learned(&app, &learned);
         }
     });
 }
@@ -4692,12 +4682,6 @@ fn words_sep() -> &'static str {
 fn say_learned(app: &AppHandle, terms: &[String]) {
     say(app, "dictation.toast.learned", json!({"term": terms.join(words_sep())}), "dictation.learned", 4000,
         Some((format!("dictation.forget:{}", terms.join("\n")), "dictation.toast.undo")), true);
-}
-
-/// "New word from your edit: X · Add to Words".
-fn say_suggested(app: &AppHandle, terms: &[String], passive: bool) {
-    say(app, "dictation.toast.suggested", json!({"term": terms.join(words_sep())}), "dictation.learned", 8000,
-        Some((format!("dictation.accept:{}", terms.join("\n")), "dictation.toast.add_word")), passive);
 }
 
 /// What polish made of a take.

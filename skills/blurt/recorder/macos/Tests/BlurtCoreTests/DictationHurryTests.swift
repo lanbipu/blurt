@@ -2,8 +2,9 @@ import XCTest
 @testable import BlurtCore
 
 final class DictationHurryTests: XCTestCase {
-    private func step(_ h: DictationHurry, _ t: Double, words: Double? = nil, can: Bool = true, asked: Bool = false, in sb: Bool = false) -> DictationHurry.Step {
-        h.step(sinceStop: t, wordsIn: words, canStandby: can, standbyAsked: asked, standbyIn: sb)
+    private func step(_ h: DictationHurry, _ t: Double, words: Double? = nil, can: Bool = true, asked: Bool = false, in sb: Bool = false,
+                      polishing: Bool = false) -> DictationHurry.Step {
+        h.step(sinceStop: t, wordsIn: words, canStandby: can, standbyAsked: asked, standbyIn: sb, polishing: polishing)
     }
 
     /// tests/fixtures/dictation_hurry.json: the desktop app's too
@@ -25,6 +26,9 @@ final class DictationHurryTests: XCTestCase {
         XCTAssertEqual(step(h, 2.5, asked: true), .wait)
         XCTAssertEqual(step(h, 3.0, asked: true, in: true), .wait)          // a little longer: its own words are better
         XCTAssertEqual(step(h, 3.5, asked: true, in: true), .typeStandby)
+        // the service is polishing those words: a second more, and no longer
+        XCTAssertEqual(step(h, 4.4, asked: true, in: true, polishing: true), .wait)
+        XCTAssertEqual(step(h, 4.5, asked: true, in: true, polishing: true), .typeStandby)
         // no macOS recogniser: the speech model is waited for (DictationTakeDeadline ends it)
         XCTAssertEqual(step(h, 30, can: false), .wait)
     }

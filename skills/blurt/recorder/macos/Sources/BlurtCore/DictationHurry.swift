@@ -12,6 +12,8 @@ public struct DictationHurry: Equatable, Sendable {
     public var standby = 2.0
     /// …and its words are typed if the speech model hasn't answered by then
     public var standbyType = 3.5
+    /// …after this much longer where a service is polishing them (they were typed raw: 三零幺三, V P S; ~0.5 s, 2026-12-27)
+    public var standbyPolish = 1.0
 
     /// `type` where a service polishes
     public static let cloudType = 4.5
@@ -33,10 +35,12 @@ public struct DictationHurry: Equatable, Sendable {
 
     /// What to do now. `wordsIn`: seconds since the last of the words came (nil: not yet); `standby`: macOS's recogniser
     /// on the missing part (nil: it can't be asked, or wasn't yet when `canStandby`).
-    public func step(sinceStop t: Double, wordsIn: Double?, canStandby: Bool, standbyAsked: Bool, standbyIn: Bool) -> Step {
+    /// `polishing`: that recogniser's words are with the service.
+    public func step(sinceStop t: Double, wordsIn: Double?, canStandby: Bool, standbyAsked: Bool, standbyIn: Bool,
+                     polishing: Bool = false) -> Step {
         if let w = wordsIn { return t >= type && w >= min(grace, type) ? .type : .wait }
         if canStandby, !standbyAsked, t >= standby { return .startStandby }
-        if standbyIn, t >= standbyType { return .typeStandby }
+        if standbyIn, t >= standbyType + (polishing ? standbyPolish : 0) { return .typeStandby }
         return .wait
     }
 }

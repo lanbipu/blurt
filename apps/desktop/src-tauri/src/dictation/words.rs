@@ -159,15 +159,13 @@ pub fn rename(doc: &mut Value, from: &str, to: &str) -> bool {
 pub enum Learned {
     /// in use from now on
     Learned,
-    /// listed, used the second time the same fix is made
-    Suggested,
     /// in use already
     Known,
 }
 
-/// A name a voice edit spelled out, where `heard` stood (dictation_vocab.py `learn_fix`, not explicit; the Mac's
-/// DictationVocabulary.learn): a known word gains `heard` as a sounds-like; a new one is a suggestion, used at once when only its
-/// case or spacing was wrong. None: no word, or one the user removed.
+/// A name a voice edit spelled out, where `heard` stood (dictation_vocab.py `learn_fix`, explicit; the Mac's
+/// DictationVocabulary.learn): a known word gains `heard` as a sounds-like, unless only its case or spacing was wrong; a new
+/// one, or one waiting for review, is used at once. None: no word, or one the user removed.
 pub fn learn(doc: &mut Value, heard: &str, fixed: &str, now: &str) -> Option<Learned> {
     let (h, f) = (heard.trim(), fixed.trim());
     if h.is_empty() || f.is_empty() || h == f || f.contains(['，', '。', '、', '；', '：', '！', '？', ',', ';', ':', '!', '?', '…']) {
@@ -178,9 +176,8 @@ pub fn learn(doc: &mut Value, heard: &str, fixed: &str, now: &str) -> Option<Lea
     let terms = terms_mut(doc);
     let Some(t) = terms.iter_mut().find(|t| t["term"].as_str() == Some(f)) else {
         let sounds = if spelling { vec![] } else { vec![h] };
-        terms.push(json!({"term": f, "sounds_like": sounds, "source": "learned", "state": if spelling { "active" } else { "suggested" },
-                          "added": now, "hits": 0, "seen": 1}));
-        return Some(if spelling { Learned::Learned } else { Learned::Suggested });
+        terms.push(json!({"term": f, "sounds_like": sounds, "source": "learned", "state": "active", "added": now, "hits": 0, "seen": 1}));
+        return Some(Learned::Learned);
     };
     let state = t["state"].as_str().unwrap_or("active").to_string();
     if matches!(state.as_str(), "rejected" | "removed") {
@@ -199,11 +196,7 @@ pub fn learn(doc: &mut Value, heard: &str, fixed: &str, now: &str) -> Option<Lea
         t["hits"] = json!(t["hits"].as_i64().unwrap_or(0) + 1);
         return Some(Learned::Known);
     }
-    let seen = t["seen"].as_i64().unwrap_or(0) + 1;
-    t["seen"] = json!(seen);
-    if seen < 2 {
-        return Some(Learned::Suggested);
-    }
+    t["seen"] = json!(t["seen"].as_i64().unwrap_or(0) + 1);
     t["state"] = json!("active");
     Some(Learned::Learned)
 }
@@ -238,7 +231,7 @@ mod tests {
         let mut d = json!({"schema": 2, "terms": [{"term": "派子", "state": "suggested"}, {"term": "豆包", "state": "active"}, {"term": "以便", "state": "rejected"}]});
         migrate(&mut d);
         assert_eq!((d["schema"].as_i64(), d["terms"].as_array().unwrap().len()), (Some(3), 2));
-        assert_eq!(learn(&mut d, "阿灵", "阿玲", "x"), Some(Learned::Suggested));
+        assert_eq!(learn(&mut d, "阿灵", "阿玲", "x"), Some(Learned::Learned));
         migrate(&mut d);
         assert_eq!(d["terms"].as_array().unwrap().len(), 3); // the new ones stay
     }
@@ -256,11 +249,14 @@ mod tests {
     }
 
     #[test]
-    fn a_name_spelled_out_is_learned_the_second_time() {
-        let mut d = json!({"schema": 2, "terms": [{"term": "Blurt", "state": "active", "sounds_like": []}, {"term": "阿林", "state": "removed"}]});
-        assert_eq!(learn(&mut d, "阿灵", "阿玲", "2026-12-10"), Some(Learned::Suggested));
-        assert_eq!(active(&d).len(), 1);
-        assert_eq!(learn(&mut d, "阿宁", " 阿玲 ", "x"), Some(Learned::Learned));
+    fn a_name_spelled_out_is_learned_at_once() {
+        let mut d = json!({"schema": 2, "terms": [{"term": "Blurt", "state": "active", "sounds_like": []}, {"term": "阿林", "state": "removed"},
+                                                  {"term": "Previz", "state": "suggested", "sounds_like": ["pre viz"], "seen": 1}]});
+        assert_eq!(learn(&mut d, "阿灵", "阿玲", "2026-12-10"), Some(Learned::Learned));
+        assert_eq!(active(&d).len(), 2);
+        assert_eq!(learn(&mut d, "阿宁", " 阿玲 ", "x"), Some(Learned::Known));
+        // one waiting for review is taken too
+        assert_eq!(learn(&mut d, "pre vis", "Previz", "x"), Some(Learned::Learned));
         let t = active(&d).into_iter().find(|t| t["term"] == "阿玲").unwrap();
         assert_eq!(t["sounds_like"], json!(["阿灵", "阿宁"]));
         // a word in use gains what it was heard as, once

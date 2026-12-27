@@ -392,13 +392,13 @@ public final class DictationVocabulary {
 
     /// The user's fixes of a dictation (DictationLearn.fixes: the after-typing watch, the Dictation page's Save Correction).
     /// A word in use gains what was heard. Any other fix adds only the whole name confirmed for it (`names`, by the fix's
-    /// index: Dictation.confirmNames), as a suggestion; without one it is fixed where it is and nothing is learned (nil): the
+    /// index: Dictation.confirmNames), in use at once (the island says so, with Undo); without one it is fixed where it is and nothing is learned (nil): the
     /// fixes are cut out by character and most are pieces of ordinary text. The same rules as `dictation_vocab.py learn`.
     @discardableResult
     public func learn(_ fixes: [DictationLearn.Fix], names: [Int: DictationLearn.Fix]) -> [(fix: DictationLearn.Fix, result: Learned?)] {
         fixes.enumerated().map { i, fx in
             guard let f = isActive(fx.fixed) ? fx : names[i] else { return (fx, nil) }
-            return (f, learn(heard: f.heard, fixed: f.fixed))
+            return (f, learn(heard: f.heard, fixed: f.fixed, explicit: true))
         }
     }
 
@@ -411,7 +411,7 @@ public final class DictationVocabulary {
     /// The user changed `heard` into `fixed` in a dictation. A known word gets `heard` as a sounds-like (a hint that the
     /// word is relevant when it is heard; nothing rewrites it); a new one is a suggestion, used at once when the fix is
     /// only case or spacing ("claude" → "Claude") or the second time the same fix is seen. `explicit`: the user saved
-    /// this correction themselves (the lab) — a new word is used at once. nil = nothing to learn
+    /// this correction themselves (the lab), or the cloud model confirmed the name — a new word is used at once. nil = nothing to learn
     /// (a word the user rejected or removed). scripts/dictation_vocab.py `learn` is the same rules for tools outside
     /// the app.
     public func learn(heard: String, fixed: String, explicit: Bool = false) -> Learned? {

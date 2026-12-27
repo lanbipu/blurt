@@ -668,15 +668,31 @@ class LearnFromCorrection(unittest.TestCase):
             self.assertEqual([t["term"] for t in doc["terms"]].count("Anthropic"), 1)
             self.assertEqual(doc["terms"][0]["term"], "Claude")                # the rest untouched
 
-    def test_suggest_rejected_and_dry_run(self):
+    def test_what_was_corrected_before_is_found_in_the_text(self):
+        terms = V.normalize([{"term": "Claude", "sounds_like": ["Cloud", "克劳德"]}, {"term": "VPS", "sounds_like": ["VP", "V P S"]},
+                             {"term": "VP"}, {"term": "Houdini", "sounds_like": ["胡迪尼"]}])
+        with mock.patch.object(V, "_DICT", set()):          # no word list here (Windows)
+            self.assertEqual(V.heard_before(terms, "打开 cloud，用胡迪尼"), [("Cloud", "Claude"), ("胡迪尼", "Houdini")])
+            self.assertEqual(V.heard_before(terms, "cloudy 的 VP 说"), [])       # part of a word; a word in use itself
+            self.assertEqual(V.heard_before(terms, "租一台V P S"), [("V P S", "VPS")])
+            self.assertEqual(V.heard_before([], "cloud"), [])
+
+    def test_an_ordinary_word_heard_for_a_name_is_no_hint(self):
+        # Google Cloud, Volume Cloud, Git beside IT: the word is said for itself too
+        terms = V.normalize([{"term": "Claude", "sounds_like": ["Cloud", "克劳德"]}, {"term": "IT", "sounds_like": ["Git"]},
+                             {"term": "StageDraft", "sounds_like": ["Stage Direct"]}])
+        with mock.patch.object(V, "_DICT", {"cloud", "git", "stage", "direct"}):
+            self.assertEqual(V.heard_before(terms, "把它部署到 Google Cloud 上，用 Git 提交"), [])
+            self.assertEqual(V.heard_before(terms, "克劳德说 Stage Direct 可以"), [("Stage Direct", "StageDraft"), ("克劳德", "Claude")])
+
+    def test_a_confirmed_name_is_used_at_once_and_a_rejected_one_never(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "vocabulary.json"
             name = {"Typeless": {"heard": "Tipless", "fixed": "Typeless"}}
             r = V.learn("用Tipless听写", "用Typeless听写", explicit=False, path=path, names=name)
-            self.assertEqual(r["fixes"][0]["result"], "suggested")
-            self.assertEqual(V.load(path), [])                                  # a suggestion isn't used yet
-            self.assertEqual(V.learn("用Tipless听写", "用Typeless听写", explicit=False, path=path, names=name)["fixes"][0]["result"],
-                             "learned")                                          # the second time it is
+            self.assertEqual(r["fixes"][0]["result"], "learned")
+            self.assertEqual([t["term"] for t in V.load(path)], ["Typeless"])
+            self.assertEqual(V.learn("用Tipless听写", "用Typeless听写", explicit=False, path=path)["fixes"][0]["result"], "known")
             doc = json.loads(path.read_text())
             doc["terms"][0]["state"] = "rejected"
             path.write_text(json.dumps(doc))
@@ -685,8 +701,8 @@ class LearnFromCorrection(unittest.TestCase):
             self.assertFalse(V.learn("我用Kimmi", "我用Kimi", path=path, dry_run=True)["written"])
             self.assertEqual(path.read_text(), before)
 
-    def test_a_suggestion_in_an_older_file_outlives_the_migration(self):
-        # the desktop app drops every suggestion of a file below schema 3: a new one written at 2 was gone before the user's Add
+    def test_the_suggestions_of_an_older_file_go_once(self):
+        # the desktop app drops every suggestion of a file below schema 3: what is learned now is written at 3
         name = {"Typeless": {"heard": "Tipless", "fixed": "Typeless"}}
         old = [{"term": "派子", "state": "suggested"}, {"term": "豆包", "state": "active"}, {"term": "以便", "state": "rejected"}]
         for schema, platform, kept in ((2, "darwin", 3), (2, "win32", 3), (1, "win32", 3), (1, "darwin", 1)):
@@ -700,7 +716,7 @@ class LearnFromCorrection(unittest.TestCase):
                 terms = [t["term"] for t in doc["terms"]]
                 self.assertEqual(terms, (["派子"] if kept == 1 else []) + ["豆包", "以便", "Typeless"])
 
-    def test_only_a_confirmed_name_is_suggested_and_whole(self):
+    def test_only_a_confirmed_name_is_learned_and_whole(self):
         # 2026-12-20: 但她, 派子, 模型和, 题我在 filled the founder's review list. A fix that would add a word adds only the name
         # the cloud model confirmed (polish.py `names`), whole; without an answer nothing is learned.
         with tempfile.TemporaryDirectory() as d:
@@ -714,9 +730,9 @@ class LearnFromCorrection(unittest.TestCase):
             self.assertEqual([t["term"] for t in json.loads(path.read_text())["terms"]], ["Claude"])
             r = V.learn(raw, ok, explicit=False, path=path,
                         names={"你派子": None, "空中云": {"heard": "空中语汇", "fixed": "空中云汇"}})
-            self.assertEqual([(f.get("term"), f["result"]) for f in r["fixes"]], [(None, "plain"), ("空中云汇", "suggested"), (None, "known")])
+            self.assertEqual([(f.get("term"), f["result"]) for f in r["fixes"]], [(None, "plain"), ("空中云汇", "learned"), (None, "known")])
             new = json.loads(path.read_text())["terms"][1]
-            self.assertEqual((new["term"], new["state"], new["sounds_like"]), ("空中云汇", "suggested", ["空中语汇"]))
+            self.assertEqual((new["term"], new["state"], new["sounds_like"]), ("空中云汇", "active", ["空中语汇"]))
 
     def test_cli(self):
         import subprocess
@@ -731,7 +747,7 @@ class LearnFromCorrection(unittest.TestCase):
             out = subprocess.run([sys.executable, str(SCRIPTS / "dictation_vocab.py"), "learn", "--raw", "接入空中语汇",
                                   "--corrected", "接入空中云汇", "--suggest", "--names", names, "--file", str(path)],
                                  capture_output=True, text=True, check=True).stdout
-            self.assertEqual([(f["term"], f["result"]) for f in json.loads(out)["fixes"]], [("空中云汇", "suggested")])
+            self.assertEqual([(f["term"], f["result"]) for f in json.loads(out)["fixes"]], [("空中云汇", "learned")])
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "vocabulary.json"
             out = subprocess.run([sys.executable, str(SCRIPTS / "dictation_vocab.py"), "learn", "--raw", "我用Typless听写",

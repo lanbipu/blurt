@@ -189,7 +189,6 @@
 
 /* Words, speech model */
 "dictation.toast.learned" = "已把“%@”加入词库";
-"dictation.toast.suggested" = "可加入词库：%@";
 "dictation.toast.undo" = "撤销";
 "dictation.vocab.section" = "词库";
 "dictation.vocab.add" = "添加";
@@ -200,7 +199,7 @@
 "dictation.vocab.context" = "参考光标附近的文字";
 "dictation.vocab.context.detail" = "开始听写时会读取光标附近的文字，用于写对名字。不读取密码框。";
 "dictation.vocab.learn" = "从我的改正中学习";
-"dictation.vocab.learn.detail" = "使用云端润色时，会建议将改正的名字和术语加入词库。";
+"dictation.vocab.learn.detail" = "使用云端润色时，改正的名字和术语会自动加入词库。";
 
 /* Fn 作为听写键：自动模式、不让 macOS 响应 Fn、macOS 的 🌐 键设置 */
 "dictation.mode.auto" = "按一下或按住";

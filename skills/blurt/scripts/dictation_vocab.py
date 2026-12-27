@@ -213,6 +213,27 @@ def ranked(terms: list[dict], raw: str = "", context: str = "", limit: int | Non
     return sorted(chosen, key=lambda t: (score(t)[:3], t["term"].casefold(), t["term"]))
 
 
+def heard_before(terms: list[dict], raw: str, limit: int = 8) -> list[tuple[str, str]]:
+    """What this text has that was corrected before: (what was heard, the word), for each sounds-like of a word in use that
+    stands in `raw`. Latin ones only as whole words ("cloud" isn't in "cloudy"); a word that is there already needs no
+    hint. A hint for the cloud model, which reads the sentence; nothing is replaced by it.
+    None for an ordinary English word (common_word): it is said for itself too (Google Cloud, Git beside IT), and the
+    model tells the two apart without a hint (docs/design/dictation.md §Cloud polish)."""
+    low = unicodedata.normalize("NFKC", raw or "").lower()
+    words = {t["term"].lower() for t in terms}      # a word in use is itself, whatever it was once heard for (VPS, VP)
+    out: list[tuple[str, str]] = []
+    for t in terms:
+        for h in t.get("sounds_like") or []:
+            hl = unicodedata.normalize("NFKC", h).lower().strip()
+            if len(_key(hl)) < 2 or hl in words or common_word(hl):
+                continue
+            edge = lambda c: r"(?<![a-z0-9])" if c == 0 else r"(?![a-z0-9])"  # noqa: E731
+            pat = (edge(0) if hl[0].isascii() else "") + re.escape(hl) + (edge(1) if hl[-1].isascii() else "")
+            if re.search(pat, low) and (h, t["term"]) not in out:
+                out.append((h, t["term"]))
+    return sorted(out, key=lambda p: -len(p[0]))[:limit]
+
+
 def relevant(terms: list[dict], raw: str = "", context: str = "") -> list[dict]:
     """The terms this text may need: a sounds-like heard, the term itself (any case), a Latin word spelled like it,
     Chinese characters that sound like it (sounds_in), or the term in the context. What polish lists (ranked() orders them)."""
@@ -755,7 +776,7 @@ def learn(raw: str, corrected: str, explicit: bool = True, path: Path | None = N
     replacement rule).
     explicit (default): the user saved this correction in a tool of ours, so a new word is used at once. False = as the
     after-typing watch: a fix that would add a word ("new": not in use yet) adds only the whole name the cloud model
-    confirmed for it (`names`: fixed text → {"heard", "fixed"}, polish.py `names`), as a suggestion; any other is fixed
+    confirmed for it (`names`: fixed text → {"heard", "fixed"}, polish.py `names`), in use at once; any other is fixed
     where it is and not learned (result "plain"). → {"ok", "fixes": [{"heard", "fixed", "kind", "new", "result",
     "term"?}], "path", "written"}."""
     path = Path(path) if path else vocab_file()
@@ -778,7 +799,7 @@ def learn(raw: str, corrected: str, explicit: bool = True, path: Path | None = N
             fx["result"] = learn_fix(doc, fx["heard"], fx["fixed"], explicit)
         elif name := (names or {}).get(fx["fixed"]):
             fx["term"] = name["fixed"]
-            fx["result"] = learn_fix(doc, name["heard"], name["fixed"], False)
+            fx["result"] = learn_fix(doc, name["heard"], name["fixed"], True)
         else:
             fx["result"] = "plain"
     written = any(fx["result"] not in (None, "plain") for fx in found)

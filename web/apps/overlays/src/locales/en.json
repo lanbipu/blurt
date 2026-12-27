@@ -394,8 +394,6 @@
   "dictation.style.copied": "Copied the {style} version. The text in the app is unchanged.",
   "dictation.style.undone": "Back to {style}",
   "dictation.toast.learned": "Added “{term}” to Words",
-  "dictation.toast.suggested": "Add to Words: {term}",
-  "dictation.toast.add_word": "Add to Words",
   "rec.url.ask_record": "Allow this link to start a recording?",
   "rec.url.ask_snap": "Allow this link to take a snap?",
   "rec.url.record": "Start Recording",

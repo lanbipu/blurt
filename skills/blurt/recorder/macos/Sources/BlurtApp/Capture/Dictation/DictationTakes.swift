@@ -674,6 +674,7 @@ extension Dictation {
             if !terms.isEmpty { DispatchQueue.global(qos: .utility).async { DictationVocabulary.shared.recordHits(terms) } }
             // (a take with saved info in it isn't learned from: an address fixed by hand is no word for the list)
             let saved = DictationSavedInfoStore.shared.load()
+            if DictationSavedInfo.mask(text, saved) == text { Dictation.learnRepeats(entry) }
             if result == .pasted, let f = field, let loc = at, DictationSavedInfo.mask(text, saved) == text { DictationWatch.shared.start(field: f, inserted: text, location: loc) }
             // reformat-last's material: the versions, and where the text went (only while it stays untouched) — the
             // app in front at paste time, also after a switch: ⌥L acts on the text where it is

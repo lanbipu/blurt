@@ -322,10 +322,15 @@ final class DictationStream {
     private var wordsAt: CFTimeInterval = 0
     private var standbyAsked = false
     private var standbyText: String?        // lock
+    /// the take with macOS's words in it, with the service (`polishStandby`): on its way, and its answer — lock
+    private var standbyPolishing = false
+    private var standbyPolished: [String: Any]?
     private var finished: ((Result) -> Void)?
     private var keyUp: CFTimeInterval = 0
     /// Auto's structuring pass (only a list changes what is typed): finish(onlyForLists:)
     private var onlyForLists = false
+    /// the style asked for has a structuring pass: finish(structure:)
+    private var structures = false
     /// the pause after each piece (DictationSegmenter.pauses, copied on the main thread as it learns them)
     private var pauses: [Double?] = []
     /// only my voice: the take's samples another speaker said (each piece's verdict, in the take's samples) — lock
@@ -478,17 +483,19 @@ final class DictationStream {
     private func watchHurry() {
         guard let h = opt.hurry, !cancelled else { return }
         let now = CACurrentMediaTime()
-        let (over, waiting, at, sb) = lock.locked {
-            (delivered || skipped, opt.wholeAtKeyUp ? cloudAnswer == nil : hearingWhole || units.contains { !$0.asrDone }, wordsAt, standbyText)
+        let (over, waiting, at, sb, polishing) = lock.locked {
+            (delivered || skipped, opt.wholeAtKeyUp ? cloudAnswer == nil : hearingWhole || units.contains { !$0.asrDone }, wordsAt, standbyText,
+             standbyPolishing)
         }
         if over { return }
         switch h.step(sinceStop: now - keyUp, wordsIn: waiting ? nil : max(0, now - max(at, keyUp)), canStandby: opt.standby,
-                      standbyAsked: standbyAsked, standbyIn: sb != nil) {
+                      standbyAsked: standbyAsked, standbyIn: sb != nil, polishing: polishing) {
         case .wait: break
         case .startStandby: startStandby()
         case .typeStandby:
-            guard let t = sb, let r = spokenResult("asr_late", late: t) else { break }
-            lock.locked { skipped = true }
+            guard let t = sb, var r = spokenResult("asr_late", late: t) else { break }
+            let s = lock.locked { () -> [String: Any]? in skipped = true; return standbyPolished }
+            if let s { polished(&r, by: s) }
             emit(["event": "dictation_hurry", "id": id, "what": "asr", "after_ms": Int((now - keyUp) * 1000)])
             return deliver(r)
         case .type:
@@ -525,8 +532,53 @@ final class DictationStream {
             emit(["event": "dictation_standby", "id": self.id, "from_s": Double(from) / NoteVoice.rate, "ok": !text.isEmpty,
                   "ms": r["ms"] ?? NSNull()])
             // (a window that came in meanwhile would be said twice: only while the same part is still missing)
-            self.lock.locked { if !text.isEmpty, self.units.first(where: { !$0.asrDone })?.start == from { self.standbyText = text } }
+            let use = self.lock.locked { () -> Bool in
+                guard !text.isEmpty, self.units.first(where: { !$0.asrDone })?.start == from else { return false }
+                self.standbyText = text
+                return true
+            }
+            if use { self.polishStandby(text) }
         }
+    }
+
+    /// The take with macOS's words where the speech model's are missing, through the service at once: it answers before
+    /// those words would be typed as heard (off the main thread). Only a take polished whole by a service.
+    private func polishStandby(_ late: String) {
+        guard opt.polish, opt.cloud != nil, let r = spokenResult("asr_late", late: late), r.head.isEmpty else { return }
+        lock.locked { standbyPolishing = true }
+        var fields = lock.locked { context }?.payload ?? [:]
+        if !opt.recent.isEmpty { fields["recent"] = opt.recent }
+        let ctx = fields.isEmpty ? nil : fields
+        let s = structures
+            ? Dictation.structure(r.text, timeout: opt.structureTimeout, loadBudget: 0, vocab: opt.vocab, cloud: opt.cloud, localFallback: false,
+                                  light: true, context: ctx, variant: opt.variant, layout: onlyForLists ? "auto" : nil, takeID: id)
+            : Dictation.polish(r.text, timeout: opt.polishTimeout, loadBudget: 0, vocab: opt.vocab, context: ctx, variant: opt.variant,
+                               cloud: opt.cloud, localFallback: false, takeID: id)
+        let ok = s?["cloud"] as? Bool == true && s?["fell_back"] as? Bool == false && !(s?["text"] as? String ?? "").isEmpty
+        lock.locked {
+            standbyPolishing = false
+            if ok, standbyText == late { standbyPolished = s }
+        }
+        emit(["event": "dictation_standby_polish", "id": id, "ok": ok, "reason": s?["reason"] ?? NSNull(), "ms": s?["ms"] ?? NSNull()])
+    }
+
+    /// `r` with the service's answer over all of it.
+    private func polished(_ r: inout Result, by s: [String: Any]) {
+        guard let t = s["text"] as? String, !t.isEmpty else { return }
+        r.text = t
+        r.polished = s["polished"] as? String ?? t
+        r.fellBack = false
+        r.fellBackParts = nil       // every window is in this answer, whatever was polished before
+        r.reason = nil
+        r.model = s["model"] as? String
+        r.polishPath = structures ? "cloud_structure_light" : "cloud_light"
+        if structures {
+            r.structured = t
+            r.hasLight = DictationStitch.listLines(t) < 2       // prose is Light's text too, a list isn't (as in `structure`)
+        }
+        r.contextUsed = s["context"] as? Bool ?? false
+        for term in s["terms"] as? [String] ?? [] where !r.terms.contains(term) { r.terms.append(term) }
+        if let ct = (s["cloud_timing"] as? [String: Any]).flatMap(DictationCloudTiming.init(json:)) { r.cloud.append(ct) }
     }
 
     func cancel() {
@@ -910,6 +962,7 @@ final class DictationStream {
             w.asrDone = true
             wordsAt = CACurrentMediaTime()
             standbyText = nil       // macOS's words for this part are moot
+            standbyPolished = nil
         }
         emit(["event": "dictation_rehear", "id": id, "window": w.index, "pieces": members.count,
               "audio_s": (Double(samples.count) / NoteVoice.rate * 100).rounded() / 100,
@@ -1123,6 +1176,7 @@ final class DictationStream {
         self.keyUp = keyUp
         opt.hurry = hurry
         self.onlyForLists = onlyForLists
+        structures = structure
         let oneCall = structure && opt.cloud != nil && opt.polish && !opt.wholeAtKeyUp
         lock.locked { lightInStructure = oneCall }
         lock.locked { finished = done; delivered = false }

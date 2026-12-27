@@ -373,8 +373,7 @@ final class Dictation {
         seedVocabulary()
         watchHistoryClear()
         watchFnApps()
-        DictationWatch.shared.onLearned = { term in Dictation.toastLearned(term) }
-        DictationWatch.shared.onSuggested = { terms in Dictation.toastSuggested(terms) }
+        DictationWatch.shared.onLearned = { terms in Dictation.toastLearned(terms) }
         // a fix to an ordinary word (a contraction, an inflection the word list lacks) is grammar, not a term
         DictationLearn.spelledRight = { w in
             var count = 0
@@ -498,31 +497,39 @@ final class Dictation {
         }
     }
 
-    /// "Added “Claude” to Words · Undo" — a fix became a word (the same fix seen twice, or Add on the line below).
-    static func toastLearned(_ term: String) { toastLearned([term]) }
+    /// A name polish put right in this dictation and in two before it goes into Words by itself (DictationRepeats), and a
+    /// word in use gains what it was heard as. Off the main thread; nothing for one the user removed.
+    static func learnRepeats(_ e: DictationEntry) {
+        guard learnOn, e.polishPath?.hasPrefix("cloud") == true, !e.fellBack else { return }
+        DispatchQueue.global(qos: .utility).async {
+            guard !DictationRepeats.names(heard: e.raw, typed: e.text, isCommonWord: DictationLearn.isCommonWord).isEmpty else { return }
+            let earlier = DictationHistory.shared.load().filter { $0.id != e.id && $0.polishPath?.hasPrefix("cloud") == true && !$0.fellBack }
+            let due = DictationRepeats.due((e.raw, e.text), earlier: earlier.map { ($0.raw, $0.text) }, isCommonWord: DictationLearn.isCommonWord)
+            let words = DictationVocabulary.shared
+            var new: [String] = []
+            for d in due {
+                let known = words.active().first { $0.term == d.fixed }?.soundsLike ?? []
+                for h in d.heard where !known.contains(h) {
+                    if case .learned(let t)? = words.learn(heard: h, fixed: d.fixed, explicit: true) { new.append(t) }
+                }
+            }
+            guard !due.isEmpty else { return }
+            DispatchQueue.main.async {
+                emit(["event": "dictation_repeats", "terms": due.map(\.fixed), "learned": new])
+                if !new.isEmpty { toastLearned(new) }
+            }
+        }
+    }
 
+    /// "Added “Claude” to Words · Undo" — a fix became a word (its name confirmed: confirmNames, or a repeat: learnRepeats).
     static func toastLearned(_ terms: [String]) {
         let list = terms.joined(separator: Loc.t("main.dictation.correct.sep", table: "Main"))
         island.toast(Loc.t("dictation.toast.learned", table: "Dictation", list), key: "dictation.learned", icon: .check,
                      actionTitle: Loc.t("dictation.toast.undo", table: "Dictation"), action: {
-            for t in terms { DictationVocabulary.shared.forget(t) }
+            for t in terms { DictationVocabulary.shared.reject(t) }       // and it isn't added by itself again
             emit(["event": "dictation_vocab_undo", "terms": terms])
         })
         emit(["event": "dictation_learned_toast", "terms": terms])
-    }
-
-    /// "New word from your edit: Claude · Add to Words" — every time an edit names a word Words doesn't have yet
-    /// (confirmNames). Left
-    /// alone, it stays a suggestion (the Words tab lists it), and the same fix a second time adds it by itself.
-    static func toastSuggested(_ terms: [String]) {
-        let list = terms.joined(separator: Loc.t("main.dictation.correct.sep", table: "Main"))
-        island.toast(Loc.t("dictation.toast.suggested", table: "Dictation", list), key: "dictation.learned", seconds: 8,
-                     actionTitle: Loc.t("main.dictation.correct.add", table: "Main"), action: {
-            for t in terms { DictationVocabulary.shared.accept(t) }
-            emit(["event": "dictation_vocab_accept", "terms": terms, "via": "island"])
-            toastLearned(terms)
-        })
-        emit(["event": "dictation_suggested_toast", "terms": terms])
     }
 
     // MARK: retention
@@ -1074,19 +1081,13 @@ final class Dictation {
         scheduleHoldTick()
     }
 
-    /// The dictation key went down or up, whatever comes of it: the drawn key of the first run goes with it (userInfo
+    /// The dictation key (either of two) went down or up, whatever comes of it: the drawn key of the first run goes with it (userInfo
     /// "down"), and the Shortcuts page washes its row.
     static let keyDidMove = Notification.Name("dev.blurt.dictation-key-moved")
-    private var keyIsDown = false
+    private var keyIsDown = false, comboIsDown = false
     private func keyMoved(_ e: DictationTrigger.Event) {
-        let down: Bool
-        switch e {
-        case let .flags(code, raw, _):
-            guard trigger.key.keyCodes.contains(code) else { return }
-            down = DictationTrigger.Key.isDown(code, raw)
-        case let .press(d, _): down = d
-        default: return
-        }
+        guard let down = trigger.keyDown(after: e, comboDown: comboIsDown) else { return }
+        if case let .press(d, _) = e { comboIsDown = d }
         guard down != keyIsDown else { return }
         keyIsDown = down
         if down { HotkeySettings.shared.pressed(.dictationKey) }
@@ -2091,7 +2092,7 @@ final class Dictation {
     /// — that time never counts against `timeout`, which the server applies to the generation alone once the model is
     /// loaded. nil = no polish (raw text, not a fall-back). Blocking: off the main thread.
     static func polish(_ raw: String, timeout: Double, loadBudget: Double, vocab: [[String: Any]], context: [String: Any]?,
-                       variant: String? = nil, cloud: [String: Any]? = nil, takeID: String? = nil) -> [String: Any]? {
+                       variant: String? = nil, cloud: [String: Any]? = nil, localFallback: Bool = true, takeID: String? = nil) -> [String: Any]? {
         // nothing to tidy: polish.py would answer "short" without its model — no wait for a server or a load
         // (a terminal's "Git status." is a command to write properly: polish.py looks at it however short)
         if variant != "terminal", DictationStitch.nothingToPolish(raw) {
@@ -2122,6 +2123,7 @@ final class Dictation {
         if let v = variant { req["variant"] = v }       // "chat": sentence-final particles stay (dictation-styles.md §3.1)
         // the user's cloud model (DictationCloud), plus secondary fallback headroom (Stage 5d), then local model
         if let c = cloud { req["cloud"] = c }
+        if !localFallback { req["local_fallback"] = false }
         let hasFallbacks = ((cloud?["fallbacks"] as? [[String: Any]])?.isEmpty == false)
         let extra = cloud == nil ? 0 : DictationCloud.requestBudget(chars: raw.count) + (hasFallbacks ? 3.5 : 0)
         guard let limit = polishWait(timeout: timeout, loadBudget: loadBudget, extra: extra, cmd: "polish") else {

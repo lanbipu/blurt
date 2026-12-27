@@ -353,11 +353,10 @@ final class DictationHistoryModel: ObservableObject {
     /// The dictation whose text is being edited, and the text so far.
     @Published var editing: String?
     @Published var draft = ""
-    /// After a save, shown under the text for a while: the words it found — `offered` (new: suggestions until the
-    /// note's Add), `known` (already on the list) — and, once added, `added` (the note's Undo takes them back).
+    /// After a save, shown under the text for a while: the words it found — `added` (new, in Words now: the note's Undo takes them
+    /// back) and `known` (already on the list).
     struct SavedNote: Equatable {
         var id: String
-        var offered: [String] = []
         var known: [String] = []
         var added: [String] = []
     }
@@ -373,9 +372,8 @@ final class DictationHistoryModel: ObservableObject {
 
     func cancelEdit() { editing = nil }
 
-    /// Saves the user's corrected text (history `correct`), then offers the names they put right, once the cloud model has
-    /// confirmed them (Dictation.confirmNames; with polish on this Mac nothing is offered): each a suggestion the note adds
-    /// with one click. ⌘Z (the window's undo) puts the text back and takes the words this correction made away.
+    /// Saves the user's corrected text (history `correct`), then adds the names they put right to Words, once the cloud model
+    /// has confirmed them (Dictation.confirmNames; with polish on this Mac nothing is added): the note says so, with Undo. ⌘Z (the window's undo) puts the text back and takes the words this correction made away.
     func saveCorrection(_ e: DictationEntry, _ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         editing = nil
@@ -403,20 +401,20 @@ final class DictationHistoryModel: ObservableObject {
             var note = SavedNote(id: e.id)
             for r in results {
                 switch r.result {
-                case .suggested(let w)?, .learned(let w)?: if !note.offered.contains(w) { note.offered.append(w) }
+                case .suggested(let w)?, .learned(let w)?: if !note.added.contains(w) { note.added.append(w) }
                 case .known(let w)?: if !note.known.contains(w) { note.known.append(w) }
                 case nil: break
                 }
             }
-            saved.made = note.offered
-            emit(["event": "dictation_history", "action": "correct", "id": e.id, "learned": note.offered + note.known,
-                  "offered": note.offered, "known": note.known,
+            saved.made = note.added
+            emit(["event": "dictation_history", "action": "correct", "id": e.id, "learned": note.added + note.known,
+                  "added": note.added, "known": note.known,
                   "fixes": results.map { ["heard": $0.fix.heard, "fixed": $0.fix.fixed, "kind": $0.fix.kind.rawValue,
                                           "result": $0.result.map { "\($0)" } ?? "plain"] }])
             // the note may be another dictation's by now: the words still wait in the Words tab
             guard self.savedNote?.id == e.id else { return }
             self.savedNote = note
-            self.holdNote(e.id, seconds: note.offered.isEmpty ? 6 : 12)
+            self.holdNote(e.id, seconds: note.added.isEmpty ? 6 : 12)
         }
     }
 
@@ -426,21 +424,10 @@ final class DictationHistoryModel: ObservableObject {
         var undone = false
     }
 
-    /// The note's Add: the words found are in use from now on.
-    func addOffered() {
-        guard var n = savedNote, !n.offered.isEmpty else { return }
-        for w in n.offered { DictationVocabulary.shared.accept(w) }
-        n.added = n.offered
-        n.offered = []
-        savedNote = n
-        emit(["event": "dictation_history", "action": "correct_add", "id": n.id, "added": n.added])
-        holdNote(n.id, seconds: 6)
-    }
-
-    /// The note's Undo after Add: the words go again.
+    /// The note's Undo: the words go again, and aren't added by themselves later.
     func undoAdded() {
         guard var n = savedNote, !n.added.isEmpty else { return }
-        for w in n.added { DictationVocabulary.shared.forget(w) }
+        for w in n.added { DictationVocabulary.shared.reject(w) }
         emit(["event": "dictation_history", "action": "correct_add_undo", "id": n.id, "forgot": n.added])
         n.added = []
         savedNote = n
@@ -1986,7 +1973,7 @@ struct DictationDetailView: View {
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.045)))
     }
 
-    /// After Save Correction: saved, and the words it found — new ones to add with one click (then Undo), known ones.
+    /// After Save Correction: saved, and the words it found — new ones, added (with Undo), and known ones.
     @ViewBuilder func savedNote(_ n: DictationHistoryModel.SavedNote) -> some View {
         let sep = T("main.dictation.correct.sep")
         HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -1995,9 +1982,6 @@ struct DictationDetailView: View {
             if !n.added.isEmpty {
                 Text(T("main.dictation.correct.added", n.added.joined(separator: sep))).foregroundStyle(.secondary)
                 Button(T("dictation.toast.undo")) { m.undoAdded() }.buttonStyle(.plain).foregroundStyle(Color.brandInk)
-            } else if !n.offered.isEmpty {
-                Text(T("main.dictation.correct.found", n.offered.joined(separator: sep))).foregroundStyle(.secondary)
-                Button(T("main.dictation.correct.add")) { m.addOffered() }.buttonStyle(.plain).foregroundStyle(Color.brandInk)
             } else if !n.known.isEmpty {
                 Text(T("main.dictation.correct.known", n.known.joined(separator: sep))).foregroundStyle(.secondary)
             } else {
@@ -2502,11 +2486,10 @@ final class DictationHistoryWindow: NSObject {
         m.beginEdit(e)
         emit(["event": "dictation_history", "action": "edit", "id": e.id, "draft": m.draft])
     }
-    @MainActor func testNote(_ what: String) {
+    @MainActor func testNoteUndo() {
         let m = page.model
-        if what == "undo" { m.undoAdded() } else { m.addOffered() }
-        emit(["event": "dictation_history", "action": "note", "what": what, "offered": m.savedNote?.offered ?? [],
-              "added": m.savedNote?.added ?? []])
+        m.undoAdded()
+        emit(["event": "dictation_history", "action": "note", "what": "undo", "added": m.savedNote?.added ?? []])
     }
     @MainActor func testCorrect(_ id: String?, text: String) {
         let m = page.model

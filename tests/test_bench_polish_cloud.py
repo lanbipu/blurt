@@ -25,7 +25,7 @@ def test_build_messages_abcd_variants():
     md1 = B._build_messages("D", "测试 cloud code", terms, sorted_strs, ctx, "terminal")
     md2 = B._build_messages("D", "测试 cloud code", terms, sorted_strs, ctx, "terminal")
 
-    assert "Words:" in ma[-1]["content"] and "Words:" not in ma[0]["content"]
+    assert "Words: Claude" in ma[-1]["content"] and "Words: Claude" not in ma[0]["content"]
     assert "Speaker's word list (Words):" in mb[0]["content"] and "Words:" not in mb[-1]["content"]
     assert len(mc) < len(ma)
     assert md1[0]["content"].startswith("[req:") and md1[0]["content"] != md2[0]["content"]

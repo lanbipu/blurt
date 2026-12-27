@@ -292,13 +292,15 @@ public struct DictationCloudTiming: Hashable {
     public var backupMS: Int?
     public var backupConnectMS: Int?
     public var backupReused: Bool?
+    /// the guard refused the first answer for this (its code), and the service was asked once more
+    public var again: String?
 
     public init(service: String, prepMS: Int = 0, connectMS: Int = 0, ttfbMS: Int = 0, bodyMS: Int = 0,
                 totalMS: Int = 0, reused: Bool = false, waitMS: Int = 0, hedged: Bool = false,
                 won: String? = nil, fallbackFrom: String? = nil,
                 promptTokens: Int? = nil, completionTokens: Int? = nil, cachedTokens: Int? = nil,
                 hedgeDelayMS: Int? = nil, backupService: String? = nil, backupState: String? = nil,
-                backupMS: Int? = nil, backupConnectMS: Int? = nil, backupReused: Bool? = nil) {
+                backupMS: Int? = nil, backupConnectMS: Int? = nil, backupReused: Bool? = nil, again: String? = nil) {
         self.service = service
         self.prepMS = prepMS
         self.connectMS = connectMS
@@ -319,6 +321,7 @@ public struct DictationCloudTiming: Hashable {
         self.backupMS = backupMS
         self.backupConnectMS = backupConnectMS
         self.backupReused = backupReused
+        self.again = again
     }
 
     private static func intField(_ o: [String: Any], _ key: String) -> Int? {
@@ -353,6 +356,7 @@ public struct DictationCloudTiming: Hashable {
         backupMS = Self.intField(o, "backup_ms")
         backupConnectMS = Self.intField(o, "backup_connect_ms")
         backupReused = Self.boolField(o, "backup_reused")
+        again = (o["again"] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
 
     public var json: [String: Any] {
@@ -378,6 +382,7 @@ public struct DictationCloudTiming: Hashable {
         if let bm = backupMS { o["backup_ms"] = bm }
         if let bc = backupConnectMS { o["backup_connect_ms"] = bc }
         if let br = backupReused { o["backup_reused"] = br }
+        if let a = again { o["again"] = a }
         return o
     }
 }

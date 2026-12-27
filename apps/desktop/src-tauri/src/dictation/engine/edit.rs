@@ -969,12 +969,8 @@ fn learn(app: &AppHandle, fixes: Vec<(String, String)>) {
     }
     use crate::dictation::words::Learned;
     let got = crate::dictation::commands::learn_words(&fixes);
-    let of = |k: Learned| got.iter().filter(|(_, l)| *l == k).map(|(t, _)| t.clone()).collect::<Vec<_>>();
-    let (learned, suggested) = (of(Learned::Learned), of(Learned::Suggested));
+    let learned: Vec<String> = got.into_iter().filter(|(_, l)| *l == Learned::Learned).map(|(t, _)| t).collect();
     if !learned.is_empty() {
         say_learned(app, &learned);
-    }
-    if !suggested.is_empty() {
-        say_suggested(app, &suggested, true);
     }
 }

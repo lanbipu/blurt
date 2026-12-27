@@ -246,6 +246,18 @@ public struct DictationTrigger {
     }
     /// Every physical key code that triggers dictation.
     public var keyCodes: Set<Int> { activeKeys.reduce(into: Set<Int>()) { $0.formUnion($1.keyCodes) } }
+    /// A dictation key went down or up, for what only shows it (the first run's drawn key, the Shortcuts page's row): whether
+    /// one is down now, either of two; nil when `e` is about something else. A key alone is read from the event's own flags, so a
+    /// release that never came doesn't leave it down; the combination from its last press (`comboDown`).
+    public func keyDown(after e: Event, comboDown: Bool) -> Bool? {
+        switch e {
+        case let .flags(code, flags, _):
+            guard keyCodes.contains(code) else { return nil }
+            return comboDown || keyCodes.contains { Key.isDown($0, flags) }
+        case let .press(down, _): return down
+        default: return nil
+        }
+    }
     /// Whether Fn is one of the active dictation keys (drives the Fn filter, Globe keyDown ignore, and clash checks).
     public var usesFn: Bool { activeKeys.contains(.fn) }
     /// keyDowns that belong to an active key's own press (Globe keyDown 179 whenever Fn is active).
