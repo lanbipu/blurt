@@ -1052,9 +1052,13 @@ public enum ScreenTextInPlace {
     /// Places the compact overlay toolbar cleanly outside `overlayFrame` using `StripDock`.
     public static func toolbarFrame(toolbarSize: CGSize, around overlayFrame: CGRect,
                                     screenVisibleFrame: CGRect, gap: CGFloat = 8, margin: CGFloat = 8) -> CGRect {
-        let origin = StripDock.place(strip: toolbarSize, selection: overlayFrame, screen: screenVisibleFrame,
-                                     gap: gap, margin: margin)
-        return CGRect(x: origin.x.rounded(), y: origin.y.rounded(),
-                      width: toolbarSize.width.rounded(), height: toolbarSize.height.rounded())
+        // its own places, not the snap strip's (StripDock went over the selection's left edge in 1.5): the text is read from
+        // the top left, so the bar stays under its right end, else over it, else inside along the bottom
+        let w = toolbarSize.width, h = toolbarSize.height, s = screenVisibleFrame
+        func clampX(_ x: CGFloat) -> CGFloat { min(max(x, s.minX + margin), s.maxX - margin - w) }
+        let y = [overlayFrame.minY - gap - h, overlayFrame.maxY + gap].first { $0 >= s.minY + margin && $0 + h <= s.maxY - margin }
+        let origin = y.map { CGPoint(x: clampX(overlayFrame.maxX - w), y: $0) }
+            ?? CGPoint(x: clampX(overlayFrame.maxX - w - gap), y: max(s.minY + margin, overlayFrame.minY + gap))
+        return CGRect(x: origin.x.rounded(), y: origin.y.rounded(), width: w.rounded(), height: h.rounded())
     }
 }

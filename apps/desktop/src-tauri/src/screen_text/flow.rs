@@ -200,7 +200,10 @@ pub fn start(app: &AppHandle, translate: bool) {
         let cfg = capture::overlay_config();
         let purpose = if translate { overlay::Purpose::Translate } else { overlay::Purpose::Text };
         island::busy(&app, true);
-        let Ok(Some((r, mut held_picker))) = overlay::pick_region_with(&app, &cfg, None, purpose, in_place) else {
+        let esc = crate::hotkeys::picker_esc(&app);
+        let picked = overlay::pick_region_with(&app, &cfg, None, purpose, in_place);
+        drop(esc);
+        let Ok(Some((r, mut held_picker))) = picked else {
             // Release full-screen BGRA STILL bitmap on cancel (fixes 33-60+ MB leak)
             let _ = super::grab::take_still();
             island::busy(&app, false);
@@ -551,6 +554,13 @@ fn show_card(app: &AppHandle, text: &str) {
     params.insert("text", text.to_string());
     let cfg = capture::overlay_config();
     let Ok(win) = overlay::open(app, Kind::TextCard, &cfg, at, params) else { return };
+    #[cfg(target_os = "linux")]
+    {
+        let a = app.clone();
+        overlay::on_pointer_left(&win, move || {
+            let _ = a.emit_to(Kind::TextCard.label(), overlay::ev::NOTE, json!({"op": "away"}));
+        });
+    }
     let a = app.clone();
     let id = overlay::listen_from(app, overlay::ev::ACTION, label, move |v| card_action(&a, &v));
     static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -619,6 +629,10 @@ fn hold_esc(app: &AppHandle, on: bool) {
         return;
     }
     c.esc = on;
+    #[cfg(target_os = "linux")]
+    if crate::hotkeys::is_wayland() {
+        return crate::hotkeys::portal::esc::hold(app, "textcardesc", on);
+    }
     let gs = app.global_shortcut();
     if on {
         let _ = gs.on_shortcut("Escape", |app, _sc, ev| {

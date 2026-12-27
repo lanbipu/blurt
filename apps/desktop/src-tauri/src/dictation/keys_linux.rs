@@ -9,7 +9,8 @@
 //!   RemoteDesktop session while it is down (insert_linux `mask_alt`), the hook's menu-mask trick.
 //! * **the GlobalShortcuts portal** — otherwise. hotkeys.rs binds `dictate` with the record / snap keys (one session,
 //!   one dialog) and forwards its Activated / Deactivated here; the trigger sees them as the configured dictation key
-//!   going down and up, alone. No other keys in this mode (no double-tap ⇧ / ⌃ inside a take: the island's buttons do it).
+//!   going down and up, alone. Esc comes the same way while a take is on its way, once GNOME accepted it
+//!   (hotkeys/portal.rs `esc`). No other keys in this mode (no double-tap ⇧ / ⌃ inside a take: the island's buttons do it).
 
 use std::fs::File;
 use std::io::Read;
@@ -98,9 +99,11 @@ fn emit_overlay(ev: OverlayKey) {
     }
 }
 
-const VK_ESC: u32 = 0x1B;
 const VK_LMENU: u32 = 0xA4;
 const VK_RMENU: u32 = 0xA5;
+const VK_ESCAPE: u32 = 0x1B;
+/// Esc as the keyboard sends it
+const KEY_ESC: u16 = 1;
 
 fn base() -> Instant {
     static B: OnceLock<Instant> = OnceLock::new();
@@ -175,6 +178,21 @@ pub fn portal_key(down: bool) {
         PORTAL_CODE.load(SeqCst)
     };
     send(code, down);
+}
+
+/// Esc from the portal, which has it only while it cancels: the cancel key, whatever the settings say.
+pub fn portal_escape() {
+    if mode() == "portal" {
+        send(VK_ESCAPE, true);
+        send(VK_ESCAPE, false);
+    }
+}
+
+/// Esc cancels a dictation ("dictation") or a voice note ("note") now, or not any more (portal: it is Blurt's only then).
+pub fn hold_escape(app: &tauri::AppHandle, who: &'static str, on: bool) {
+    if mode() == "portal" && crate::hotkeys::is_wayland() {
+        crate::hotkeys::portal::esc::hold(app, who, on);
+    }
 }
 
 /// The key is down now (0x11 either Ctrl, 0x10 either Shift; else a sided VK). Portal mode: never known.
@@ -410,7 +428,7 @@ fn read_device(mut f: File) {
             let overlay_active = OVERLAY_ACTIVE.load(SeqCst);
             if !dictation_active
                 && overlay_active
-                && vk == VK_ESC
+                && vk == VK_ESCAPE
                 && down
                 && !held(0x11)
                 && !held(0x10)
@@ -488,6 +506,10 @@ fn read_device(mut f: File) {
                 super::insert_linux::mask_alt();
             }
             send(vk, down);
+            // (Shift+Esc is the picker's own, Alt+Esc the desktop's)
+            if down && code == KEY_ESC && ![0x10, 0x11, 0x12].into_iter().any(held) {
+                crate::hotkeys::portal::esc::pressed(true);
+            }
         }
     }
 }

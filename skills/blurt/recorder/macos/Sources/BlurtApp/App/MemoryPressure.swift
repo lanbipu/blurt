@@ -42,7 +42,9 @@ final class MemoryPressure {
             emit(["event": "memory_pressure", "level": critical ? "critical" : "warning", "ended": [], "kept": "take"])
             return []
         }
-        var ended = Self.servers.filter { WarmServer.running($0) && WarmServer.call($0, ["cmd": "exit"], timeout: 2) != nil }
+        var ended = Self.servers.filter {
+            WarmServer.running($0) && WarmServerRoom.ended(WarmServer.call($0, ["cmd": "exit", "reason": "memory_pressure"], timeout: 2))
+        }
         if ScreenTextOCRWorker.shared.stopIfIdle() { ended.append("ocr-serve") }
         // a process that takes its time to go is not one that is starting: the next key-down starts a fresh one
         VoiceInput.onMain {

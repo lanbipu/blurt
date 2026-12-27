@@ -173,6 +173,18 @@ pub fn dispatch(app: &AppHandle, action: &str) {
             capture::toggle_pen(app);
             Ok(())
         }
+        // Esc in the 3-2-1 (capture/chrome.rs)
+        "countdownesc" => st.capture.cancel_countdown(app),
+        // …in the picker (hotkeys.rs `picker_esc`)
+        "pickeresc" => {
+            let _ = app.emit(blurt_capture::overlay::ev::PICKED, json!({"label": blurt_capture::overlay::Kind::Picker.label(), "rect": null}));
+            Ok(())
+        }
+        // …with the pointer over the text card (screen_text/flow.rs)
+        "textcardesc" => {
+            let _ = app.emit_to(blurt_capture::overlay::Kind::TextCard.label(), blurt_capture::overlay::ev::NOTE, json!({"op": "close"}));
+            Ok(())
+        }
         "penesc" => {
             capture::set_pen(app, Some(false));
             Ok(())
@@ -218,12 +230,14 @@ pub fn handle_url(app: &AppHandle, raw: &str) {
         // confirmFromURL; recording.md §1.2). Linux: Wayland's system shortcuts are these links, so they go straight on
         "record" | "snap"
             if cfg!(windows)
-                && !app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false)
+                && !mainwin::in_front(app)
                 && !app.state::<AppState>().capture.recording()
                 && capabilities::allows(&host, &capabilities::off_now(), false) =>
         {
             capture::confirm_from_url(app, &host)
         }
+        // (Wayland's system shortcuts are links: with the setup assistant's keyboard in front they say there what they do)
+        other if onboarding::takes(app, other) => {}
         other => dispatch(app, other),
     }
 }
@@ -317,6 +331,9 @@ fn app_status(app: AppHandle, state: tauri::State<'_, AppState>) -> Value {
         // where the dictation key comes from: "hook" (Windows: right Ctrl / Fn / right or either Alt), "evdev" (Linux,
         // the input group: the same choice), "portal" (Linux otherwise: one shortcut, set in GNOME's dialog)
         "dictation_keys": dictation_keys(),
+        // the key that cancels while Blurt has it (dictation, the countdown); null: the desktop has none for it
+        "esc": hotkeys::esc_name(),
+        "esc_offered": hotkeys::esc_offered(),
         // test hook (smoke screenshots): open on this view — inbox | items | project:<id> | settings | …
         "start_view": std::env::var("BLURT_START_VIEW").ok(),
     })
@@ -599,10 +616,10 @@ fn cards_list() -> Value {
 }
 
 /// A card's action from the Cards page, as the Cards panel does it (island.rs on_action): copy | copy_text | remove |
-/// restore | reveal | putback. `cards://changed` follows a change.
+/// restore | reveal | putback | hear. `cards://changed` follows a change.
 #[tauri::command]
 fn card_action(app: AppHandle, action: String, session: String, n: u64) -> R<()> {
-    if !["copy", "copy_text", "remove", "restore", "reveal", "putback"].contains(&action.as_str()) {
+    if !["copy", "copy_text", "remove", "restore", "reveal", "putback", "hear"].contains(&action.as_str()) {
         return Err(format!("unknown card action {action}"));
     }
     island::on_action(&app, &serde_json::json!({"action": format!("card.{action}"), "session": session, "n": n}));
@@ -780,6 +797,14 @@ fn voice_start(app: AppHandle) {
     capture::voice_start(&app, false);
 }
 
+/// A click on a drawn key (Home's row of keys): what the key does.
+#[tauri::command(async)]
+fn shortcut_press(app: AppHandle, action: String) {
+    if matches!(action.as_str(), "snap" | "voice" | "text" | "translate" | "record") {
+        dispatch(&app, &action);
+    }
+}
+
 #[tauri::command(async)]
 fn voice_stop(app: AppHandle, cancel: Option<bool>) {
     capture::voice_stop(&app, cancel.unwrap_or(false));
@@ -819,9 +844,36 @@ fn settings_set(app: AppHandle, patch: Value) -> R<Value> {
     Ok(cfg)
 }
 
-#[tauri::command]
+/// (Linux: on a thread of its own, it waits for the user's answer to GNOME's dialog.)
+#[cfg_attr(target_os = "linux", tauri::command(async))]
+#[cfg_attr(not(target_os = "linux"), tauri::command)]
 fn shortcut_set(app: AppHandle, action: String, combo: String) -> Value {
     hotkeys::set(&app, &action, &combo)
+}
+
+/// Swap an action's keys with the one that has `combo`, where the desktop holds them: one question for both.
+#[tauri::command(async)]
+fn shortcut_swap(app: AppHandle, action: String, combo: String, other: String) -> Value {
+    #[cfg(target_os = "linux")]
+    return hotkeys::swap(&app, &action, &combo, &other);
+    #[allow(unreachable_code)]
+    {
+        let _ = (app, action, combo, other);
+        json!({"result": "invalid"})
+    }
+}
+
+/// Add… : GNOME's question about the shortcuts, or about Esc alone (`what`: "esc"), over Blurt's window; answered: whether they
+/// are added. Elsewhere there is nothing to ask.
+#[tauri::command(async)]
+fn shortcuts_ask(app: AppHandle, what: Option<String>) -> bool {
+    #[cfg(target_os = "linux")]
+    return hotkeys::portal::add(&app, what.as_deref() == Some("esc"));
+    #[allow(unreachable_code)]
+    {
+        let _ = (app, what);
+        true
+    }
 }
 
 /// A shortcut field starts / stops recording keys: Blurt's own hotkeys stand down meanwhile (hotkeys::suspend).
@@ -831,7 +883,8 @@ fn shortcuts_suspend(app: AppHandle, on: bool) {
 }
 
 /// Restore Defaults: every key back in one write.
-#[tauri::command]
+#[cfg_attr(target_os = "linux", tauri::command(async))]
+#[cfg_attr(not(target_os = "linux"), tauri::command)]
 fn shortcuts_reset(app: AppHandle) -> R<Vec<Value>> {
     hotkeys::reset(&app)
 }
@@ -1256,6 +1309,8 @@ pub fn run() {
             onboarding::onboarding_step,
             onboarding::onboarding_finish,
             onboarding::onboarding_retry_setup,
+            onboarding::onboarding_page,
+            onboarding::onboarding_dictation_key,
             onboarding::onboarding_mic,
             onboarding::onboarding_mic_settings,
             onboarding::login_item_get,
@@ -1317,6 +1372,8 @@ pub fn run() {
             settings_get,
             settings_set,
             shortcut_set,
+            shortcut_swap,
+            shortcuts_ask,
             shortcuts_suspend,
             shortcuts_reset,
             asr_models,
@@ -1327,6 +1384,7 @@ pub fn run() {
             clipboard_write,
             capture_start,
             capture_control,
+            shortcut_press,
             capture_state,
             housekeeping::update_check,
             housekeeping::update_install,

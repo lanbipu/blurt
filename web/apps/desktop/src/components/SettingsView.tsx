@@ -6,20 +6,22 @@
 // General. Ctrl+F focuses the search (the Mac's ⌘F), Esc clears it, ↓ / ↑ walk the results, Enter opens one; in the
 // column ↑ ↓ Home End go between the panes; Esc leaves Settings. The last pane is remembered (app.settings_pane).
 // What each pane has and what it leaves out on Windows: docs/design/windows-parity/settings.md.
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { unboundText } from '../home';
 import { Icon } from '@blurt/icons';
 import { api, builds, listen, type AppStatus, type HotkeyResult, type HotkeyRow, type LoginItem, type MicState, type ProjectList, type Settings } from '../api';
+import { keyTone } from '@blurt/ui';
+import { Keys } from '@blurt/ui/react';
 import { i18n, t } from '../i18n';
-import { keyName, pairName } from '../dictkey';
+import { altKeySep, boundKeyName, boundKeyText, dictationKeyNames, dictationKeyName as dictKeyOf } from '../dictkey';
 import { comboFromEvent, comboLabel, keyInText } from '../util';
 import {
   ACTIONS, ENTRIES, pane, paneOf, paneReason, placeOf, reason, results, SECTIONS, setArguments, SETTINGS_PANES, SHORTCUT_SECTIONS, shortcutTitle,
-  SUGGESTIONS, TABS, target, textIn, type Entry, type Key, type PaneId, type ResultGroup,
+  SUGGESTIONS, TABS, target, textIn, type Entry, type Key, type PaneId, type ResultGroup, onLinux,
 } from '../settings/catalog';
 import { CAPS, owner, paneShown, rowShown, type Capability, type Off } from '../capabilities';
 import { openSettings } from '../settings/open';
 import { setCapability, useOff } from './useCapabilities';
-import { normDictationKey, normSecondaryDictationKey, type DictationKeyId, type DictationPrimary } from '../dictation';
 import { Group, Line, Page, Popup, requestFlash, Row, S, Switch, TextLink, Toggle, lang, setPlatform } from '../settings/kit';
 import { Menu, type MenuAt, type MenuEntry } from './Menu';
 import { ProjectGlyph } from './glyphs';
@@ -62,11 +64,13 @@ export function useSettings(given: AppStatus, onToast: (m: string) => void) {
   // titles that name a hotkey ("Alt+Shift+T translates into"): the user's key, else the action's name; the dictation
   // key's name for Dictation's line in General ("Press Right Alt and speak…")
   const keyOf = useCallback((a: string) => s?.hotkeys.find((r) => r.action === a && r.spec !== 'off')?.label ?? '', [s]);
-  setArguments((k): Record<string, string> | undefined => {
+  const dictKeyName = boundKeyText(status, s?.config);
+  setArguments((k): Record<string, string> | Key | undefined => {
     if (k === 'settings.screen_text.translate' || k === 'settings.screen_text.section.translate') return { '1': keyOf('translate') || S('capture.action.translate') };
     // Copy Text from Screen's Copy section names its own key, as Translate does (the Mac's "Copy (⌥C)")
     if (k === 'settings.screen_text.section.copy') return { '1': keyOf('text') || S('capture.action.text') };
-    if (k === 'feature.dictation.what') return { a: keyInText(dictationKeyText(status, s?.config), lang()) };
+    // (GNOME has no key for it: only what it does)
+    if (k === 'feature.dictation.what') return dictKeyName ? { a: keyInText(dictKeyName, lang()) } : 'speech.purpose.dictation.detail';
     return undefined;
   });
 
@@ -109,7 +113,7 @@ export function SettingsView({ status: given, ask, onToast, onLang, onWelcome, o
   /** the main sidebar is folded away: Back stands over the column */
   back: boolean;
 }) {
-  const { s, reload, save, status, off, shown } = useSettings(given, onToast);
+  const { s, reload, save, status, off, portalKey, shown } = useSettings(given, onToast);
   const [cur, setCur] = useState<PaneId | null>(ask.pane);
   const [query, setQuery] = useState('');
   const [checkUpdates, setCheckUpdates] = useState(0);
@@ -247,7 +251,7 @@ export function SettingsView({ status: given, ask, onToast, onLang, onWelcome, o
         <div className="st-page" aria-busy="true" />
       ) : searching ? (
         <SearchResults query={query} groups={groups} stops={stops} sel={sel} setSel={setSel} open={open} clear={() => setQuery('')} setQuery={setQuery} hotkeys={s.hotkeys}
-          counts={counts} dictKey={dictationKeyName(status, cfg)} dictPrimaryKey={dictationPrimaryKeyName(status, cfg)} dictSecondaryKey={dictationSecondaryKeyName(status, cfg)} />
+          counts={counts} dictKey={boundKeyName(status, cfg)} dictKeys={portalKey === null ? dictationKeyNames(cfg.record?.dictation ?? {}) : [portalKey, null]} />
       ) : cur === 'general' ? (
         <GeneralPane status={status} cfg={cfg} save={save} onToast={onToast} onLang={onLang} onWelcome={onWelcome} checkUpdates={checkUpdates} off={off} shown={shown} />
       ) : cur === 'recording' ? (
@@ -292,7 +296,7 @@ function Marked({ text, q }: { text: string; q: string }) {
   return <>{text.slice(0, at[0])}<b>{text.slice(at[0], at[0] + at[1])}</b>{text.slice(at[0] + at[1])}</>;
 }
 
-function SearchResults({ query, groups, stops, sel, setSel, open, clear, setQuery, hotkeys, counts, dictKey, dictPrimaryKey, dictSecondaryKey }: {
+function SearchResults({ query, groups, stops, sel, setSel, open, clear, setQuery, hotkeys, counts, dictKey, dictKeys }: {
   query: string;
   groups: ResultGroup[];
   stops: { pane: PaneId; row: string | null }[];
@@ -304,12 +308,10 @@ function SearchResults({ query, groups, stops, sel, setSel, open, clear, setQuer
   hotkeys: HotkeyRow[];
   /** each pane's hits, as the sidebar shows them: the lead's total is their sum, so the three never disagree */
   counts: Map<PaneId, number>;
-  /** combined dictation key label ("Right Ctrl" or "Right Ctrl / Fn"): the Shortcuts › Dictation hit shows it */
+  /** the key that dictates, both when there are two ("Right Ctrl / Fn"): on the Shortcuts page's hit */
   dictKey: string;
-  /** primary dictation key label ("Right Ctrl"): the Dictation › Shortcut hit shows it */
-  dictPrimaryKey: string;
-  /** secondary dictation key label, or null when unset */
-  dictSecondaryKey: string | null;
+  /** …and each by itself, on the hits of their own rows; the second null when there is none */
+  dictKeys: [string, string | null];
 }) {
   const [more, setMore] = useState<Set<string>>(new Set());
   const total = [...counts.values()].reduce((a, n) => a + n, 0);
@@ -345,7 +347,7 @@ function SearchResults({ query, groups, stops, sel, setSel, open, clear, setQuer
             <div className="st-results-lead">
               <span>{total === 1 ? S('settings.search.count_only.one') : S('settings.search.count_only', total)}</span>
               {total > 1 && (
-                <span className="st-keyhint"><kbd>↑</kbd><kbd>↓</kbd> {S('settings.search.hint.choose')} <kbd>Enter</kbd> {S('settings.search.hint.open')}</span>
+                <span className="st-keyhint"><Keys label={['↑', '↓']} /> {S('settings.search.hint.choose')} <Keys label="Enter" /> {S('settings.search.hint.open')}</span>
               )}
             </div>
             {groups.map((g) => {
@@ -375,9 +377,9 @@ function SearchResults({ query, groups, stops, sel, setSel, open, clear, setQuer
                       e.id === 'shortcuts.dictation_key'
                         ? dictKey
                         : e.id === 'dictation.key'
-                          ? dictPrimaryKey
+                          ? dictKeys[0]
                           : e.id === 'dictation.secondary_key'
-                            ? dictSecondaryKey ?? undefined
+                            ? dictKeys[1] ?? undefined
                             : e.id.startsWith('shortcuts.')
                               ? hotkeys.find((r) => `shortcuts.${r.action}` === e.id)?.label
                               : undefined;
@@ -386,7 +388,7 @@ function SearchResults({ query, groups, stops, sel, setSel, open, clear, setQuer
                     const where =
                       tabOf(e.id) !== tab
                         ? tabOf(e.id)
-                        : e.id === 'dictation.secondary_key' && !dictSecondaryKey
+                        : e.id === 'dictation.secondary_key' && !dictKeys[1]
                           ? S('dictation.key.none')
                           : !key && sec && sec !== S(p.title) && g.hits.filter((x) => x.entry.section === e.section).length === 1
                             ? sec
@@ -399,7 +401,7 @@ function SearchResults({ query, groups, stops, sel, setSel, open, clear, setQuer
                             <span className="st-hit-title"><Marked text={textIn(e.title, L) ?? ''} q={q} /></span>
                             {why && !key && <span className="why">{why}</span>}
                           </span>
-                          {key ? <KeyCaps label={key} /> : where ? <span className="where">{where}</span> : null}
+                          {key ? <KeyCaps label={key} action={e.id.replace(/^(shortcuts|dictation)\./, '').replace(/^(secondary_)?key$/, 'dictation_key')} /> : where ? <span className="where">{where}</span> : null}
                         </button>
                       </div>
                     );
@@ -423,50 +425,6 @@ function SearchResults({ query, groups, stops, sel, setSel, open, clear, setQuer
 }
 
 // ------------------------------------------------------------------ General
-
-const dictationCap = (k: DictationPrimary) => (k === 'either_option' ? S('dictation.key.either_option.cap') : keyName(k));
-
-/** The dictation key's short name for keycap chips ("Right Ctrl" or "Right Ctrl / Fn"; GNOME's own shortcut when it bound one). */
-export function dictationKeyName(status: AppStatus, cfg: Record<string, any> | undefined): string {
-  const { portalKey } = builds(status);
-  if (portalKey !== null) return portalKey || S('dictation.key.portal.unset');
-  const d = cfg?.record?.dictation;
-  const primary = normDictationKey(d?.key);
-  const secondary = normSecondaryDictationKey(d?.secondary_key, primary);
-  return secondary ? `${dictationCap(primary)} / ${dictationCap(secondary)}` : dictationCap(primary);
-}
-
-/** The dictation key's short name for running sentences ("Right Ctrl or Fn", "either Alt", "Right Ctrl or Alt" / "右 Ctrl 或 Fn", "任一 Alt", "右 Ctrl 或任一 Alt"). */
-export function dictationKeyProse(primary: DictationPrimary, secondary: DictationKeyId | null): string {
-  const sec = normSecondaryDictationKey(secondary, primary);
-  if (!sec) return primary === 'either_option' ? S('dictation.key.either_option.short') : dictationCap(primary);
-  return S('dictation.key.pair.short', pairName(primary, 'pair_short'), pairName(sec, 'pair_short')).trim();
-}
-
-/** The dictation key's short name in prose, respecting GNOME's portal shortcut when present. */
-export function dictationKeyText(status: AppStatus, cfg: Record<string, any> | undefined): string {
-  const { portalKey } = builds(status);
-  if (portalKey !== null) return portalKey || S('dictation.key.portal.unset');
-  const d = cfg?.record?.dictation;
-  const primary = normDictationKey(d?.key);
-  return dictationKeyProse(primary, normSecondaryDictationKey(d?.secondary_key, primary));
-}
-
-function dictationPrimaryKeyName(status: AppStatus, cfg: Record<string, any> | undefined): string {
-  const { portalKey } = builds(status);
-  if (portalKey !== null) return portalKey || S('dictation.key.portal.unset');
-  const d = cfg?.record?.dictation;
-  return dictationCap(normDictationKey(d?.key));
-}
-
-function dictationSecondaryKeyName(status: AppStatus, cfg: Record<string, any> | undefined): string | null {
-  const { portalKey } = builds(status);
-  if (portalKey !== null) return null;
-  const d = cfg?.record?.dictation;
-  const primary = normDictationKey(d?.key);
-  const secondary = normSecondaryDictationKey(d?.secondary_key, primary);
-  return secondary ? dictationCap(secondary) : null;
-}
 
 /** A capability's glyph (the sidebar's, Home's, the Welcome's). */
 /** the pane with a capability's own settings (catalog.ts PANES) */
@@ -680,10 +638,6 @@ function stateText(r: { result: string; of?: string; action?: string; name?: str
       return S('capture.keys.failed');
     case 'invalid':
       return S('win.keys.invalid', platform === 'win' ? 'Win' : 'Super');
-    case 'portal':
-      return S('win.keys.portal');
-    case 'pending':
-      return S('win.keys.pending');
     case 'manual':
       return S('win.keys.manual', r.hint_url ?? 'blurt://record');
     default:
@@ -691,34 +645,10 @@ function stateText(r: { result: string; of?: string; action?: string; name?: str
   }
 }
 
-/** Localized spoken separator between alternative keycaps (" or " in English, " 或" / " 或 " in Chinese). */
-export function altKeySep(next: string): string {
-  if (lang() === 'zh-Hans') {
-    const first = next.trimStart()[0];
-    return first && /[A-Za-z0-9]/.test(first) ? ' 或 ' : ' 或';
-  }
-  return ' or ';
-}
-
-/** A shortcut as keycaps, one quiet chip per key (the Mac's KeyCaps; Windows names: Alt, Shift, Win).
- *  Alternative single keys ("Right Ctrl / Fn") render with a subtle "/" separator visually and localized "or" / "或" for screen readers. */
-export function KeyCaps({ label, tone }: { label: string; tone?: 'pending' | 'refused' }) {
-  const alts = label.includes(' / ') ? label.split(' / ').map((s) => s.trim()).filter(Boolean) : [label];
-  return (
-    <span className={`st-caps ${tone ?? ''}`}>
-      {alts.map((alt, idx) => (
-        <Fragment key={idx}>
-          {idx > 0 && (
-            <>
-              <span className="st-cap-sep" aria-hidden="true">/</span>
-              <span className="sr-only">{altKeySep(alt)}</span>
-            </>
-          )}
-          {alt.split('+').map((k) => k.trim()).filter(Boolean).map((k, i) => <kbd key={i}>{k}</kbd>)}
-        </Fragment>
-      ))}
-    </span>
-  );
+/** A shortcut in Settings: its keys, the key itself in its action's colour (keyTone); two that each do ("Right Ctrl / Fn")
+ *  side by side; `state` while it is being set. */
+export function KeyCaps({ label, action, state }: { label: string; action?: string; state?: 'pending' | 'refused' }) {
+  return <Keys label={label} or={altKeySep} size={12} tone={keyTone(action ?? '')} className={state && `st-caps ${state}`} />;
 }
 
 function KeyField({ row, pending, refused, onSet, onAsk, onRecording }: {
@@ -733,6 +663,8 @@ function KeyField({ row, pending, refused, onSet, onAsk, onRecording }: {
 }) {
   const [rec, setRec] = useState(false);
   const [held, setHeld] = useState('');
+  // the new keys while GNOME asks about them
+  const [sent, setSent] = useState<string | null>(null);
   const off = row.spec === 'off';
   // while it records, Blurt's own global hotkeys stand down, or pressing a key another action holds would fire that
   // action instead of reaching this field (the Mac's HotkeySettings: `Hotkeys.shared.suspended`)
@@ -742,9 +674,9 @@ function KeyField({ row, pending, refused, onSet, onAsk, onRecording }: {
     void api.suspendShortcuts(true).catch(() => {});
     return () => void api.suspendShortcuts(false).catch(() => {});
   }, [rec]);
-  const mods = (e: React.KeyboardEvent) => [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Win'].filter(Boolean).join('+');
+  const mods = (e: React.KeyboardEvent) => [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && (onLinux() ? 'Super' : 'Win')].filter(Boolean).join('+');
   return (
-    <button className={`st-key ${rec ? 'rec' : ''} ${off && !rec ? 'off' : ''} ${pending ? 'pending' : ''} ${refused ? 'refused' : ''}`}
+    <button className={`st-key ${rec ? 'rec' : ''} ${off && !rec ? 'off' : ''} ${pending || sent ? 'pending' : ''} ${refused ? 'refused' : ''}`}
       aria-label={`${S(shortcutTitle(row.action))}: ${row.label || S('capture.keys.none')}`}
       data-testid={`hotkey-${row.action}`}
       onClick={() => setRec(true)} onBlur={() => setRec(false)}
@@ -762,20 +694,21 @@ function KeyField({ row, pending, refused, onSet, onAsk, onRecording }: {
         // modifiers only so far: show them as they're held
         if (!c) return setHeld(mods(e));
         setRec(false);
-        const r = await onSet(c);
-        if (r.result !== 'ok') onAsk(r, c);
+        if (onLinux()) setSent(comboLabel(c, 'gnome'));
+        const r = await onSet(c).finally(() => setSent(null));
+        if (r.result !== 'ok' && r.result !== 'declined') onAsk(r, c);
       }}>
       {rec ? (
         <>
           {held ? <KeyCaps label={held} /> : <span className="st-key-type">{S('capture.keys.type')}</span>}
-          <kbd className="st-key-esc">Esc</kbd>
+          <Keys label="Esc" />
         </>
       ) : refused ? (
-        <KeyCaps label={refused} tone="refused" />
-      ) : pending ? (
-        <KeyCaps label={pending} tone="pending" />
+        <KeyCaps label={refused} state="refused" />
+      ) : pending || sent ? (
+        <KeyCaps label={(pending || sent)!} action={row.action} state="pending" />
       ) : row.label ? (
-        <KeyCaps label={row.label} />
+        <KeyCaps label={row.label} action={row.action} />
       ) : (
         <span className="st-key-none">{S('capture.keys.none')}</span>
       )}
@@ -809,6 +742,7 @@ function ShortcutsPane({ s, status, reload, goDictation, off }: { s: Settings; s
     return () => removeEventListener('keydown', k, true);
   }, [ask]);
   const rows = new Map(s.hotkeys.map((r) => [r.action, r]));
+  const portal = s.wayland && s.hotkey_mode === 'portal';
   const set = async (a: string, c: string) => {
     const r = await api.setShortcut(a, c);
     await reload();
@@ -818,6 +752,12 @@ function ShortcutsPane({ s, status, reload, goDictation, off }: { s: Settings; s
   // the keys another action holds: swap them (the Mac's "Swap with …?"), or take them when this one had none
   const swap = async () => {
     if (!ask?.r.action) return;
+    if (portal) {
+      // one question for both
+      await api.swapShortcut(ask.action, ask.combo, ask.r.action).catch(() => {});
+      setAsk(null);
+      return void (await reload());
+    }
     const mine = rows.get(ask.action)?.spec ?? 'off';
     await api.setShortcut(ask.action, 'off');
     await api.setShortcut(ask.r.action, mine);
@@ -826,11 +766,18 @@ function ShortcutsPane({ s, status, reload, goDictation, off }: { s: Settings; s
     await reload();
   };
   const win = status.platform === 'win';
-  const { dictation, screenText } = builds(status);
-  const dictLabel = dictationKeyName(status, s.config);
+  const { dictation, screenText, portalKey } = builds(status);
+  const d = s.config.record?.dictation ?? {};
   return (
     <Page id="shortcuts" lead={<span>{S('capture.keys.field_help')}</span>}>
-      {s.wayland && s.hotkey_mode === 'portal' && <p className="st-lead">{S('win.keys.portal_note')}</p>}
+      {portal && <p className="st-lead">{S('win.keys.portal_note')}</p>}
+      {portal && s.hotkeys.some((r) => r.result === 'unbound') && (
+        <div className="st-notice warn" role="status" data-testid="shortcuts-unbound">
+          <Icon name="warning" size={16} />
+          <span className="grow">{t(unboundText(s.hotkeys))}</span>
+          <button className="primary" onClick={() => void api.askShortcuts().then(reload, () => {})}>{t('home.keys.add')}</button>
+        </div>
+      )}
       {SHORTCUT_SECTIONS.map((sec) => {
         // an off capability's keys aren't held, so they aren't listed (Open Blurt is nobody's: always there)
         const actions = sec.actions.filter((a) => rows.has(a) && (screenText || (a !== 'text' && a !== 'translate')) && !off.has(owner(a)!));
@@ -840,7 +787,7 @@ function ShortcutsPane({ s, status, reload, goDictation, off }: { s: Settings; s
           <Group key={sec.section} id={sec.section}>
             {sec.section === 'shortcuts.dictation' && (
               <Row id="shortcuts.dictation_key" detail={<TextLink ink onClick={goDictation}>{S('win.keys.dictation')}</TextLink>}>
-                <span className="st-key static"><KeyCaps label={dictLabel} /></span>
+                <span className="st-key static">{portalKey === '' ? <span className="st-key-none">{S('dictation.key.portal.unset')}</span> : <KeyCaps label={portalKey ?? dictKeyOf(d)} action="dictation_key" />}</span>
               </Row>
             )}
             {actions.map((a) => {

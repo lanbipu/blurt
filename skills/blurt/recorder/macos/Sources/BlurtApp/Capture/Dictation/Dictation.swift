@@ -900,12 +900,26 @@ final class Dictation {
     static var keyCapNames: [String] { keyCapNames(key, secondaryKey) }
     static func keyCapNames(_ primary: DictationTrigger.Key, _ secondary: DictationTrigger.Key?) -> [String] {
         guard let s = DictationTrigger.Key.normalizedSecondary(secondary, primary: primary) else {
-            return primary.combo.map(Keycaps.keys) ?? [keyCapName(primary)]
+            return primary.combo.map(Keycaps.keys) ?? [printed(primary)]
         }
-        return [keyCapName(primary), keyCapName(s)]
+        return [printed(primary), printed(s)]
     }
+    /// A key's name on a drawn cap: fn as it is printed on the keyboard.
+    private static func printed(_ k: DictationTrigger.Key) -> String { k == .fn ? "fn" : keyCapName(k) }
+    /// The key(s) inside a sentence ("Press fn", "Press ⌃ Space", "Press fn or Right Option").
+    static var keyPressing: String { keyCapsAlternate ? KeyCaps.Alternatives.spoken(keyCapNames) : keyCapNames.joined(separator: " ") }
     /// `keyCapNames` are two keys to choose from, not a combination's.
     static var keyCapsAlternate: Bool { secondaryKey != nil }
+    /// The key as one small cap (the island's ear): what is printed on it.
+    static var keyCap: String {
+        switch key {
+        case .fn: return "fn"
+        case .rightOption, .eitherOption: return "⌥"
+        case .rightCommand: return "⌘"
+        case .rightControl: return "⌃"
+        case .combo(let c): return Keycaps.keys(c).last ?? ""
+        }
+    }
     /// The key's short name, for the island's one line ("tap right Option to talk", "单按右 Option 开始说话").
     static var keyShort: String { keyShort(key, secondaryKey) }
     /// For the launch line: both keys where they fit on the island's one line, else the first.
@@ -993,6 +1007,7 @@ final class Dictation {
         if VoiceInput.shared.active { VoiceInput.shared.keyEvent(event) }
         // a recorder field listens for new keys: what is held for them is not the dictation key
         guard Dictation.enabled, listening || ShortcutField.active == nil else { return }
+        keyMoved(event)
         var event = event
         if case let .keyDown(code, t) = event {
             let cancels = Dictation.cancelKey.matches(code: code, flags: NSEvent.modifierFlags)
@@ -1059,6 +1074,25 @@ final class Dictation {
         scheduleHoldTick()
     }
 
+    /// The dictation key went down or up, whatever comes of it: the drawn key of the first run goes with it (userInfo
+    /// "down"), and the Shortcuts page washes its row.
+    static let keyDidMove = Notification.Name("dev.blurt.dictation-key-moved")
+    private var keyIsDown = false
+    private func keyMoved(_ e: DictationTrigger.Event) {
+        let down: Bool
+        switch e {
+        case let .flags(code, raw, _):
+            guard trigger.key.keyCodes.contains(code) else { return }
+            down = DictationTrigger.Key.isDown(code, raw)
+        case let .press(d, _): down = d
+        default: return
+        }
+        guard down != keyIsDown else { return }
+        keyIsDown = down
+        if down { HotkeySettings.shared.pressed(.dictationKey) }
+        NotificationCenter.default.post(name: Dictation.keyDidMove, object: nil, userInfo: ["down": down])
+    }
+
     /// A key (not Esc) or a click ended push-to-talk within its first second, before any of it was transcribed: the
     /// press was a shortcut (DictationTrigger.joinedEarly).
     private func joinedEarly(_ e: DictationTrigger.Event) -> Bool {
@@ -1107,7 +1141,7 @@ final class Dictation {
         if Dictation.contextOn { DictationField.wakeWebAccessibility(NSWorkspace.shared.frontmostApplication) }
         // no speech model (or no speech tools to run one): nothing to listen for (the start says so) — and nothing
         // to warm, nothing downloaded
-        guard !speechModelMissing, !speechToolsMissing else { return }
+        guard !speechModelMissing, !speechToolsMissing, !firstRunExplains else { return }
         readMachine()
         warm()
         guard Dictation.precapture, !listening, voice == nil, canListen(toast: false) else { return }
@@ -1309,6 +1343,8 @@ final class Dictation {
 
     /// Not while recording (it owns the mic) or while a voice note listens. (Without a speech model the key-down and the
     /// start already refused: `speechModelMissing`.)
+    private var firstRunExplains: Bool { MainActor.assumeIsolated { KeyboardModel.holdsDictation } }
+
     private func canListen(toast: Bool) -> Bool {
         if (NSApp.delegate as? App)?.rec != nil {
             if toast { island.toast(Loc.t("dictation.toast.recording_busy", table: "Dictation"), key: Dictation.toastKey) }
@@ -1510,6 +1546,13 @@ final class Dictation {
         guard !listening else {
             trigger.reset(active: false, keepTap: true)
             emit(["event": "dictation_start_refused", "phase": phase.rawValue])
+            return
+        }
+        // the first run's keyboard, before anything here can recognise speech: the key only moves
+        guard !firstRunExplains else {
+            trigger.reset(active: false, keepTap: true)
+            dropPrecapture()
+            emit(["event": "dictation_start_refused", "why": "first_run"])
             return
         }
         // no speech model: say so (with the way to get one) instead of listening to words that can't be recognised

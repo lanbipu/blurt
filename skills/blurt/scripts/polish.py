@@ -2356,8 +2356,14 @@ class Engine:
                 res = ask()
                 if not res.get("fell_back"):
                     return res
-                return {**res, "cloud_error": res.get("cloud_error") or res.get("reason")} if not local_fallback \
-                    else after_cloud(res, local())
+                if not local_fallback:
+                    return {**res, "cloud_error": res.get("cloud_error") or res.get("reason")}
+                try:
+                    return after_cloud(res, local())
+                except Fail as e:
+                    if e.code != "model_missing":
+                        raise
+                    return {**res, "cloud_error": res.get("cloud_error") or res.get("reason")}
             return hedged(ask, local, *cloud_patience(text))
         if variant == "terminal" and (res := self._terminal(text, model_id, timeout, terms, context)):
             return res
@@ -2557,7 +2563,16 @@ class Engine:
                 return self.structure(src, model_id, timeout, terms, context)
             if not local_fallback or not self._beside_cloud(cloud, model_id):
                 res = ask()
-                return res if not res.get("fell_back") or not local_fallback else after_cloud(res, local())
+                if not res.get("fell_back"):
+                    return res
+                if not local_fallback:
+                    return {**res, "cloud_error": res.get("cloud_error") or res.get("reason")}
+                try:
+                    return after_cloud(res, local())
+                except Fail as e:
+                    if e.code != "model_missing":
+                        raise
+                    return {**res, "cloud_error": res.get("cloud_error") or res.get("reason")}
             return hedged(ask, local, *cloud_patience(text))
         res = self._structure(text, model_id, timeout, terms, context)
         return res if res.get("list") else self.cased(res, context, vocab.load() if terms is None else vocab.normalize(terms))
@@ -3409,9 +3424,12 @@ def cmd_serve(a):
                                                            allowed, [t["term"] for t in terms], context_all(ctx) or None,
                                                            req.get("fallback"), bool(req.get("cloud")))}
                     elif cmd == "exit":         # the app is quitting (or someone wants the memory back now)
-                        resp = {"ok": True, "pid": os.getpid()}
-                        with state_lock:
-                            why = "asked"
+                        if req.get("reason") == "memory_pressure" and eng.model is None and not eng.preloading:
+                            resp = {"ok": True, "pid": os.getpid(), "ended": False}
+                        else:
+                            resp = {"ok": True, "pid": os.getpid(), "ended": True}
+                            with state_lock:
+                                why = "asked"
                     else:
                         resp = {"ok": False, "error": "unknown cmd", "code": "usage"}
                 except Fail as e:

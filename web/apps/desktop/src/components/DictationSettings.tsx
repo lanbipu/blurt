@@ -26,9 +26,8 @@ import { Menu, type MenuAt, type MenuEntry } from './Menu';
 import { CATEGORIES, choose, defaultStyle, STYLES, type StyleId } from '../appstyles';
 import { cancelKeyName, dictationKeyInline } from '../dictkey';
 import { AppStyles } from './AppStyles';
-import { CancelKeyRow, DictationKeyRow, SecondaryKeyRow } from './DictationKeys';
+import { CancelKeyRow, DictationKeyRow, PortalCancelRow, PortalKeyRow, SecondaryKeyRow } from './DictationKeys';
 import { SavedInfo } from './SavedInfo';
-import { KeyCaps } from './SettingsView';
 import { addSheetServices, CURATED, detectKey, dictatesOn, editStart, endpointOf, hostOf, isCustom, isRegional, listIn, offersDictation, onThisComputer, readsInCloud, RECOGNISER, regionAddress, sheetJobs, SPEECH_PRESETS, systemRegion,
   TEXT_PRESETS, textPreset, usesOf, withReading, type Endpoint, type Region, type TextJob, type TextPreset } from '../settings/cloudPresets';
 
@@ -101,7 +100,7 @@ export function useCloud() {
 
 // ------------------------------------------------------------------ Dictation
 
-export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalKey = null }: {
+export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalKey = null, escKey = null, escOffered = true }: {
   cfg: Record<string, any>;
   save: Save;
   goModels: () => void;
@@ -110,6 +109,9 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
   keyOf?: (action: string) => string;
   /** Linux without /dev/input: the one GNOME shortcut that dictates ("" before it is bound); null: right Ctrl / Fn / Alt */
   portalKey?: string | null;
+  /** …and the key that cancels there; null: GNOME has none for it */
+  escKey?: string | null;
+  escOffered?: boolean;
 }) {
   const d = cfg.record?.dictation ?? {};
   const pair = useAutoPair(cfg.lang);
@@ -130,9 +132,8 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
     keysChanged();
   };
   const portal = portalKey !== null;
-  // the key as a sentence names it ("the right Ctrl key", "the right Ctrl key or the Fn key", or GNOME's "Menu")
-  const keyInline = portal ? S('dictation.key.portal.inline', portalKey || S('dictation.key.portal.unset')) : dictationKeyInline(d);
-  const keyCap = portalKey || S('dictation.key.portal.unset');
+  // the key as a sentence names it ("the right Ctrl key", "the right Ctrl key or the Fn key", or GNOME's "Menu"); "": GNOME has none, and no line names it
+  const keyInline = portal ? portalKey && S('dictation.key.portal.inline', portalKey) : dictationKeyInline(d);
   const mode: string = ['auto', 'tap', 'hold'].includes(d.mode) ? d.mode : 'auto';
   const styles: Record<string, any> = d.styles ?? {};
   const style = d.polish === 'off' ? 'verbatim' : defaultStyle(styles);
@@ -170,11 +171,13 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
   const timeout: number = typeof d.polish_timeout_ms === 'number' ? Math.min(10, Math.max(1, Math.round(d.polish_timeout_ms / 500) / 2)) : 4;
   // the reformat key (record.hotkeys.reformat, Alt+Shift+L by default) as the row says it
   const hk = cfg.record?.hotkeys?.reformat;
-  const reformatKey = hk === 'off' ? '' : typeof hk === 'string' && hk ? hk.split('+').map((p: string) => ({ opt: 'Alt', alt: 'Alt', shift: 'Shift', ctrl: 'Ctrl', cmd: 'Ctrl' })[p.toLowerCase()] ?? p.toUpperCase()).join('+') : 'Alt+Shift+L';
+  const reformatKey = portal ? keyOf?.('reformat') ?? '' : hk === 'off' ? '' : typeof hk === 'string' && hk ? hk.split('+').map((p: string) => ({ opt: 'Alt', alt: 'Alt', shift: 'Shift', ctrl: 'Ctrl', cmd: 'Ctrl' })[p.toLowerCase()] ?? p.toUpperCase()).join('+') : 'Alt+Shift+L';
   const setTimeoutS = (x: number) => set({ polish_timeout_ms: x === 4 ? undefined : Math.round(x * 1000) });
   const on = d.enabled !== false;
   // Start and stop's ⓘ (the Mac's dictation.mode.help): the key that cancels, and the voice note's key for keeping speech
-  const modeHelp = S('dictation.mode.help', cancelKeyName(d), keyOf?.('voice') || S('dictation.settings.voice_note_off'));
+  const voiceKey = keyOf?.('voice') || S('dictation.settings.voice_note_off');
+  const cancels = portal ? escKey : cancelKeyName(d);
+  const modeHelp = cancels ? S('dictation.mode.help', cancels, voiceKey) : S('dictation.mode.help.no_cancel', voiceKey);
   const doubleTap = d.double_tap_send !== false;
   return (
     <Page id="dictation">
@@ -191,23 +194,21 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
         {(
           <div className={`st-set ${on ? '' : 'off'}`} inert={!on}>
             {portal ? (
-              // GNOME owns the key (the GlobalShortcuts portal): shown, changed in GNOME's own settings
-              <Row id="dictation.key" detail={S('dictation.key.portal.detail')}>
-                <span className="st-key static"><KeyCaps label={keyCap} /></span>
-              </Row>
+              // GNOME owns the key (the GlobalShortcuts portal) and is asked for another
+              <PortalKeyRow value={portalKey} />
             ) : (
               <>
                 <DictationKeyRow d={d} onPick={(v) => void setKeys({ key: v, secondary_key: normSecondaryDictationKey(d.secondary_key, normDictationKey(v)) ?? undefined })} reload={keysRecorded} />
                 <SecondaryKeyRow d={d} onPick={(v) => void setKeys({ secondary_key: v })} />
               </>
             )}
-            <Row id="dictation.mode" detail={S(`dictation.mode.${mode}.detail`, keyInline)} help={modeHelp}>
+            <Row id="dictation.mode" detail={keyInline ? S(`dictation.mode.${mode}.detail`, keyInline) : null} help={modeHelp}>
               <Popup label={S('dictation.settings.mode')} value={mode} choices={(['auto', 'tap', 'hold'] as const).map((m) => [m, S(`dictation.mode.${m}`)] as [string, string])}
                 onChange={(v) => set({ mode: v })} />
             </Row>
-            {!portal && <CancelKeyRow d={d} onPick={(v) => set({ cancel_key: v })} reload={() => save({})} />}
+            {portal ? escOffered && <PortalCancelRow esc={escKey} bound={!!portalKey} /> : <CancelKeyRow d={d} onPick={(v) => set({ cancel_key: v })} reload={() => save({})} />}
             {/* a Toggle with the Mac's ⓘ (tap to check, double-tap to send) */}
-            <Row id="dictation.double_tap" detail={S('dictation.settings.double_tap.key', keyInline)} help={S('dictation.settings.double_tap.help')}>
+            <Row id="dictation.double_tap" detail={keyInline ? S('dictation.settings.double_tap.key', keyInline) : S('dictation.settings.double_tap.detail')} help={S('dictation.settings.double_tap.help')}>
               <Switch on={doubleTap} label={S('dictation.settings.double_tap')} set={(v) => set({ double_tap_send: v ? undefined : false })} />
             </Row>
             {!portal && <Row id="dictation.modifier_tap" detail={rightCtrl ? S('dictation.settings.modifier_tap.left_ctrl') : undefined}>
@@ -269,7 +270,9 @@ export function DictationPane({ cfg, save, goModels, goTranslate, keyOf, portalK
                   choices={[...new Set([1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 8, 10, timeout])].sort((a, b) => a - b).map((x) => [x, S('dictation.polish.seconds', String(x))] as [number, string])}
                   onChange={(v) => setTimeoutS(v)} />
               </Row>
-              <p className="st-inset-foot">{reformatKey ? S('dictation.style.keys', reformatKey) : S('dictation.style.keys.no_hotkey')}</p>
+              {/* (GNOME's shortcuts hear no Shift by itself) */}
+              {portal ? reformatKey && <p className="st-inset-foot">{S('dictation.style.keys.only_hotkey', reformatKey)}</p>
+                : <p className="st-inset-foot">{reformatKey ? S('dictation.style.keys', reformatKey) : S('dictation.style.keys.no_hotkey')}</p>}
             </div>
           )}
           <Toggle id="dictation.drop_final_punct" on={d.drop_final_punct !== false}

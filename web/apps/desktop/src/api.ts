@@ -231,6 +231,10 @@ export interface AppStatus {
   dictation_key?: string | null;
   /** hook (Windows) · evdev (Linux, the input group) · portal (Linux, one GNOME shortcut) */
   dictation_keys?: 'hook' | 'evdev' | 'portal';
+  /** the key that cancels a dictation and the countdown ("Esc"); null: the desktop has none for it (GNOME, not added) */
+  esc?: string | null;
+  /** …or GNOME can be asked for it (not where the package has no desktop file for that: the rpm, the AppImage) */
+  esc_offered?: boolean;
 }
 
 /** What Settings shows for this build: older backends had no `features`, and only Windows had dictation then. */
@@ -286,7 +290,8 @@ export interface HotkeyRow {
   default: string;
   active: boolean;
   /** disabled: its capability is off (the key stays set, but isn't held) */
-  result: 'ok' | 'off' | 'duplicate' | 'system' | 'common' | 'taken' | 'idle' | 'unsupported' | 'invalid' | 'portal' | 'pending' | 'manual' | 'disabled';
+  /** portal: GNOME has it, with the keys in `label`; unbound: GNOME hasn't been told, or the user said no */
+  result: 'ok' | 'off' | 'duplicate' | 'system' | 'common' | 'taken' | 'idle' | 'unsupported' | 'invalid' | 'portal' | 'unbound' | 'pending' | 'manual' | 'disabled';
   of?: string;
   name?: string;
   hint_url?: string;
@@ -294,8 +299,12 @@ export interface HotkeyRow {
 
 export interface HotkeyResult {
   /** common: every app uses these keys (dictation's own keys only; `name`: capture.keys.std.<name>) */
-  result: 'ok' | 'duplicate' | 'system' | 'common' | 'taken' | 'invalid';
+  /** declined: the user said Cancel in GNOME's question, the old keys still work */
+  result: 'ok' | 'duplicate' | 'system' | 'common' | 'taken' | 'invalid' | 'declined';
+  /** duplicate: who has these keys, and the two can be swapped */
   action?: string;
+  /** …or can't (this one has a key only GNOME can give, such as Menu) */
+  of?: string;
   name?: string;
   spec?: string;
   label?: string;
@@ -340,6 +349,8 @@ export interface ModelDownload {
   state: 'running' | 'done' | 'failed';
   done_mb: number;
   total_mb: number;
+  /** it is all here, and this much of it is unpacked (per cent) */
+  installing?: number;
   /** why it failed ("disk_full:<need MB>:<free MB>" when the disk filled up) */
   message?: string | null;
 }
@@ -365,7 +376,17 @@ export interface Onboarding {
   uv_state: 'running' | 'done' | 'failed' | null;
   /** setup.rs is still to start the first model download */
   first_download_pending: boolean;
-  dictation: { available: boolean; key: string; secondary_key?: string | null; mode: 'auto' | 'tap' | 'hold' | string; enabled: boolean };
+  dictation: {
+    available: boolean;
+    key: string;
+    /** a second key that starts it too (a choice's id) */
+    secondary_key?: string | null;
+    mode: 'auto' | 'tap' | 'hold' | string;
+    enabled: boolean;
+    /** Linux: "portal": GNOME's shortcut is the key, named `label` once it is bound (as app_status's dictation_keys / dictation_key) */
+    source?: string;
+    label?: string | null;
+  };
   /** the capabilities turned off (the first step's switches) */
   off?: string[];
 }
@@ -528,6 +549,10 @@ export const api = {
   setSettings: (patch: Record<string, unknown>) => invoke<Record<string, any>>('settings_set', { patch }),
   setShortcut: (action: string, combo: string) => invoke<HotkeyResult>('shortcut_set', { action, combo }),
   /** a shortcut field records keys: Blurt's own hotkeys stand down meanwhile (the Mac's HotkeySettings) */
+  /** Two shortcuts' keys exchanged in one question (GNOME). */
+  swapShortcut: (action: string, combo: string, other: string) => invoke<HotkeyResult>('shortcut_swap', { action, combo, other }),
+  /** GNOME's question about the shortcuts that aren't added, or about Esc alone. */
+  askShortcuts: (what?: 'esc') => invoke<boolean>('shortcuts_ask', { what: what ?? null }),
   suspendShortcuts: (on: boolean) => invoke<void>('shortcuts_suspend', { on }),
   /** the main window as the setup assistant (its size, not resizable) while the Welcome shows */
   welcomeWindow: (on: boolean) => invoke<void>('welcome_window', { on }),
@@ -595,6 +620,10 @@ export const api = {
   onboardingStep: (step: number) => invoke<void>('onboarding_step', { step }),
   onboardingFinish: (login: boolean | null) => invoke<LoginItem>('onboarding_finish', { login }),
   onboardingRetrySetup: () => invoke<boolean>('onboarding_retry_setup'),
+  /** what the first run shows: the keyboard ("keys"; "keys_say": its dictation key only moves), the key's check, neither */
+  onboardingPage: (page: 'keys' | 'keys_say' | 'check' | null) => invoke<void>('onboarding_page', { page }),
+  /** the drawn dictation key pressed / let go with the mouse */
+  onboardingDictationKey: (down: boolean) => invoke<void>('onboarding_dictation_key', { down }),
   mic: () => invoke<MicState>('onboarding_mic'),
   micSettings: () => invoke<void>('onboarding_mic_settings'),
   loginItem: () => invoke<LoginItem>('login_item_get'),
@@ -604,6 +633,8 @@ export const api = {
   captureStart: () => invoke<string>('capture_start', { opts: { pick: true } }),
   captureControl: (cmd: string) => invoke<void>('capture_control', { cmd }),
   voice: () => invoke<void>('voice_start'),
+  /** what a shortcut does, from a click on its drawn key (Home): snap | voice | text | translate | record */
+  pressShortcut: (action: string) => invoke<void>('shortcut_press', { action }),
   // the main window's writes (docs/design/windows-parity/main-window.md)
   undoState: (uids: string[], to: State) => invoke('items_undo_state', { uids, to }),
   addItem: (project: string, item: Record<string, unknown>) => invoke<{ uid?: string; item?: { uid?: string } } | null>('items_add', { project, item }),
@@ -745,7 +776,7 @@ export const api = {
   /** the Cards page: the cards at the top of the screen now, and those used in other apps in the last 7 days */
   cardsList: () => invoke<{ current: CardInfo[]; history: CardInfo[] }>('cards_list'),
   /** what the Cards panel does to one card, done from the main window */
-  cardAction: (action: 'copy' | 'copy_text' | 'remove' | 'restore' | 'reveal' | 'putback', session: string, n: number) =>
+  cardAction: (action: 'copy' | 'copy_text' | 'remove' | 'restore' | 'reveal' | 'putback' | 'hear', session: string, n: number) =>
     invoke<void>('card_action', { action, session, n }),
 };
 
@@ -763,6 +794,8 @@ export interface CardInfo {
   ref?: string;
   textCard?: boolean;
   missing?: boolean;
+  /** a spoken note without words: being heard now, couldn't be, or there are none in it; absent: it has them */
+  words?: 'waiting' | 'failed' | 'none' | null;
   wall?: number | null;
   taken?: number | null;
 }

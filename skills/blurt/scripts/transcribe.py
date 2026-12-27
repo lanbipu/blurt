@@ -1225,7 +1225,21 @@ def _modelscope(repo: str, total_mb: float, *, dest: Path | None = None,
     return dest
 
 
+class _Told:
+    """A file being unpacked: says how far it is as it is read (one model in it is 600 MB: between files is too seldom)."""
+
+    def __init__(self, raw, size: int, every: float = 0.5):
+        self.raw, self.size, self.every, self.said = raw, max(size, 1), every, 0.0
+
+    def read(self, n: int = -1) -> bytes:
+        if time.time() - self.said >= self.every:
+            print(f"  unpacking {int(100 * self.raw.tell() / self.size)}%", file=sys.stderr, flush=True)
+            self.said = time.time()
+        return self.raw.read(n)
+
+
 def _install_archive(m: dict) -> None:
+    import bz2
     import tarfile
     inst = m["install"]
     dest = MODELS_DIR / inst["dir"]
@@ -1236,9 +1250,12 @@ def _install_archive(m: dict) -> None:
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
     keep = inst.get("keep") or []
-    with tarfile.open(tmp, "r:bz2") as tar:
-        members = []
-        for mem in tar.getmembers():
+    # one pass over the archive, saying how far it is: a 799 MB one takes over a minute, twice that when it is listed first
+    print(f"unpacking {m['id']}", file=sys.stderr, flush=True)
+    how = {"filter": "data"} if sys.version_info >= (3, 12) else {}
+    with open(tmp, "rb") as raw, bz2.BZ2File(_Told(raw, tmp.stat().st_size)) as data, \
+            tarfile.open(fileobj=data, mode="r|") as tar:
+        for mem in tar:
             parts = Path(mem.name).parts
             rel = "/".join(parts[1:])  # drop the archive's top folder
             if not rel or ".." in parts or mem.name.startswith("/") or not (mem.isfile() or mem.isdir()):
@@ -1246,9 +1263,7 @@ def _install_archive(m: dict) -> None:
             if keep and not any(rel == k or (k.endswith("/") and rel.startswith(k)) for k in keep):
                 continue
             mem.name = rel
-            members.append(mem)
-        print(f"unpacking {m['id']}", file=sys.stderr, flush=True)
-        tar.extractall(staging, members=members, **({"filter": "data"} if sys.version_info >= (3, 12) else {}))
+            tar.extract(mem, staging, **how)
     shutil.rmtree(dest, ignore_errors=True)
     os.replace(staging, dest)
     tmp.unlink(missing_ok=True)
@@ -3654,7 +3669,10 @@ class Voiceprint:
     def profile(cls) -> dict:
         """The profile when it was made with this model ({} without one; `stale` when another model made it: its
         embeddings can't be compared with this one's)."""
-        p = load_json(cls.PROFILE, None)
+        try:
+            p = load_json(cls.PROFILE, None)
+        except ValueError:          # a damaged file: as if never enrolled. One that can't be read just now stays an error:
+            return {}               # taken as empty, enroll() would write over the takes in it
         if not isinstance(p, dict) or not isinstance(p.get("embeddings"), list) or not p["embeddings"]:
             return {}
         if p.get("model") != VP_FILE:
@@ -4383,7 +4401,8 @@ def cmd_serve(a):
             if streams_open():
                 last = now          # a take is streaming: never idle
             keep = room_idle(idle, tier, a.parent, memory_level()) if now - eng.last > idle else idle
-            why = serve_exit_reason(eng.backend is not None, now - eng.last, now - last, uses, tier, keep,
+            local_loaded = eng.backend is not None and eng.name in LOCAL and eng.name != "apple"
+            why = serve_exit_reason(local_loaded, now - eng.last, now - last, uses, tier, keep,
                                     a.exit_after, a.parent)
             if why:
                 break
@@ -4458,8 +4477,12 @@ def cmd_serve(a):
                         eng.last = time.time()
                         resp = {"ok": True, "model": eng.model_id, "woke_ms": woke}
                     elif req.get("cmd") == "exit":       # the app is quitting (or someone wants the memory back now)
-                        resp = {"ok": True, "pid": os.getpid()}
-                        why = "asked"
+                        has_local = eng.backend is not None and eng.name in LOCAL and eng.name != "apple"
+                        if req.get("reason") == "memory_pressure" and not has_local:
+                            resp = {"ok": True, "pid": os.getpid(), "ended": False}
+                        else:
+                            resp = {"ok": True, "pid": os.getpid(), "ended": True}
+                            why = "asked"
                     else:
                         resp = {"ok": False, "error": "unknown cmd", "code": "usage"}
                 except Fail as e:
