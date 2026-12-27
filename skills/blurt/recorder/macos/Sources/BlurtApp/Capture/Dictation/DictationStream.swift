@@ -1042,7 +1042,8 @@ final class DictationStream {
         let skipLight = lock.locked { lightInStructure }
         if skipLight { lock.locked { lightSkipped = true } }
         let r = skipLight ? nil : Dictation.polish(input, timeout: opt.polishTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab,
-                                                   context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud, takeID: id)
+                                                   context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud, takeID: id,
+                                                   whole: p.last && p.index == 0)
         p.polishSpan = (t0, CACurrentMediaTime())
         p.loadMS += r?["load_ms"] as? Int ?? 0
         p.polish = r
@@ -1306,7 +1307,8 @@ final class DictationStream {
         let auto = onlyForLists && opt.cloud != nil
         let s = Dictation.structure(text, timeout: opt.structureTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab, cloud: opt.cloud,
                                     light: light, context: (light || auto) && !ctx.isEmpty ? ctx : nil,
-                                    variant: light || auto ? opt.variant : nil, layout: auto ? "auto" : nil, takeID: id)
+                                    variant: light || auto ? opt.variant : nil, layout: auto ? "auto" : nil, takeID: id,
+                                    whole: head.isEmpty && opt.variant != "terminal")
         if let ce = s?["cloud_error"] as? String, !ce.isEmpty, r.polishCloudError == nil {
             r.polishCloudError = ce
         }
@@ -1434,7 +1436,7 @@ final class DictationStream {
                 takeSecond = DictationStitch.joinPieces(tail.map { secondOf($0, until: until) ?? "" }, pauses: tailGaps)
                 lock.locked { lightSkipped = true }
             } else {
-                polishTake(tailRaw, into: last, units: tail, gaps: tailGaps)
+                polishTake(tailRaw, into: last, units: tail, gaps: tailGaps, whole: head.next == 0)
             }
         }
         // polish's windows, then the clause still carried (the dictation ended in it: its ending stays); or the one
@@ -1498,7 +1500,7 @@ final class DictationStream {
 
     /// The whole take's transcript polished once at key-up (`polishAtKeyUp`), with every unit's second transcript
     /// joined as "Also heard": what it gives is the last unit's text (the history's `polish_in` / `text` show it there).
-    private func polishTake(_ raw: String, into last: Piece, units us: [Piece], gaps: [Double?]) {
+    private func polishTake(_ raw: String, into last: Piece, units us: [Piece], gaps: [Double?], whole: Bool) {
         var ctx = lock.locked { context }?.payload ?? [:]
         if opt.cloud != nil, !opt.recent.isEmpty { ctx["recent"] = opt.recent }
         let until = DispatchTime.now() + DictationStream.secondWait
@@ -1508,7 +1510,7 @@ final class DictationStream {
         last.polishInput = raw
         let t0 = CACurrentMediaTime()
         let r = Dictation.polish(raw, timeout: opt.polishTimeout, loadBudget: opt.loadBudget, vocab: opt.vocab,
-                                 context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud, takeID: id)
+                                 context: ctx.isEmpty ? nil : ctx, variant: opt.variant, cloud: opt.cloud, takeID: id, whole: whole)
         last.polishSpan = (t0, CACurrentMediaTime())
         last.loadMS += r?["load_ms"] as? Int ?? 0
         last.polish = r
@@ -1640,7 +1642,7 @@ final class DictationStream {
         }
         let pol = opt.polish && !raw.isEmpty && !skip ? Dictation.polish(raw, timeout: opt.polishTimeout, loadBudget: opt.loadBudget,
                                                                         vocab: opt.vocab, context: wctx, variant: opt.variant,
-                                                                        cloud: opt.cloud, takeID: id) : nil
+                                                                        cloud: opt.cloud, takeID: id, whole: true) : nil
         let t2 = CACurrentMediaTime()
         let text = (pol?["text"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? raw
         var timing = ["asr_ms": Int((t1 - t0) * 1000), "polish_ms": Int((t2 - t1) * 1000), "segments": n,

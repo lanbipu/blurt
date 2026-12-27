@@ -45,6 +45,49 @@ public enum DictationStitch {
     public static let polishMinUnits = 3
     public static func nothingToPolish(_ text: String) -> Bool { units(text).count < polishMinUnits }
 
+    /// A whole take of three or four Chinese characters (「全部修复」) is typed as heard too: with a service polishing, that
+    /// was 0.44 s of the 0.64 s such a take waited, for one changed word in 30 takes (user report 2026-12-27). What polish does
+    /// change in a take this short is asked for as before: a Latin word (克劳德 Code), a number (一二三 → 123; 一 alone is
+    /// mostly 一下 / 一遍), a hesitation, a stutter (我我要去, 这个这个), a mark inside it, and what may be one of the user's
+    /// Words misheard: listed as such (`misheard`), or sounding like one (`words`: 诺娃星云 for 诺瓦星云, 克劳德 for Claude).
+    public static let plainMaxUnits = 4
+    private static let numberCharacters = Set("〇零二三四五六七八九十百千万亿幺半钟")
+    private static let hesitations = Set("嗯呃啊哦噢唔诶欸额")       // polish.py _PAUSES
+    public static func plainShort(_ text: String, misheard: [String] = [], words: [String] = []) -> Bool {
+        var t = Substring(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        while let c = t.last, "。．.！!？?，,、…".contains(c) { t.removeLast() }
+        guard (polishMinUnits...plainMaxUnits).contains(t.count) else { return false }
+        for c in t {
+            guard let s = c.unicodeScalars.first, (0x4E00...0x9FFF).contains(s.value) || c == "〇" else { return false }
+            if numberCharacters.contains(c) || hesitations.contains(c) { return false }
+        }
+        let cs = Array(t)
+        if zip(cs, cs.dropFirst()).contains(where: ==) || (cs.count == 4 && cs[0] == cs[2] && cs[1] == cs[3]) { return false }
+        if misheard.contains(where: { !$0.isEmpty && t.contains($0) }) { return false }
+        return !words.contains { soundsLike($0, in: cs) }
+    }
+
+    /// Whether some of `cs` (two characters or more) sounds like `word` without being it. A Chinese word: the same syllables. A
+    /// Latin one of four letters or more: as a fix would be told (DictationLearn.similarity), or the same consonants with x as s
+    /// (迪普西克 for DeepSeek). Loose (没读 for mode): one match too many only means the usual polish.
+    private static func soundsLike(_ word: String, in cs: [Character]) -> Bool {
+        guard !String(cs).contains(word) else { return false }
+        let chinese = word.unicodeScalars.allSatisfy(isCJK)
+        guard chinese ? (2...cs.count).contains(word.count) : word.count >= 4 && !word.unicodeScalars.contains(where: isCJK) else { return false }
+        let consonants = { (s: String) in
+            DictationLearn.skeleton(s.replacingOccurrences(of: "c", with: "k").replacingOccurrences(of: "x", with: "s"))
+        }
+        let want = chinese ? DictationLearn.pinyin(word) : consonants(DictationLearn.key(word))
+        for n in chinese ? word.count...word.count : 2...cs.count {
+            for i in 0...(cs.count - n) {
+                let span = String(cs[i..<(i + n)])
+                let said = DictationLearn.pinyin(span)
+                if chinese ? said == want : DictationLearn.similarity(span, word) != nil || (want.count >= 3 && consonants(said) == want) { return true }
+            }
+        }
+        return false
+    }
+
     /// Language-balanced content length: each CJK character counts as 1, each non-CJK unit (Latin word or digit) as 2.
     public static func contentUnits(_ text: String) -> Int {
         let us = units(text)

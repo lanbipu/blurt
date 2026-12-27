@@ -1464,7 +1464,16 @@ polish 3 s a window, structuring 10 s.
      more for it (`DictationHurry.standbyPolish`), else they are typed as before.
    The stuck request, the refusal and the limits are checked with stand-in services (`test_polish_cloud.py`, `DictationHurryTests`);
    the polished standby has not been heard in the app.
-8. **Every take says what it found** (`machine` in the history: free memory, pressure, swap, load, heat, idle seconds,
+8. **A few plain characters are typed as heard** (2026-12-27, `DictationStitch.plainShort`; user report: two to four characters felt
+   slower than a sentence). They weren't at the median (same Mac, since 12-12: 0.64 s for 1–4 words, 1.02 s for 31–60), but nothing
+   of so short a take is done while it is said, and polish was 0.44 s of it, for one changed word in 30 takes. A whole take of
+   three or four Chinese characters now skips polish, as two always did (`nothingToPolish`), and its history says `short`. Still
+   polished, because polish did change these: a Latin word in it (克劳德 Code, Cloud Code Desktop), a number (一二三 → 123), a
+   hesitation, a stutter (我我要去), a mark inside it, a word that Words lists as misheard or anything that sounds like a word in it
+   (诺娃星云 for 诺瓦星云, 克劳德 for Claude); and any take in a terminal. Lost: any other misheard character polish might have put right. The Mac app only; the scripts' own limit stays at two.
+   Left as it is: the first short take after a pause can still wait for the speech model to wake (2 above; a 1 s take after 14 idle
+   minutes: 1.1 s of recognition for the usual 0.15). A longer take hides that while it is said.
+9. **Every take says what it found** (`machine` in the history: free memory, pressure, swap, load, heat, idle seconds,
    whether the servers were up). The eight slowest takes of 11-23 / 11-24 (up to 23 s) had warm models and nothing on
    record to explain them.
 

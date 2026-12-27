@@ -2088,14 +2088,21 @@ final class Dictation {
         return r["speaker"] as? [String: Any]
     }
 
+    /// A whole take (`whole` below: not a window or a part of a longer one) of a few plain Chinese characters.
+    private static func typedAsHeard(_ text: String, vocab: [[String: Any]]) -> Bool {
+        DictationStitch.plainShort(text, misheard: vocab.flatMap { $0["sounds_like"] as? [String] ?? [] },
+                                   words: vocab.compactMap { $0["term"] as? String })
+    }
+
     /// The warm polish server. A model still coming up (the server starting, the weights loading) gets `loadBudget`
     /// — that time never counts against `timeout`, which the server applies to the generation alone once the model is
     /// loaded. nil = no polish (raw text, not a fall-back). Blocking: off the main thread.
     static func polish(_ raw: String, timeout: Double, loadBudget: Double, vocab: [[String: Any]], context: [String: Any]?,
-                       variant: String? = nil, cloud: [String: Any]? = nil, localFallback: Bool = true, takeID: String? = nil) -> [String: Any]? {
+                       variant: String? = nil, cloud: [String: Any]? = nil, localFallback: Bool = true, takeID: String? = nil,
+                       whole: Bool = false) -> [String: Any]? {
         // nothing to tidy: polish.py would answer "short" without its model — no wait for a server or a load
         // (a terminal's "Git status." is a command to write properly: polish.py looks at it however short)
-        if variant != "terminal", DictationStitch.nothingToPolish(raw) {
+        if variant != "terminal", DictationStitch.nothingToPolish(raw) || (whole && typedAsHeard(raw, vocab: vocab)) {
             var r: [String: Any] = ["ok": true, "raw": raw, "text": raw, "fell_back": false, "reason": "short", "ms": 0, "load_ms": 0]
             // …but one that continues the field's sentence ("I think ▮" + "Fine.") asks a model already loaded whether
             // its capital is only a sentence start's (polish.py `case`: answered at once, never a load)
@@ -2151,8 +2158,9 @@ final class Dictation {
     /// was enumerated laid out — or nil (no server: Light's text is typed). Blocking: off the main thread.
     static func structure(_ text: String, timeout: Double, loadBudget: Double, vocab: [[String: Any]],
                           cloud: [String: Any]? = nil, localFallback: Bool = true, light: Bool = false,
-                          context: [String: Any]? = nil, variant: String? = nil, layout: String? = nil, takeID: String? = nil) -> [String: Any]? {
-        if DictationStitch.nothingToPolish(text) {
+                          context: [String: Any]? = nil, variant: String? = nil, layout: String? = nil, takeID: String? = nil,
+                          whole: Bool = false) -> [String: Any]? {
+        if DictationStitch.nothingToPolish(text) || (whole && typedAsHeard(text, vocab: vocab)) {
             return ["ok": true, "raw": text, "text": text, "fell_back": false, "reason": "short", "list": false, "ms": 0]
         }
         let t0 = Date()

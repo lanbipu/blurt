@@ -11,6 +11,32 @@ final class DictationStitchTests: XCTestCase {
         for s in ["好的呀", "OK sure thing", "sounds good to me", "123"] { XCTAssertFalse(DictationStitch.nothingToPolish(s), s) }
     }
 
+    /// A whole take of three or four Chinese characters is typed as heard; what polish did change in takes this short
+    /// (a Latin word, a number, a hesitation, a mark inside, a word Words lists as misheard) still goes to it.
+    func testAFewPlainCharactersAreTypedAsHeard() {
+        for s in ["全部修复。", "可以的。", "再试一下", "什么意思？", " 打不开。", "这个有吗？", "两个都要"] {
+            XCTAssertTrue(DictationStitch.plainShort(s), s)
+        }
+        for s in ["好的。", "先不改了吧。", "Review一遍。", "克劳德 Code。", "A P P", "Commit and push.", "一二三。", "三百五十", "两点半",
+                  "12点", "呃可以的", "嗯，好的。", "两个都。要。", "いいよ", ""] {
+            XCTAssertFalse(DictationStitch.plainShort(s), s)
+        }
+        XCTAssertFalse(DictationStitch.plainShort("虎迪尼。", misheard: ["虎迪尼"]))
+        XCTAssertFalse(DictationStitch.plainShort("开虎迪尼", misheard: ["", "虎迪尼"]))
+        XCTAssertTrue(DictationStitch.plainShort("全部修复", misheard: ["", "虎迪尼"]))
+        for s in ["额可以的", "噢可以的", "我我要去", "这个这个"] { XCTAssertFalse(DictationStitch.plainShort(s), s) }
+        // a name in Words heard a new way
+        let words = ["诺瓦星云", "洲明", "Claude", "DeepSeek", "Claude Code", "UE", "MCP", "skill", "mode", "issue", "Notion", "session", "prompt",
+                     "Codex", "Cursor", "Gemini", "Kimi", "Qwen", "Surge", "Blender", "Unreal", "Chrome", "Moke", "Doop", "Mosys", "Razer"]
+        for s in ["诺娃星云。", "找周明吧", "克劳德。", "迪普西克。"] {
+            XCTAssertFalse(DictationStitch.plainShort(s, words: words), s)
+        }
+        for s in ["全部修复。", "可以的。", "再试一下", "什么意思？", "打不开。", "这个有吗？", "诺瓦星云。", "报告进度", "登录好了", "开始渲染",
+                  "确认一下", "朋友转账", "打开这个", "资源占用", "改好了"] {
+            XCTAssertTrue(DictationStitch.plainShort(s, words: words), s)
+        }
+    }
+
     /// The ≡ chip's length gate: the same three points in English and Chinese both qualify (v0.9 dogfood: the 22-word
     /// English list never got the chip); a short sentence doesn't.
     func testAListIsWorthSuggestingInEitherLanguage() {
