@@ -500,7 +500,7 @@ fn retry(app: &AppHandle, id: &str) -> R<Value> {
         .pointer("/record/dictation/drop_final_punct")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let drop = super::engine::drops_final_punct(&p.text, drop_on, false);
+    let drop = super::engine::drops_final_punct(&p.text, drop_on, "");
     let (text, style_variant) = super::style::apply_variant(&p.text, super::apps::category(app_exe), super::apps::is_terminal(app_exe), p.list, drop);
     let mut heard = json!({
         "raw": raw, "text": text, "polished": p.polished, "model": p.model, "fell_back": p.fell_back,

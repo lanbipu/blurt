@@ -3872,19 +3872,20 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
     };
     // fitted into the field at the cursor (fit.rs: the words that repeat the field go, punctuation and spacing follow
     // the sentence); a field that can't be read gets the text as it is — nothing in the field is ever changed.
-    // When non-whitespace text continues on the same line after the cursor, keep final punctuation for `fit_at_cursor`.
+    // When non-whitespace text continues on the same line after the cursor, more than a few characters keep their final
+    // punctuation for `fit_at_cursor` (`fit::keeps_final_punct`).
     let field = focus.as_ref().and_then(|f| f.field.as_ref()).filter(|f| f.cursor_known);
     let cursor_ctx = match (field, cfg().get("context").and_then(Value::as_bool) != Some(false), decision) {
         (Some(f), true, Decision::Paste { .. }) => Some(Context::around(&f.text, f.sel_start, f.sel_len)),
         _ => None,
     };
-    let keep_final_punct = cursor_ctx.as_ref().is_some_and(|c| super::fit::has_text_after_cursor(&c.after));
+    let after_cursor = cursor_ctx.as_ref().map(|c| c.after.clone()).unwrap_or_default();
     // a terminal's text is one line, an editor keeps its line breaks, a chat has no blank lines; a short dictation's final
     // mark goes
     let into_exe = now.as_ref().map(|f| f.exe.as_str()).or(exe.as_deref());
     let drop_on = cfg().get("drop_final_punct").and_then(Value::as_bool).unwrap_or(true);
     let (styled_text, style_variant) =
-        super::style::apply_variant(&p.text, apps::category(into_exe), terminal, p.list, drops_final_punct(&p.text, drop_on, keep_final_punct));
+        super::style::apply_variant(&p.text, apps::category(into_exe), terminal, p.list, drops_final_punct(&p.text, drop_on, &after_cursor));
     let mut text = styled_text.clone();
     let mut fitted: Vec<&'static str> = vec![];
     if let Some(c) = cursor_ctx {
@@ -4063,7 +4064,7 @@ fn deliver(app: &AppHandle, d: Done) -> Delivered {
     if result == "pasted" && !ours && line_ != DeliveredLine::NoField {
         if let Some(pid) = now.as_ref().map(|x| x.pid) {
             // a field that can't be read: reformat-last copies its versions instead of replacing
-            set_last_paste(app, &d, &p, &styled_text, &text, pid, now.as_ref().map(|x| x.exe.clone()), terminal, field.map_or(0, |f| f.sel_start), keep_final_punct);
+            set_last_paste(app, &d, &p, &styled_text, &text, pid, now.as_ref().map(|x| x.exe.clone()), terminal, field.map_or(0, |f| f.sel_start), after_cursor);
             // (a take with saved info in it isn't learned from: an address fixed by hand is no word for the list)
             let learns = cfg().get("learn").and_then(Value::as_bool) != Some(false) && saved::mask(&text, &saved::load()) == text;
             if let Some(f) = field.filter(|_| learns) {
@@ -4178,10 +4179,10 @@ fn fill_saved(id: &str, text: &str) -> String {
     saved::filled(text, &hits, &yes)
 }
 
-/// Whether a short dictation's final mark goes from `text` (record.dictation.drop_final_punct, `on`): not when text follows
-/// at the cursor (`keep`), nor when the mark is saved info's own ("Acme Corp.").
-pub(super) fn drops_final_punct(text: &str, on: bool, keep: bool) -> bool {
-    on && !keep && !saved::ends_with_content(text, &saved::load())
+/// Whether a short dictation's final mark goes from `text` (record.dictation.drop_final_punct, `on`): not when the text
+/// after the cursor keeps it (`fit::keeps_final_punct`), nor when the mark is saved info's own ("Acme Corp.").
+pub(super) fn drops_final_punct(text: &str, on: bool, after: &str) -> bool {
+    on && !super::fit::keeps_final_punct(text, after) && !saved::ends_with_content(text, &saved::load())
 }
 
 /// An app's name in a line ("Structured stays on in Notepad"): Windows' own name for it (insert_win `app_name`), else
@@ -4271,7 +4272,8 @@ struct LastPaste {
     pid: u32,
     exe: Option<String>,
     category: apps::Category,
-    keep_final_punct: bool,
+    /// the field's text after the cursor when it was typed (whether a final mark stays)
+    after: String,
     terminal: bool,
     raw: String,
     light: Option<String>,
@@ -4297,7 +4299,7 @@ impl LastPaste {
             Style::Structured | Style::Auto => self.structured.as_ref(),
         }?;
         let list = s.structures() && stitch::list_lines(t) >= 2;
-        let drop = drops_final_punct(t, drop_final_punct_on, self.keep_final_punct);
+        let drop = drops_final_punct(t, drop_final_punct_on, &self.after);
         Some(super::style::apply_variant(t, self.category, self.terminal, list, drop).0)
     }
 
@@ -4318,7 +4320,7 @@ impl LastPaste {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn set_last_paste(app: &AppHandle, d: &Done, p: &Polished, styled: &str, typed: &str, pid: u32, exe: Option<String>, terminal: bool, location: usize, keep_final_punct: bool) {
+fn set_last_paste(app: &AppHandle, d: &Done, p: &Polished, styled: &str, typed: &str, pid: u32, exe: Option<String>, terminal: bool, location: usize, after: String) {
     // a translated take has no versions in its own language to cycle through
     if p.translated {
         *LAST.lock().unwrap() = None;
@@ -4336,7 +4338,7 @@ fn set_last_paste(app: &AppHandle, d: &Done, p: &Polished, styled: &str, typed: 
         pid,
         exe,
         category,
-        keep_final_punct,
+        after,
         terminal,
         raw: d.raw.clone(),
         light: if original == Style::Verbatim { None } else { light },
@@ -4476,7 +4478,7 @@ fn reformat(app: AppHandle, to: Option<Style>, undo: bool) {
                     let r = polish(&runner, &edited, &Ask { heard: false, ..lp.ask(style) });
                     if !r.fell_back && r.polished.is_some() {
                         let list = stitch::list_lines(&r.text) >= 2;
-                        let drop = drops_final_punct(&r.text, drop_on, lp.keep_final_punct);
+                        let drop = drops_final_punct(&r.text, drop_on, &lp.after);
                         out = super::style::apply_variant(&r.text, lp.category, lp.terminal, list, drop).0;
                     }
                 }

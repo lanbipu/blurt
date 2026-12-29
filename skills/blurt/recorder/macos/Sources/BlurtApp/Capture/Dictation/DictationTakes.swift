@@ -555,7 +555,8 @@ extension Dictation {
         // where the text goes in, read just before styling and pasting: the field the watch then follows for the user's
         // fixes, and the text on either side of the cursor the dictation is fitted into (DictationFit: the words that
         // repeat the field go, punctuation and spacing follow the sentence). When non-whitespace text continues on the
-        // same line after the cursor, keep final punctuation so DictationFit can match tail overlaps and sentence breaks.
+        // same line after the cursor, more than a few characters keep their final punctuation, so DictationFit can match
+        // tail overlaps and sentence breaks (DictationFit.keepsFinalPunct).
         let field = !fromHistory && (Dictation.learnOn || Dictation.contextOn) ? DictationField.focused() : nil
         let now = field?.read()
         let at = now?.selection.location
@@ -565,10 +566,10 @@ extension Dictation {
             let len = min(max(0, f.selection.length), ns.length - loc)
             return (String(ns.substring(to: loc).suffix(500)), String(ns.substring(from: loc + len).prefix(500)))
         } : nil
-        let keepFinalPunct = cursorSides.map { DictationFit.hasTextAfterCursor($0.after) } ?? false
+        let afterCursor = cursorSides?.after ?? ""
         // the take's style: the structured text when Structured asked for it (the model's pass at key-up), the
         // category's variant and short-dictation final punctuation removal (DictationStyles.swift)
-        let styled = styleText(r, take: take, keepFinalPunct: keepFinalPunct)
+        let styled = styleText(r, take: take, after: afterCursor)
         var text = styled.text
         let styleRecord = styled.record
         // the words this dictation wrote: by polish, or (when the speech model was told the words) by the model itself
@@ -679,7 +680,7 @@ extension Dictation {
             // reformat-last's material: the versions, and where the text went (only while it stays untouched) — the
             // app in front at paste time, also after a switch: ⌥L acts on the text where it is
             self.rememberPaste(id: id, app: app, bundle: bundle, r: r, record: styleRecord, typed: text, result: result,
-                               field: result == .pasted ? field : nil, location: at, keepFinalPunct: keepFinalPunct)
+                               field: result == .pasted ? field : nil, location: at, after: afterCursor)
             DictationHistoryWindow.shared.reloadIfOpen()
             // one line about how it went (DictationDeliveredLine: never two that replace each other in one frame)
             // a double tap soon after a take that was only copied holds its Return (DictationCopiedGuard)

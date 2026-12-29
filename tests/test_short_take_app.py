@@ -110,6 +110,11 @@ class ShortTake(unittest.TestCase):
         for heard in ("全部修复。", "可以的。"):
             take, n = self.say(heard)
             self.assertEqual((n, take["reason"], take["fell_back"], take["text"].strip()), (0, "short", False, heard.rstrip("。")), heard)
+        # into the middle of a text: a few characters come without the speech model's full stop, a longer take keeps its own
+        for heard, typed in (("从而验证。", "从而验证"), ("现在的进度。", "现在的进度。")):
+            self.app.do("dictation testpad set 先跑一遍。▮结果对不对。", "shell", 0.4)
+            take, _ = self.say(heard)
+            self.assertEqual(take["text"].strip(), typed, heard)
         for heard in ("Review一遍。", "一二三。", "虎迪尼。"):
             take, n = self.say(heard)
             self.assertGreater(n, 0, heard)

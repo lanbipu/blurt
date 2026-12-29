@@ -48,6 +48,24 @@ pub fn has_text_after_cursor(after: &str) -> bool {
     after.chars().take_while(|&c| c != '\n').any(|c| !c.is_whitespace())
 }
 
+/// The most Chinese characters a text has that loses its final mark also before more text (the Mac's `plainMaxUnits`).
+const FEW_CHARACTERS: usize = 4;
+
+/// Whether `text` keeps its final mark because of the text after the cursor. Up to four Chinese characters don't
+/// (「从而验证。」 said into the middle of a paragraph): that mark is the speech model's, not a sentence the user ended.
+/// Unless they repeat what follows (「好的。」 before 「的。」): `fit` needs the mark to see it.
+pub fn keeps_final_punct(text: &str, after: &str) -> bool {
+    if !has_text_after_cursor(after) {
+        return false;
+    }
+    let t = text.trim();
+    let body = t.trim_end_matches(term);
+    if !(1..=FEW_CHARACTERS).contains(&body.chars().count()) || !body.chars().all(is_cjk) {
+        return true;
+    }
+    tail_overlap(t, after).is_some()
+}
+
 /// The cursor is at the end of a list item ("3. 更新文档▮", nothing after it on the line): what comes next is a new
 /// paragraph, not more of that item.
 pub fn ends_in_list_item(before: &str, after: &str) -> bool {
@@ -402,6 +420,26 @@ mod tests {
         assert!(has_text_after_cursor("的。"));
         assert!(has_text_after_cursor(" The rest can wait."));
         assert!(has_text_after_cursor("第三句。\n"));
+    }
+
+    #[test]
+    fn a_few_characters_drop_their_mark_before_more_text() {
+        for s in ["从而验证。", "好的。", "对。", "可以的！", "什么意思？", " 全部修复。"] {
+            for after in ["结果是否正确。", " The rest can wait.", "，然后部署"] {
+                assert!(!keeps_final_punct(s, after), "{s}{after}");
+            }
+        }
+        for s in ["现在的进度。", "好的。可以。", "Done.", "克劳德 Code。", "1.", "。", ""] {
+            assert!(keeps_final_punct(s, "第二句。"), "{s}");
+        }
+        for s in ["从而验证。", "这一句比四个字长。"] {
+            for after in ["", " ", "\n下一行"] {
+                assert!(!keeps_final_punct(s, after), "{s}");
+            }
+        }
+        // the mark shows that the end repeats what follows
+        assert!(keeps_final_punct("好的。", "的。"));
+        assert_eq!(f("好的。", "我觉得还是", "的。"), "好");
     }
 
     #[test]

@@ -119,6 +119,23 @@ final class DictationFitTests: XCTestCase {
         XCTAssertTrue(DictationFit.hasTextAfterCursor("第三句。\n"))
     }
 
+    /// A few Chinese characters lose their final mark also in the middle of a text; anything longer keeps it there.
+    func testAFewCharactersDropTheirMarkBeforeMoreText() {
+        for s in ["从而验证。", "好的。", "对。", "可以的！", "什么意思？", " 全部修复。"] {
+            for after in ["结果是否正确。", " The rest can wait.", "，然后部署"] { XCTAssertFalse(DictationFit.keepsFinalPunct(s, after: after), s + after) }
+        }
+        for s in ["现在的进度。", "好的。可以。", "Done.", "克劳德 Code。", "1.", "。", ""] {
+            XCTAssertTrue(DictationFit.keepsFinalPunct(s, after: "第二句。"), s)
+        }
+        for s in ["从而验证。", "这一句比四个字长。"] { for after in ["", " ", "\n下一行"] { XCTAssertFalse(DictationFit.keepsFinalPunct(s, after: after), s) } }
+        // the mark shows that the end repeats what follows
+        XCTAssertTrue(DictationFit.keepsFinalPunct("好的。", after: "的。"))
+        XCTAssertEqual(fit("好的。", "我觉得还是", "的。"), "好")
+        // the whole way: the mark off, then the fit
+        let said = DictationStyleVariant.dropFinalPunct("从而验证。") ?? ""
+        XCTAssertEqual(fit(said, "先跑一遍。", "结果对不对。"), "从而验证")
+    }
+
     func testATakeAfterAListItemStartsItsOwnParagraph() {
         // a take dictated right after a structured one (the next take while the last was typed) ran into item 3
         XCTAssertTrue(DictationFit.endsInListItem(before: "这次要做三件事：\n1. 修好登录\n2. 改价格页\n3. 更新文档", after: ""))

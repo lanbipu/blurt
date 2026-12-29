@@ -45,23 +45,24 @@ final class DictationLastPaste {
     var currentVersion: String
     let field: DictationField?
     var location: Int?
-    let keepFinalPunct: Bool
+    /// the field's text after the cursor when it was typed (whether a final mark stays: `dropsFinalPunct`)
+    let after: String
     var prefix = "", suffix = ""
     let at = Date()
 
     init(id: String, bundle: String?, app: String?, category: DictationAppCategory, original: DictationStyle, raw: String,
          light: String?, typed: String, currentVersion: String, field: DictationField?, location: Int?,
-         keepFinalPunct: Bool = false) {
+         after: String = "") {
         self.id = id; self.bundle = bundle; self.app = app; self.category = category; self.original = original
         self.current = original; self.raw = raw; self.light = light; self.typed = typed; self.currentVersion = currentVersion
-        self.field = field; self.location = location; self.keepFinalPunct = keepFinalPunct
+        self.field = field; self.location = location; self.after = after
     }
 
     /// The text of `style` (nil: it has none yet — light or the structured pass not made).
     func version(_ style: DictationStyle) -> String? {
         func laid(_ t: String, list: Bool) -> String {
             DictationStyleVariant.apply(t, category: category, structured: list, terminal: DictationAppCategory.isTerminal(bundle: bundle),
-                                        dropFinalPunct: Dictation.dropsFinalPunct(t, keep: keepFinalPunct)).text
+                                        dropFinalPunct: Dictation.dropsFinalPunct(t, after: after)).text
         }
         switch style {
         case .verbatim:
@@ -159,15 +160,15 @@ extension Dictation {
 
     // MARK: after the stitch (deliver)
 
-    /// Whether a short dictation's final mark goes from `text`: not when text follows at the cursor (`keep`), nor when the
-    /// mark is saved info's own ("Acme Corp.").
-    static func dropsFinalPunct(_ text: String, keep: Bool) -> Bool {
-        dropFinalPunct && !keep && !DictationSavedInfo.endsWithContent(text, DictationSavedInfoStore.shared.load())
+    /// Whether a short dictation's final mark goes from `text`: not when the text after the cursor keeps it
+    /// (`DictationFit.keepsFinalPunct`), nor when the mark is saved info's own ("Acme Corp.").
+    static func dropsFinalPunct(_ text: String, after: String) -> Bool {
+        dropFinalPunct && !DictationFit.keepsFinalPunct(text, after: after) && !DictationSavedInfo.endsWithContent(text, DictationSavedInfoStore.shared.load())
     }
 
     /// The take's text in its style, and the record for the history: the structured text Structured asked for (made at
     /// key-up by the stream), the category's variant and short-dictation final punctuation removal.
-    func styleText(_ r: DictationStream.Result, take: DictationTake, keepFinalPunct: Bool = false) -> (text: String, record: DictationStyleRecord, ms: Int) {
+    func styleText(_ r: DictationStream.Result, take: DictationTake, after: String = "") -> (text: String, record: DictationStyleRecord, ms: Int) {
         let t0 = CACurrentMediaTime()
         let d = take.style ?? DictationStyleRouter.decide(config: Dictation.styleConfig, bundle: take.bundle)
         let pick = d.style.pick(light: r.text, structured: r.structured)
@@ -175,7 +176,7 @@ extension Dictation {
         let said = r.translated ?? pick.text
         let v = DictationStyleVariant.apply(said, category: d.category, structured: pick.list,
                                             terminal: DictationAppCategory.isTerminal(bundle: take.bundle),
-                                            dropFinalPunct: Dictation.dropsFinalPunct(said, keep: keepFinalPunct))
+                                            dropFinalPunct: Dictation.dropsFinalPunct(said, after: after))
         let rec = DictationStyleRecord(style: d.style.rawValue, source: d.source.rawValue, category: d.category.rawValue,
                                        base: d.base.rawValue, explicit: take.explicit?.style.rawValue,
                                        toggles: take.toggles, rendered: pick.list, variant: v.changes)
@@ -215,7 +216,7 @@ extension Dictation {
     /// learning check.
     func rememberPaste(id: String, app: NSRunningApplication?, bundle: String?, r: DictationStream.Result, record: DictationStyleRecord,
                        typed: String, result: DictationInsert.Result, field: DictationField?, location: Int?,
-                       keepFinalPunct: Bool = false) {
+                       after: String = "") {
         // a translated take has no versions in its own language to cycle through (they are the words as said): ⌥L
         // and the ≡ chip leave it alone
         if r.translated != nil { lastPaste = nil; return }
@@ -228,7 +229,7 @@ extension Dictation {
                                     original: original, raw: r.raw,
                                     light: (r.polished != nil && r.hasLight) || r.fellBack ? r.text : nil,
                                     typed: typed, currentVersion: "", field: field, location: location,
-                                    keepFinalPunct: keepFinalPunct)
+                                    after: after)
         lp.structured = r.structured
         lp.structuredTried = style.structures && (r.structured != nil || r.structureReason != nil)
         lp.currentVersion = lp.version(original) ?? typed
@@ -404,7 +405,7 @@ extension Dictation {
                 break
             }
             if !fellBack {
-                let drop = Dictation.dropsFinalPunct(out, keep: lp.keepFinalPunct)
+                let drop = Dictation.dropsFinalPunct(out, after: lp.after)
                 out = DictationStyleVariant.apply(out, category: lp.category, structured: DictationStitch.listLines(out) >= 2,
                                                   dropFinalPunct: drop).text
             }

@@ -38,6 +38,17 @@ public enum DictationFit {
         after.prefix { $0 != "\n" }.contains { !$0.isWhitespace }
     }
 
+    /// Whether `text` keeps its final mark because of the text after the cursor. Up to four Chinese characters don't
+    /// (「从而验证。」 said into the middle of a paragraph): that mark is the speech model's, not a sentence the user ended.
+    /// Unless they repeat what follows (「好的。」 before 「的。」): `fit` needs the mark to see it.
+    public static func keepsFinalPunct(_ text: String, after: String) -> Bool {
+        guard hasTextAfterCursor(after) else { return false }
+        var t = Substring(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        while let c = t.last, terminators.contains(c) { t.removeLast() }
+        guard (1...DictationStitch.plainMaxUnits).contains(t.count), t.allSatisfy(isCJK) else { return true }
+        return tailOverlap(text, after: after) != nil
+    }
+
     /// The cursor is at the end of a list item ("3. 更新文档▮", nothing after it on the line): what comes next is a new
     /// paragraph, not more of that item (a take right after a structured one used to run on into its last line).
     public static func endsInListItem(before: String, after: String) -> Bool {

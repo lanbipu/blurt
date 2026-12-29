@@ -1950,7 +1950,11 @@ default in every app but a terminal since 2026-12-11** (§Auto); Light, the defa
   initialisms (`e.g.`, `U.S.`, `a.m.`), a text that ends with saved info whose own last character the mark is
   ("Acme Corp.", `DictationSavedInfo.endsWithContent`), and insertions where text continues on the same line after the
   cursor (`DictationFit.hasTextAfterCursor`) keep their ending punctuation (leaving mid-sentence cursor fitting and tail
-  overlaps intact). Layout and mechanical punctuation only.
+  overlaps intact). Layout and mechanical punctuation only. Up to four Chinese characters lose the mark there too
+  (2026-12-29, `DictationFit.keepsFinalPunct`; user report: 「从而验证。」 typed into the middle of a paragraph with its
+  full stop): the speech model ends nearly every take with one (all 50 takes this short in one history), and a few characters said into a text are a
+  phrase of it, not a sentence. The mark stays only when their end repeats what follows (「好的。」 before 「的。」), since
+  the fit needs it to see that.
 - **The structuring pass** (`polish.py` `Engine.structure`, `SYSTEM_STRUCTURE` + 9 examples, its own cached prefix):
   1. resolve self-corrections (§Self-corrections); 2. lists only when the speaker really enumerates — counts off points
   or steps, or announces several items and names them — with the counting words (第一, 首先, first …) becoming the
