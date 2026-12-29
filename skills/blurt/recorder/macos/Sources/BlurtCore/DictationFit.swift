@@ -30,6 +30,10 @@ public enum DictationFit {
     static let leadingCommas: Set<Character> = ["，", ",", "、", "；", ";"]
 
     static func isCJK(_ c: Character) -> Bool { c.unicodeScalars.first.map(DictationStitch.isCJK) ?? false }
+    /// A Chinese character: `isCJK` without kana and Hangul.
+    static func isHan(_ c: Character) -> Bool {
+        c.unicodeScalars.first.map { DictationStitch.isCJK($0) && !(0x3040...0x30FF).contains($0.value) && !(0xAC00...0xD7AF).contains($0.value) } ?? false
+    }
     static func isLatinWordChar(_ c: Character) -> Bool { DictationStitch.isWordChar(c) }
 
     /// True when non-whitespace text continues on the same line after the cursor; final punctuation is then left to
@@ -45,7 +49,7 @@ public enum DictationFit {
         guard hasTextAfterCursor(after) else { return false }
         var t = Substring(text.trimmingCharacters(in: .whitespacesAndNewlines))
         while let c = t.last, terminators.contains(c) { t.removeLast() }
-        guard (1...DictationStitch.plainMaxUnits).contains(t.count), t.allSatisfy(isCJK) else { return true }
+        guard (1...DictationStitch.plainMaxUnits).contains(t.count), t.allSatisfy(isHan) else { return true }
         return tailOverlap(text, after: after) != nil
     }
 

@@ -124,7 +124,7 @@ final class DictationFitTests: XCTestCase {
         for s in ["从而验证。", "好的。", "对。", "可以的！", "什么意思？", " 全部修复。"] {
             for after in ["结果是否正确。", " The rest can wait.", "，然后部署"] { XCTAssertFalse(DictationFit.keepsFinalPunct(s, after: after), s + after) }
         }
-        for s in ["现在的进度。", "好的。可以。", "Done.", "克劳德 Code。", "1.", "。", ""] {
+        for s in ["现在的进度。", "好的。可以。", "Done.", "克劳德 Code。", "1.", "はい。", "좋아요.", "。", ""] {
             XCTAssertTrue(DictationFit.keepsFinalPunct(s, after: "第二句。"), s)
         }
         for s in ["从而验证。", "这一句比四个字长。"] { for after in ["", " ", "\n下一行"] { XCTAssertFalse(DictationFit.keepsFinalPunct(s, after: after), s) } }

@@ -48,6 +48,11 @@ pub fn has_text_after_cursor(after: &str) -> bool {
     after.chars().take_while(|&c| c != '\n').any(|c| !c.is_whitespace())
 }
 
+/// A Chinese character: `is_cjk` without kana and Hangul.
+fn is_han(c: char) -> bool {
+    is_cjk(c) && !matches!(c as u32, 0x3040..=0x30FF | 0xAC00..=0xD7AF)
+}
+
 /// The most Chinese characters a text has that loses its final mark also before more text (the Mac's `plainMaxUnits`).
 const FEW_CHARACTERS: usize = 4;
 
@@ -60,7 +65,7 @@ pub fn keeps_final_punct(text: &str, after: &str) -> bool {
     }
     let t = text.trim();
     let body = t.trim_end_matches(term);
-    if !(1..=FEW_CHARACTERS).contains(&body.chars().count()) || !body.chars().all(is_cjk) {
+    if !(1..=FEW_CHARACTERS).contains(&body.chars().count()) || !body.chars().all(is_han) {
         return true;
     }
     tail_overlap(t, after).is_some()
@@ -429,7 +434,7 @@ mod tests {
                 assert!(!keeps_final_punct(s, after), "{s}{after}");
             }
         }
-        for s in ["现在的进度。", "好的。可以。", "Done.", "克劳德 Code。", "1.", "。", ""] {
+        for s in ["现在的进度。", "好的。可以。", "Done.", "克劳德 Code。", "1.", "はい。", "좋아요.", "。", ""] {
             assert!(keeps_final_punct(s, "第二句。"), "{s}");
         }
         for s in ["从而验证。", "这一句比四个字长。"] {
