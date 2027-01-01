@@ -89,7 +89,7 @@
 "speech.note.qwen3_mlx" = "Fast on the GPU, and it uses your Words.";
 "speech.note.qwen3_mlx_17" = "More accurate on names and in noisy places, a little slower.";
 "speech.note.fun_asr" = "Chinese, English and Japanese on the GPU, and it uses your Words.";
-"speech.note.cloud" = "The model and audio speed of cloud speech recognition.";
+"speech.note.cloud" = "Speeding up audio makes cloud recognition cheaper but less accurate.";
 "speech.note.apple" = "Built into macOS 26, nothing to download; less accurate on names than Qwen3-ASR";
 
 /* Actions */
@@ -110,6 +110,10 @@
 "speech.remove.message" = "%1$@ · %2$@. You can download it again any time.";
 "speech.remove.confirm" = "Move to Trash";
 "speech.remove.menu" = "Move to Trash…";
+"speech.copy.found" = "Already on this Mac, from %@";
+"speech.copy.use" = "Use Existing";
+"speech.copy.one" = "Use Existing %1$@";
+"speech.copy.stop" = "Remove from Blurt";
 "speech.model.other" = "Other model";
 "speech.model.picked_not_in" = "For %@ once it’s downloaded";
 
@@ -142,31 +146,16 @@
 "speech.advanced.mirror.detail" = "Downloads through hf-mirror.com when Hugging Face is slow or blocked.";
 
 /* Cloud */
-"speech.cloud.title" = "Cloud recognition";
-"speech.cloud.off" = "Turned off in Privacy";
-"speech.cloud.sheet.note" = "Recognize speech in the cloud with your own API key. The key is stored in Keychain. Audio is uploaded to this service.";
 "speech.cloud.speed.1" = "Normal (recommended)";
-"speech.cloud.speed" = "Audio speed";
+"speech.cloud.speed" = "Audio speed for cloud recognition";
 "speech.cloud.speed.15" = "1.5×";
 "speech.cloud.speed.2" = "2×";
-"speech.cloud.speed.1.hint" = "Most accurate; billed at full length";
-"speech.cloud.speed.15.hint" = "About a third cheaper";
-"speech.cloud.speed.all" = "Applies to every cloud speech service";
-"speech.cloud.speed.2.hint" = "Half the cost, less accurate";
+"speech.cloud.speed.1.hint" = "Most accurate, billed at full length.";
+"speech.cloud.speed.15.hint" = "About a third cheaper, less accurate.";
+"speech.cloud.speed.2.hint" = "Half the cost, less accurate.";
 "speech.cloud.service.openai" = "OpenAI";
 "speech.cloud.service.groq" = "Groq";
 "speech.cloud.service.custom" = "Other OpenAI-compatible service";
-"speech.cloud.key.get" = "Get an API key";
-"speech.cloud.add.choice" = "OpenAI-compatible speech recognition…";
-"speech.cloud.add.title" = "OpenAI-compatible speech recognition";
-"speech.cloud.line.title" = "%1$@ · %2$@";
-"speech.cloud.line.only" = "Speech recognition only";
-"speech.cloud.options.detail" = "%1$@ · %2$@";
-"speech.cloud.options.speed.1" = "Audio at normal speed";
-"speech.cloud.options.speed.15" = "Audio sped up 1.5×";
-"speech.cloud.options.speed.2" = "Audio sped up 2×";
-"speech.cloud.options.button" = "Options…";
-"speech.cloud.options.note" = "The model and audio speed for cloud recognition. Set its API key under Cloud model APIs.";
 "speech.section.mac" = "On this Mac";
 "speech.section.jobs" = "Models by feature";
 "speech.machine.short" = "%1$@, %2$@";
@@ -180,7 +169,7 @@
 "speech.auto.choice" = "Automatic (%@)";
 "speech.lib.use" = "Use";
 "speech.lib.use.help" = "Dictation, voice notes, live captions and recordings all switch to this model.";
-"speech.auto.footer" = "Automatic chooses models based on your Mac (%@), your languages and connected services.";
+"speech.auto.footer" = "With “Choose Automatically”, speech recognition uses only models on your Mac. Other features can use cloud models.";
 
 /* Model library: what each model is for (v1.0.6) */
 "speech.lib.note2" = "Recommended models are picked for your Mac’s memory.";
@@ -204,11 +193,10 @@
 "speech.tag.qwen3-0.6b" = "For Macs with little memory";
 "speech.tag.qwen3-1.7b" = "For Macs with less memory";
 "speech.tag.gemma3-1b" = "For Macs with less memory";
-"speech.cloud.speed.line" = "%1$@. %2$@.";
 "speech.auto.plain" = "Automatic";
 "speech.auto.using" = "%1$@ Now: %2$@";
-"speech.cloud.check.ok_silent" = "Connected · %@ s, but no text was recognized in the test audio";
 "speech.cloud.check.auth" = "Invalid or expired key. Check the key.";
+"speech.cloud.check.denied" = "The service refused the request. Check that this key can use the model, or try another network.";
 "speech.cloud.check.bad_key" = "The key has invalid characters. Paste it again.";
 "speech.cloud.check.no_key" = "Enter an API key";
 "speech.cloud.check.network" = "Can’t connect. Check your network and the base URL.";
@@ -216,6 +204,7 @@
 "speech.cloud.check.privacy" = "Cloud recognition is turned off in Privacy";
 "speech.cloud.check.model" = "This model can’t be used for recognition. Check its name or choose one from the list";
 "speech.cloud.check.other" = "The service returned an error. Check the base URL and the model name.";
+"speech.cloud.check.keychain" = "Can’t update the key in Keychain. Try again.";
 
 /* Dictation’s choices compared (Settings → Models: the lead line and Compare…; DictationCompare.swift). Numbers come
    from BlurtCore DictationChoices (docs/design/dictation-eval-2026-10-31.md §7), never from these strings. */
@@ -242,7 +231,7 @@
 "speech.compare.cloud_polish" = "%@ + cloud polish";
 "speech.compare.cloud_asr.help" = "Uses Qwen3-ASR Flash on Alibaba Cloud Model Studio. Audio is uploaded.";
 "speech.compare.volcengine" = "Volcengine";
-"speech.compare.volcengine.help" = "Recordings are uploaded to Volcengine. Needs a Volcengine account verified in mainland China.";
+"speech.compare.volcengine.help" = "Audio is uploaded to Volcengine. Needs a Volcengine account verified in mainland China.";
 "speech.compare.cloud_polish.help" = "Speech is recognized on your Mac by %@; only the text goes to the cloud.";
 "speech.compare.in_use" = "In Use";
 "speech.compare.needs_memory" = "Needs %@ of memory";

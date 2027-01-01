@@ -1160,6 +1160,7 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             hotkeys::mark_main_thread(); // hotkeys::apply runs here, whoever calls it
+            dictation::cloud::move_speech(); // before any script is given the keys
             retitle(&handle);
             // the skill to $BLURT_HOME/skill before anything runs a script (skill.rs), and what agent-started runs
             // read to match ours (setup::write_agent_env)
@@ -1273,7 +1274,8 @@ pub fn run() {
             dictation::commands::model_download,
             dictation::commands::model_download_cancel,
             dictation::commands::dictation_use,
-            dictation::commands::dictation_dashscope_model,
+            dictation::commands::cloud_ask_use,
+            dictation::commands::dashscope_speech_model,
             screen_text_allow,
             screen_text_allowed,
             screen_text::history::screen_text_history,
@@ -1296,7 +1298,7 @@ pub fn run() {
             dictation::commands::app_icon,
             dictation::commands::cloud_summary,
             dictation::commands::cloud_connect,
-            dictation::commands::cloud_custom_connect,
+            dictation::commands::cloud_add,
             dictation::commands::cloud_disconnect,
             dictation::commands::cloud_edit,
             dictation::commands::cloud_edit_speech,

@@ -95,19 +95,20 @@ fn file(id: &str) -> std::path::PathBuf {
 /// Returns `(key, cacheable)`: `cacheable == true` on a hit or a definitive miss (Secret Service answered `Ok(None)`
 /// and no fallback file exists), `false` on a transient D-Bus / timeout failure so we don't pin an unlock glitch.
 pub fn key_checked(id: &str) -> (Option<String>, bool) {
-    match super::insert_linux::block(Duration::from_secs(5), get(id.to_string())) {
-        Some(Ok(Some(k))) => (Some(k), true),
-        Some(Ok(None)) => {
-            let from_file = std::fs::read_to_string(file(id)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-            (from_file, true)
-        }
-        // D-Bus error or timeout: fall back to private file; cache only if found in the file.
-        _ => {
-            let from_file = std::fs::read_to_string(file(id)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-            let hit = from_file.is_some();
-            (from_file, hit)
-        }
+    // the file first: it is there only while the last key stored couldn't go in the Secret Service, which may hold an older one
+    let kept = std::fs::read_to_string(file(id)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if kept.is_some() {
+        return (kept, true);
     }
+    match super::insert_linux::block(Duration::from_secs(5), get(id.to_string())) {
+        Some(Ok(k)) => (k, true),
+        // D-Bus error or timeout: do not cache miss so a later unlock can succeed
+        _ => (None, false),
+    }
+}
+
+pub fn key(id: &str) -> Option<String> {
+    key_checked(id).0
 }
 
 pub fn store_key(id: &str, k: &str) -> Result<(), String> {

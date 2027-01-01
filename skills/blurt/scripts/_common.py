@@ -172,6 +172,24 @@ def ffmpeg_bin(name: str = "ffmpeg") -> str:
     return path
 
 
+_QUEUE: dict[str, list[str]] = {}
+
+
+def ffmpeg_queue_args(ff: str) -> list[str]:
+    """`-thread_queue_size 1024` for a live input (a longer queue: no frames dropped while the encoder is busy), or nothing
+    when this ffmpeg only takes it for outputs: builds since autumn 2026 refuse it before `-i`, and no recording starts
+    (#185). Tried on one made-up frame (0.1 s, no device), once per ffmpeg and process: a version number wouldn't say."""
+    if ff not in _QUEUE:
+        flag = ["-thread_queue_size", "1024"]
+        try:
+            takes = run([ff, "-hide_banner", "-v", "error", *flag, "-f", "lavfi", "-i", "nullsrc=s=16x16:r=1",
+                         "-frames:v", "1", "-f", "null", "-"], check=False).returncode == 0
+        except OSError:
+            takes = False
+        _QUEUE[ff] = flag if takes else []
+    return list(_QUEUE[ff])
+
+
 def run(cmd: list[str], check: bool = True, capture: bool = True, **kw) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd, check=check, capture_output=capture, text=True, encoding="utf-8", errors="replace", **kw
@@ -361,16 +379,17 @@ class ConfigUnreadable(Exception):
         self.path = path
 
 
-def update_global_config(patch: dict) -> dict:
+def update_global_config(patch) -> dict:
     """Read-modify-write under $BLURT_HOME/.config.lock — the lock the app's Config.set takes too, so neither loses the
     other's change. An unreadable config.json is left as it is: the write raises ConfigUnreadable (a clean error the
-    CLIs report as JSON) — or use save_config_if_readable for a write that is only a convenience."""
+    CLIs report as JSON) — or use save_config_if_readable for a write that is only a convenience. `patch`: the
+    changes, or a function from the config as it is now (under the lock) to them."""
     path = _config_path()
     with file_lock(path.parent / ".config.lock"):
         cfg, ok = read_global_config()
         if not ok:
             raise ConfigUnreadable(path)
-        for k, v in patch.items():
+        for k, v in (patch(cfg) if callable(patch) else patch).items():
             if isinstance(v, dict) and isinstance(cfg.get(k), dict):
                 cfg[k].update(v)
             else:
@@ -379,7 +398,7 @@ def update_global_config(patch: dict) -> dict:
     return cfg
 
 
-def save_config_if_readable(patch: dict) -> bool:
+def save_config_if_readable(patch) -> bool:
     """update_global_config, except that an unreadable config.json only skips the write (the `config_unreadable`
     line already went to stderr): for what is a convenience — the hardware fingerprint, the last region, where the
     skill is, a model to use after its download — so a hand-edit slip never fails the work around it. False: not
@@ -832,6 +851,8 @@ def fetch(url: str, tmp: Path, size: int | None = None, progress=None, timeout: 
                 have += len(chunk)
                 if progress:
                     progress(have, total)
+    if not size and have < total:       # a dropped connection ends the read quietly; a caller with a size checks it
+        raise OSError(f"the download stopped at {have} of {total} bytes")
     return have
 
 

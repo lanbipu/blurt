@@ -997,7 +997,7 @@ struct OnboardingView: View {
     /// "Only 3.1 GB free on this Mac", in attention ink: only while the model is still to come and the disk has less
     /// than about twice what is left to fetch, plus the 2 GB the download manager keeps spare (ModelDownloads).
     var lowSpace: String? {
-        guard let free = models.freeMB, models.loaded, !models.ready, !models.downloading, models.leftMB > 0,
+        guard let free = models.freeMB, models.loaded, !models.ready, !models.downloading, models.leftMB > 0, models.copySource == nil,
               free < 2 * models.leftMB + 2048 else { return nil }
         return T("onboarding.local.low_space", size(free))
     }
@@ -1073,8 +1073,8 @@ struct OnboardingView: View {
                 EmptyView()
             } else {
                 Button { models.start() } label: {
-                    OnbButtonLabel(models.resumable ? T("onboarding.upgrade.resume", size(models.leftMB))
-                                                    : T("onboarding.local.download", size(models.totalMB)))
+                    OnbButtonLabel(models.copySource.map { T("app.models.use_copy", $0) } ?? (models.resumable ? T("onboarding.upgrade.resume", size(models.leftMB))
+                                                    : T("onboarding.local.download", size(models.totalMB))))
                 }
                 .buttonStyle(SettingsOutlinedButtonStyle()).disabled(m.online == false)
             }
@@ -1109,7 +1109,7 @@ struct OnboardingView: View {
     }
 
     /// No macOS recogniser for this user (macOS 13–15, or a language it doesn't speak): the one key first — with it the
-    /// cloud recognises speech, nothing to download (transcribe.py `select`) — then the models to download.
+    /// cloud recognises speech, nothing to download (chosen as its sheet closes) — then the models to download.
     var classicModels: some View {
         VStack(alignment: .leading, spacing: 0) {
             // two groups, so "nothing is uploaded" and the cloud keys never sit under one line: the cloud first —
@@ -1127,8 +1127,17 @@ struct OnboardingView: View {
             OnbHeading(text: T("onboarding.section.local")).padding(.horizontal, OnbMetrics.boxInset)
                 .padding(.top, OnbMetrics.sectionGap - 6).padding(.bottom, 4)
             .sheet(isPresented: $speechSheet) {
-                // Model Studio, connected as any service (its key recognises speech): the key first
-                CloudServiceSheet(editing: CloudStore.setup.services.first { $0.preset == "dashscope" }, preset: "dashscope", keyFirst: true) {
+                // Model Studio, connected as any service (its key recognises speech): the key first; no text job moves to it
+                let there = CloudStore.setup.services.first { $0.preset == "dashscope" }
+                CloudServiceSheet(editing: there, preset: "dashscope", use: there == nil ? .speech(.dictation) : nil, keyFirst: true, saved: {
+                    // added on the row for speech, on a Mac with no recogniser: it is what recognises now
+                    let id = CloudSpeech.dashScopeModel
+                    if CloudStore.connected.contains(where: { $0.preset == "dashscope" }), [nil, id].contains(Dictation.settings["asr_model"] as? String) {
+                        CloudSpeechAsk.shared.mark(id)
+                        let chosen = Config.shared["asr.models"] as? [String: Any] ?? [:]
+                        CloudSpeechAsk.use(id, for: ["dictation"] + ASRPurpose.allCases.map(\.rawValue).filter { chosen[$0] == nil })
+                    }
+                }) {
                     speechSheet = false
                     keyConnected()
                 }

@@ -244,6 +244,8 @@ pub struct Prefs {
     /// the text is typed this long after the stop with what is there (`type_by_ms`; hurry.rs): None the default,
     /// Some(0) no such limit
     pub type_by: Option<f64>,
+    /// the Polish time limit, when it was set (`polish_timeout_ms`, seconds)
+    pub polish_timeout: Option<f64>,
     pub styles: Styles,
 }
 
@@ -277,6 +279,7 @@ impl Prefs {
             drop_final_punct: b("drop_final_punct", true),
             polish: s("polish") != Some("off"),
             type_by: d.get("type_by_ms").and_then(Value::as_f64).map(|ms| (ms / 1000.0).max(0.0)),
+            polish_timeout: d.get("polish_timeout_ms").and_then(Value::as_f64).map(|ms| (ms / 1000.0).max(0.5)),
             styles: Styles::from_json(d.get("styles")),
         }
     }

@@ -57,12 +57,13 @@
 "models.cancel" = "Cancel";
 "models.remove.button" = "Remove";
 "models.remove.title" = "Remove %@?";
-"models.remove.message" = "Its key is removed from Keychain. Features using it switch to another connected service or to the model on your Mac.";
+"models.remove.message" = "Its key is removed from Keychain. You may need to choose another model for features that use it.";
 "models.remove.confirm" = "Remove";
 
 "models.check.ok" = "Connected · %@ ms";
 "models.check.auth" = "Invalid key. Paste it again.";
 "models.check.balance" = "The account has no balance left.";
+"models.check.denied" = "The service refused the request. Check that this key can use the model, or try another network.";
 "models.check.auth_region" = "Invalid key. Check the key and region.";
 "models.check.network" = "Can’t connect. Check your network and the base URL.";
 "models.check.rate" = "Too many requests. Try again later.";
@@ -84,7 +85,7 @@
 "models.token.invalid" = "The Access Token has invalid characters. Paste it again.";
 "models.key.spaces" = "API keys can’t contain spaces.";
 "models.key.characters" = "The API key has invalid characters. Paste it again.";
-"models.key.custom" = "This key is for %@. To change the key for %@, click Edit….";
+"models.key.custom" = "This key is for %@, which is already added. Choose it from the Service menu.";
 
 "models.job.translate" = "Translate";
 "models.job.translate.detail" = "Dictation translation (⌘) and screen translation (⌥T).";
@@ -94,17 +95,12 @@
 "models.job.goes.text" = "Text is sent to %@.";
 "models.job.goes.images" = "Screenshots go to %@.";
 "models.job.local" = "Stays on this Mac.";
-"models.job.none" = "Download a model or add an API key.";
+"models.job.none" = "Download a model or add a cloud model.";
 "models.job.recommend" = "Recommended: %@.";
 "models.job.switch" = "Switch";
 "models.job.this_mac" = "On this Mac";
-"models.job.advanced" = "Advanced";
-"models.job.custom" = "Custom Model…";
 "models.job.more" = "Get More Models…";
 "models.other.placeholder" = "Model ID";
-"models.custom.title" = "Custom Model";
-"models.custom.note" = "It’s tested before saving.";
-"models.custom.save" = "Save";
 
 "models.uses.translate" = "Translation model";
 "models.uses.cloud" = "%@ · cloud";
@@ -147,12 +143,15 @@
 "models.service.unused" = "Not in use";
 "models.service.use_dictation" = "Use for Dictation";
 "models.speech.ask.title" = "Use %@ for dictation?";
-"models.speech.ask.message" = "Recordings are sent to %@. You can change this in Models & API.";
+"models.speech.ask.message" = "Audio is sent to %@. You can change this in Models & API.";
 "models.speech.ask.use" = "Use It";
 "models.speech.ask.later" = "Not Now";
+"models.speech.none.title" = "Use %@ for speech recognition?";
+"models.speech.rest.title" = "Use %@ to transcribe voice notes and recordings?";
+"models.speech.none.message" = "There’s no speech model on this Mac. Audio will be sent to %@. To recognize speech on this Mac instead, download a model in Models & API.";
+"models.speech.none.use" = "Use It";
 "models.sheet.use_for" = "Use for";
 "models.check.job_failed" = "%1$@: %2$@";
-"models.sheet.note.other" = "This service isn’t tested, so it’s checked when you connect. API keys are stored in Keychain.";
 "models.services.none.title" = "No cloud services yet";
 "models.services.none.detail" = "Polish and translate with your own API key.";
 "models.services.more.title" = "Another service";
@@ -160,3 +159,22 @@
 "models.services.menu" = "More Ways to Add";
 "models.job.unset" = "Not Set";
 "models.job.download" = "Download %@";
+"models.preset.groq" = "Groq";
+"models.sheet.model" = "Model";
+"models.sheet.model.text" = "Text model";
+"models.sheet.model.images" = "Screenshot model";
+"models.sheet.model.speech" = "Speech model";
+"models.sheet.model.custom" = "Custom…";
+"models.sheet.add" = "Add";
+"models.check.not_heard" = "This model didn’t recognize the test audio. Choose another model.";
+"models.services.add.hint.speech" = "Doubao, OpenAI and more";
+"models.services.add.hint.text" = "DeepSeek, OpenAI and more";
+"models.services.add.hint.speech.global" = "OpenAI, Groq and more";
+"models.sheet.sends.audio" = "Audio is sent to this service.";
+"models.sheet.sends.audio_text" = "Audio and text are sent to this service.";
+"models.sheet.sends.audio_images" = "Audio and screenshots are sent to this service.";
+"models.sheet.sends.all" = "Audio, text and screenshots are sent to this service.";
+"models.sheet.sends.text" = "Text is sent to this service.";
+"models.sheet.sends.images" = "Screenshots are sent to this service.";
+"models.sheet.sends.text_images" = "Text and screenshots are sent to this service.";
+"models.key.not_speech" = "This key is for %@, which doesn’t support speech recognition. Use a key from another service.";

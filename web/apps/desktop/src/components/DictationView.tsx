@@ -26,6 +26,7 @@ import { S, useFlash } from '../settings/kit';
 import { openSettings } from '../settings/open';
 import { FeedbackSheet } from './FeedbackSheet';
 import { EmptyState } from './EmptyState';
+import { useDictationChanged } from './CloudSpeechAsk';
 import { Menu, MenuItem } from './DictMenu';
 import { DictationWords } from './DictationWords';
 import { PageHead } from './PageHead';
@@ -190,6 +191,7 @@ export function DictationView({ status, search, tab, onTab, project, onShowItem,
   const searchRef = useRef<HTMLInputElement>(null);
   const undoTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
 
+  useDictationChanged(() => void api.settings().then((s) => setCfg(s.config ?? {}), () => {}));
   const reload = useCallback(() => api.dictationHistory().then(setData, (e) => setError(String(e))), []);
   useEffect(() => {
     reload();
@@ -868,7 +870,7 @@ export function DictationView({ status, search, tab, onTab, project, onShowItem,
               <>
                 <dt>{t('dictation_page.info.asr')}</dt>
                 <dd>
-                  {modelName(e.asr_model)}
+                  {e.asr_service_model ? modelNames[`dashscope:${e.asr_service_model}`] ?? e.asr_service_model : modelName(e.asr_model)}
                   {asrGone && <> <span className="dict-gone"><span className="dim">· {t('dictation_page.info.gone')} </span><button className="link" onClick={chooseModel}>{t('dictation_page.info.choose')}</button></span></>}
                 </dd>
               </>

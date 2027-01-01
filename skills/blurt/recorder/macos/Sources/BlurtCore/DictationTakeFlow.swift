@@ -208,6 +208,11 @@ public struct DictationSpeechModels: Equatable {
     public var selectedCloud = false
     /// all local ASR model IDs currently installed on this Mac (from `dictation-models` rows)
     public var installedIDs: [String] = []
+    /// nothing on this Mac hears a dictation and nothing was chosen, but this cloud model has its key: asked once whether
+    /// to use it (automatic never sends a recording by itself)
+    public var cloudAsk: String?
+    /// what it would hear: "dictation", "note", "batch", "live" — the jobs nobody chose a model for that can't run here
+    public var cloudAskJobs: [String] = []
 
     /// Complementary local second-transcript candidates on macOS < 26 (ordered for zero GPU contention first).
     /// `sensevoice-small` runs on CPU ONNX (~250 MB, 0 GPU contention) and fits 16 GB Macs; MLX candidates need ≥ 24 GB.
@@ -240,6 +245,8 @@ public struct DictationSpeechModels: Equatable {
                   missing: r["missing"] as? [String] ?? (selIn ? [] : [selected]),
                   installedIDs: installed)
         selectedCloud = r["selected_cloud"] as? Bool ?? false
+        cloudAsk = r["cloud_ask"] as? String
+        cloudAskJobs = cloudAsk == nil ? [] : r["cloud_ask_jobs"] as? [String] ?? ["dictation"]
     }
 
     /// Opt-in complementary local ASR model for macOS < 26 second-transcript ("Also heard", Stage 2a).

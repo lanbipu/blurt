@@ -699,6 +699,49 @@ fired), keeps 呃 / 嗯 a little more often and leaves out the space between Chi
 scored). Hot words at 50 changed "Option M" to a listed "OpenAI" in one long take. Qwen3-ASR Flash stays the default
 (faster by ~0.3 s on short takes); 3.1 is listed as the most accurate.
 
+### Who may hear a recording (2026-12-30)
+
+- **Only a cloud model the user chose.** Until 1.5.2 automatic went to a cloud service by itself where nothing on the computer
+  could recognise speech (no local model; macOS 13–15, or a language macOS doesn't speak): Model Studio's key, but also an OpenAI
+  key connected for polish only, or one in the shell. Now `select` never does. `dictation-models` names the service in `cloud_ask`
+  and the jobs nobody chose a model for that can't run in `cloud_ask_jobs` (dictation, voice notes, recordings, live), and the app asks
+  once (`CloudSpeechAsk`; on Windows and Linux when the window opens): *Use* sets those jobs; *Not Now* is remembered
+  (`record.dictation.cloud_asked`) and leaves the page's Download. Someone whose dictation is on a cloud model by choice is asked
+  for the rest: before, the voice notes followed by themselves. The setup assistant's speech row (macOS 13–15) is a choice when its
+  sheet is saved; Cancel changes nothing. The question names who gets the audio (`cloud_ask_at`: a key in the shell may be Groq's
+  or a relay's), waits until no dictation or recording runs, and its answer outlasts the launch's own model pick
+  (`auto --apply` keeps a chosen cloud model, and whatever was chosen while it worked; choosing Automatic clears it). A cloud model chosen for voice notes only is not dictation's; one chosen for every job is.
+- **Each job on its own service (2026-12-31).** A speech model on an OpenAI-compatible service is `cloud:<service id>:<model>` (the
+  service id is `record.cloud.services`'; the model may have a ":" of its own), in `record.dictation.asr_model` and `asr.models`. The app
+  hands every such service to the scripts in `BLURT_ASR_SERVICES`, `[{"id", "base_url", "key", "models"}]`, so two jobs can be on two
+  companies and neither can reach the other's (`transcribe.py` `service_entry`). A service that was removed, or whose key is gone, leaves
+  the job without a model, never on another company; its id isn't given to the next service while a job names it (`takenIDs`,
+  `taken_ids`). Before, there was one speech-only connection for every job, and connecting a second replaced the first.
+- **Moved once, at launch**: that connection and its key become a service of the list, and the jobs on it name it
+  (`CloudSpeech.moveToServices`, `cloud::move_speech`): nobody types a key again. A speech-only Model Studio key too, with the text
+  jobs on Automatic kept where they were. A connection whose key is gone isn't moved to another company: the app asks
+  (`CloudSpeech.displaced`).
+- **`openai-compatible` is now only the shell's keys** (`export GROQ_API_KEY=…`). Until 1.5.2 a connected OpenAI's key went before
+  them, so a job on it is moved to OpenAI once; when that is settled (`asr.cloud.moved`) such a job stays on the shell's key, which may be
+  another company's. While OpenAI's key can't be read (a locked Keychain or keyring) the job waits for it (`BLURT_ASR_ONLY`), and the
+  move is tried again before the next script runs.
+  `BLURT_ASR_ONLY` names the company of a connection that couldn't be moved: no other key is used in its place. An agent, which runs
+  `transcribe.py` itself, never gets a key kept in the app: a recording whose cloud model has its key there is transcribed live.
+- **A key added from one job's row moves no other** (`CuratedPin.others`, `cloud::pin_others`): the text jobs on Automatic the new
+  service could take are kept where they run now, by name, so they don't go to it later either, when the other service is removed. On Windows and Linux translation with no service of its own follows polish, as before.
+- **Kept by Blurt, not chosen** (`record.cloud.pinned`): the jobs kept off that way go on the next service added for everything, from
+  the services' own row, where it has a measured model (`CuratedPin.lift`, `cloud::lift`): Model Studio for speech and then DeepSeek
+  gives polish DeepSeek. A job the user sets to this computer stays there.
+- **Only what was tested is saved**: the add window can't be changed while it tests, and closing it saves nothing. The key is stored
+  first; a store that refuses it changes nothing else.
+- **A key goes only to the service it was typed for** (scheme, host and port): an edited address asks for its own key (`keyFits`,
+  `key_fits`), except between a service's own regions. Before, Test sent the saved Groq key to OpenAI, or to the address typed last.
+- **Saved only when it hears**: a service that answers without words to a spoken clip is not saved.
+- **OpenAI**: `gpt-transcribe` is the default; `whisper-1` and the gpt-4o models stop on 2027-02-26
+  ([deprecations](https://developers.openai.com/api/docs/deprecations)), and are replaced by it from that day. It takes `json` only,
+  `languages[]` and `keywords[]`, and gives no timestamps. Any service that refuses a request (400, 422) is asked again with
+  fewer fields, and what it took is remembered (`OpenAICompat._ways`). Not run with a real OpenAI key yet.
+
 ### Cloud recognition streamed while you talk: Volcengine Seed-ASR 2.0 (2026-10-31)
 
 The afternoon of the eval (dictation-eval-2026-10-31.md §2.1, §5, §6.3 B′) found one cloud recogniser with a
@@ -1431,7 +1474,10 @@ polish 3 s a window, structuring 10 s.
    asked for by hand gets 1.5 s more. Where a service polishes it is 4.5 s, a long take up to 6 s (2026-12-13): with
    cloud polish on no local model is loaded beside it (5), so at 3 s there was nothing but the unpolished words to type,
    while the service's answer was often a moment away. `type_by_ms` set by hand holds as it is. A translation keeps its
-   own limits: there is nothing shorter to type.
+   own limits: there is nothing shorter to type. The Polish time limit, once set in Settings, is never cut short by this
+   one (#181, 2026-12-30): it was read by the local model only, so on a slow service 10 s in Settings still meant 3 s /
+   4.5 s here, 4 s for the request and 2.6 s with a local model beside it. It now goes up to 60 s and holds for all
+   three.
 4. **A standby recogniser**: when the speech model hasn't answered 2 s after the stop, macOS's recogniser hears the part
    that is missing, and its words are typed at 3.5 s if the model still hasn't (reason `asr_late`). Only where its
    language files are on the Mac already (`AppleSpeech.look` asks, downloads nothing), never with Only My Voice.
@@ -3160,7 +3206,7 @@ never touched.
 | `fn_capture` | `true`: with Fn and Accessibility, keep the Fn press from macOS (the filter) |
 | `polish` | `light` \| `off` |
 | `polish_model` | by tier (§Defaults by Mac: Gemma 4 E2B from 16 GB, none on 8 GB) |
-| `polish_timeout_ms` | `3000` (the generation only, once the model is loaded) |
+| `polish_timeout_ms` | `3000` (the generation only, once the model is loaded); set by the user, up to `60000`: also the least a cloud answer and the whole wait get |
 | `structure_timeout_ms` | `10000`: Structured's one pass over the whole take (the generation only) |
 | `load_budget_ms` | `12000`: how long a model coming up (server start + load) may take |
 | `streaming` | `true`: transcribe and polish pieces while talking |

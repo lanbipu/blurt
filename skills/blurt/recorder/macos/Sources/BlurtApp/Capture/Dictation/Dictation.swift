@@ -271,10 +271,14 @@ final class Dictation {
     /// With Fn: an active tap keeps the Fn press from macOS's own 🌐 action (needs Accessibility)
     static var fnCapture: Bool { settings["fn_capture"] as? Bool ?? true }
     static var polishOn: Bool { (settings["polish"] as? String ?? "light") != "off" }
-    static var polishTimeout: Double { max(0.5, (settings["polish_timeout_ms"] as? Double ?? 3000) / 1000) }
+    static var polishTimeout: Double { polishTimeoutSet ?? 3 }
+    /// the Polish time limit, when it was set (Dictation > Settings): it also holds for a cloud answer and for the whole wait
+    static var polishTimeoutSet: Double? { (settings["polish_timeout_ms"] as? NSNumber).map { max(0.5, $0.doubleValue / 1000) } }
     /// how long a cold model (server start + load) may take: never counted against polish_timeout_ms
     /// Structured's one pass over the whole take (record.dictation.structure_timeout_ms; the generation alone)
-    static var structureTimeout: Double { max(1, (settings["structure_timeout_ms"] as? Double ?? 10000) / 1000) }
+    static var structureTimeout: Double {
+        (settings["structure_timeout_ms"] as? NSNumber).map { max(1, $0.doubleValue / 1000) } ?? max(10, polishTimeout)
+    }
     /// the text is typed this long after the stop, with what is there by then (DictationHurry); 0: no such limit
     static var typeBy: Double? { (settings["type_by_ms"] as? NSNumber).map { $0.doubleValue / 1000 } }
     static var loadBudget: Double { max(1, (settings["load_budget_ms"] as? Double ?? 12000) / 1000) }
@@ -450,6 +454,7 @@ final class Dictation {
                   "missing": m.missing, "recommended": m.recommended])
         }
         if was?.ready == false, m.ready { modelArrived() }
+        MainActor.assumeIsolated { CloudSpeechAsk.shared.soon() }
         // dictation runs on macOS's recogniser: its language's files asked for (once; nothing when they are here)
         // (a cloud service too: macOS's recogniser gives its live text)
         if m.selected == AppleSpeech.modelID || m.selectedCloud || Dictation.selectedHasNoLiveText, was?.selected != m.selected {
@@ -1029,10 +1034,15 @@ final class Dictation {
         }
         if case let .keyDown(code, _) = event, code != DictationTrigger.escape {
             keyAfterCopy = true
-            if code == kVK_ANSI_Z, NSEvent.modifierFlags.intersection([.command, .shift]) == .command { undoneByApp() }
+            let mods = NSEvent.modifierFlags
+            if code == kVK_ANSI_Z, mods.intersection([.command, .shift]) == .command { undoneByApp() }
             // ↩ over a rewrite's preview is Blurt's (holdPreviewKeys): nothing reached the field
             let ours = code == kVK_Return && (previewKeys != nil || CACurrentMediaTime() - previewReturnAt < 0.3)
-            if !ours, HotkeyCenter.shared.binding(.edit)?.code != code || NSEvent.modifierFlags.intersection([.option, .control, .command]).isEmpty { touched() }
+            if !ours, DictationWatch.shared.watching {
+                DictationWatch.shared.keyDown(keyCode: code, command: mods.contains(.command), shift: mods.contains(.shift),
+                                              option: mods.contains(.option), control: mods.contains(.control))
+            }
+            if !ours, HotkeyCenter.shared.binding(.edit)?.code != code || mods.intersection([.option, .control, .command]).isEmpty { touched() }
         }
         if case .mouseDown = event, !island.frameOnScreen.contains(NSEvent.mouseLocation), !LiveTranscript.shared.overButtons { touched() }
         var e = event

@@ -305,7 +305,7 @@ qwen3.6-flash（看图的模型；百炼上的 DeepSeek 看图太慢），语音
 | 设置助手 | 有 Apple 引擎时：「现在就能听写」；上面一个框是 macOS 语音识别（✓ 已就绪，语言弹出菜单在同一行），下面「可选」一个框两行：本机语音模型（「下载 2.5 GB」，空间不够时才在行内说剩余空间）、云端润色（「添加 Key…」打开云端润色那张表，「通过 Agent 设置…」在它的下拉箭头里）；主按钮是「下一步」；试一试只会被权限或系统语言包挡住 | `Onboarding/Onboarding.swift`、`ModelSetup.swift` |
 | 阿里云百炼作为润色服务 | 云端润色的服务里有「阿里云百炼」（可选；默认仍是 DeepSeek）：润色和翻译用 DeepSeek V4.1 Flash，截图取字自动换成 qwen3.6-flash（`vision_model`），同一个 key 也给云端语音识别（`DASHSCOPE_API_KEY`）；百炼的请求都关掉思考；在表里填了新 key 就默认打开 | `polish_cloud.py`（PRESETS、`enable_thinking`）、`screen_text.py`（`read_cloud` 用 `vision_model`）、`DictationCloud.swift`、`DictationCloudSheet.swift`、`CloudSpeechSheet.swift` |
 | uv 静默安装 | 启动时和设置助手打开时：PATH、`~/.local/bin`、Homebrew、`~/.blurt/bin` 里有能跑（`uv --version`）的 uv 就用，没有才在后台用官方安装器装到 `~/.blurt/bin`（不改 shell 配置）；装好后重新读听写和润色模型；测试版不装 | `App/UVSetup.swift`、`AppDelegate.swift`、`Onboarding.swift` |
-| macOS 13–15：云端优先 | 没有 Apple 引擎时，设置助手第一行是「用云端听写：AI 服务的 Key」；`select()` 在 Apple 之后、下载之前选有 key 的云端服务；这时主按钮是「下一步」，本机模型单独一个下载按钮 | `transcribe.py`、`Onboarding.swift` |
+| macOS 13–15：云端优先 | 没有 Apple 引擎时，设置助手第一行是「用云端听写：AI 服务的 Key」；`select()` 在 Apple 之后、下载之前选有 key 的云端服务（2026-12-30 起不再自动选：设置助手里加 key 就是选用，别处先问一次，见 dictation.md）；这时主按钮是「下一步」，本机模型单独一个下载按钮 | `transcribe.py`、`Onboarding.swift` |
 
 | 云端识别的播放速度 | `asr.cloud.speed`，所有云端服务（百炼、Groq、OpenAI 兼容）通用：1.5 倍速默认（推荐），1 倍、2 倍可选，每档一行实测代价；送出前本机用 ffmpeg `atempo` 变速，返回的时间换算回原时间轴（创始人 2026-10-29 定） | `transcribe.py`（`cloud_speed`、`speed_up`）、`CloudSpeechSheet.swift`、`Speech.strings` |
 | 听写用云端识别 | 有 key 的云端服务出现在听写的模型列表里（「语音识别」一栏的弹出菜单）；选了它：词表作为上下文送过去，说话时的实时字用 Apple 的（免费、本机），只把切好的片段送云端，不「重听」（每多送一遍都要钱）；片段不用 VAD | `transcribe.py`（`DICTATION_CLOUD`、`selected_cloud`、云端 `set_vocab`）、`Dictation.swift`、`VoiceInput.swift`、`AppleSpeech.forLiveText` |
@@ -445,6 +445,7 @@ qwen3.6-flash（看图的模型；百炼上的 DeepSeek 看图太慢），语音
   云端识别：百炼 Qwen3-ASR Flash。听写的三个选择（这台 Mac / 这台 Mac + 云端润色 / 云端识别）仍是「对比」表
   （DictationChoices，本机模型按 DictationTier）。没有「自动」这一项：没设过的那件事用第一个有 Key 的实测选项，没有就用本机，
   菜单里勾的就是它。还没 Key 的选项写「没有 API Key」，选它就弹出添加 Key，填好后直接用上。
+- **（2026-12-31 起以 system.md §3.4 为准：只有一个「添加云端模型」窗口，每件事的菜单都从它添加，不再有「高级」。）**
 - **只连两家**：「添加云服务」只有 DeepSeek 和阿里云百炼（中国大陆 / 国际），填 Key 就行，不选模型。其他几家（月之暗面、智谱、
   MiniMax、小米、火山方舟 / BytePlus、OpenAI、Anthropic、Gemini、OpenRouter、兼容 OpenAI / Anthropic 的地址）在每件事菜单
   最后的「高级 → 自定义模型…」：服务、地址、Key、模型 ID，标「未经 Blurt 测试」。「保存」先跑这件事自己的测试，不通过就不存，

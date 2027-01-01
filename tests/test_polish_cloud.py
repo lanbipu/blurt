@@ -26,7 +26,7 @@ class Fake:
     """A chat API: answers `reply` (or `status`), remembers what it was sent."""
 
     def __init__(self):
-        self.reply, self.status, self.seen = "OK", 200, []
+        self.reply, self.status, self.said, self.seen = "OK", 200, "", []
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -34,7 +34,7 @@ class Fake:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fake.seen.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": body})
                 if fake.status != 200:
-                    self.send_response(fake.status); self.end_headers(); return
+                    self.send_response(fake.status); self.end_headers(); self.wfile.write(fake.said.encode()); return
                 if self.path.endswith("/messages"):
                     out = {"content": [{"type": "text", "text": fake.reply}], "usage": {"input_tokens": 9, "output_tokens": 3}}
                 else:
@@ -142,6 +142,47 @@ def test_a_model_the_service_doesnt_know_says_so(api):
     assert C.check(cloud(api), job="translate")["code"] == "model"
     api.status = 401
     assert C.check(cloud(api), job="translate")["code"] == "auth"
+
+
+def new_api(message, code=""):
+    """New API's error body (its middleware/utils.go, abortWithOpenAiMessage)."""
+    return json.dumps({"error": {"message": message, "type": "new_api_error", "code": code}}, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("status,said,code", [
+    (401, new_api("无效的令牌"), "auth"),
+    (403, new_api("该令牌无权访问模型 m"), "denied"),
+    (403, new_api("无权访问 vip 分组"), "denied"),
+    (403, new_api("用户额度不足", "insufficient_user_quota"), "balance"),
+    (403, "error code: 1010", "server"),                        # Cloudflare in front of it: not the key
+    (503, new_api("当前分组 default 下对于模型 m 无可用渠道", "model_not_found"), "model"),
+    (503, new_api("system disk overloaded"), "server"),
+    (404, new_api("The model `m` does not exist", "model_not_found"), "model"),
+    (404, json.dumps({"error": "model 'm' not found"}), "model"),                   # an error that is only a sentence
+    (404, new_api("Invalid URL (POST /v1/x/chat/completions)"), "server"),
+    (404, json.dumps({"detail": "Not Found"}), "server"),
+    (404, "<html><title>404 Not Found</title></html>", "server"),
+])
+def test_a_relays_refusal_says_what_it_was(api, status, said, code):
+    # issue #148: every 403 read "Invalid key", every 404 "Model ID not found"
+    api.status, api.said = status, said
+    r = C.check(cloud(api), job="polish")
+    assert r == {"ok": False, "code": code, "error": f"HTTP {status}"}
+
+
+def test_requests_dont_carry_urllibs_name(api):
+    # Cloudflare's browser check answers Python-urllib/3.x with 403 "error code: 1010"
+    C.check(cloud(api))
+    assert api.seen[-1]["headers"]["user-agent"] == "blurt"
+
+
+@pytest.mark.parametrize("tail,protocol,path", [
+    ("/v1/chat/completions", "openai", "/v1/chat/completions"), ("/v1/chat/completions/", "openai", "/v1/chat/completions"),
+    ("/v1/", "openai", "/v1/chat/completions"), ("/v1/messages", "anthropic", "/v1/messages")])
+def test_a_whole_endpoint_pasted_as_the_address_works(api, tail, protocol, path):
+    api.reply = "OK"
+    assert C.check({**cloud(api, protocol=protocol), "base_url": api.url + tail}, job="polish")["ok"]
+    assert api.seen[-1]["path"] == path
 
 
 def test_the_curated_list_is_one_file_in_the_skill_and_on_the_site():
@@ -1622,3 +1663,65 @@ def test_memory_pressure_exit_keeps_a_cloud_only_polish_server(tmp_path, monkeyp
     assert (ended["ok"], ended.get("ended")) == (True, True)
     server.join(5)
     assert not server.is_alive()
+
+
+def test_frontmost_app_name_is_not_injected_into_words_on_unrelated_dictation(api):
+    """App: Antigravity alone must not pull Antigravity into vocab.relevant (local polish) or let cloud polish
+    overwrite unrelated nouns (e.g. 蓝卡 → Antigravity); cloud polish passes full active vocab for cross-script
+    homophones and relies on the unspoken-terms guard."""
+    import dictation_vocab as vocab
+    terms = [{"term": "Antigravity", "sounds_like": ["反重力"]}, {"term": "Claude Code"}]
+    vctx = polish.context_for_vocab({"app": "Antigravity"})
+    assert vocab.relevant(vocab.normalize(terms), "蓝卡我到时候登录一下。", vctx) == []
+    api.reply = "Antigravity 我到时候登录一下。"
+    r = polish.cloud_polish(
+        "蓝卡我到时候登录一下。", terms, {"app": "Antigravity"}, None, cloud(api), mode="auto"
+    )
+    assert not r["fell_back"] and "蓝卡" in r["text"] and "Antigravity" not in r["text"]
+    user_msg = api.seen[-1]["body"]["messages"][-1]["content"]
+    assert "App: Antigravity" in user_msg
+
+
+def test_vocab_still_selected_via_alias_field_text_title_or_second_transcript(api):
+    terms = [{"term": "Antigravity", "sounds_like": ["反重力"]}]
+    api.reply = "看一下 Antigravity 的配置。"
+    # 1. Alias in raw still selects Antigravity
+    polish.cloud_polish("看一下反重力的配置。", terms, {"app": "Antigravity"}, None, cloud(api), mode="auto")
+    assert "Words: Antigravity" in api.seen[-1]["body"]["messages"][-1]["content"]
+    # 2. Mention in second transcript (Also heard) still selects Antigravity
+    polish.cloud_polish(
+        "看一下配置。", terms, {"app": "Antigravity", "second": "看一下 Antigravity 配置"}, None, cloud(api), mode="auto"
+    )
+    assert "Words: Antigravity" in api.seen[-1]["body"]["messages"][-1]["content"]
+    # 3. Mention in field text before cursor still selects Antigravity
+    n = len(api.seen)
+    polish.cloud_polish(
+        "再看下配置。", terms, {"app": "Antigravity", "before": "打开 Antigravity "}, None, cloud(api), mode="auto"
+    )
+    assert "Words: Antigravity" in api.seen[n]["body"]["messages"][-1]["content"]
+
+def test_the_time_limit_set_in_settings_holds_for_the_cloud(monkeypatch):
+    # #181: whatever Settings said, a cloud answer had 4 s, and 2.6 s with a local model beside it
+    import polish as P
+    conf = {}
+    monkeypatch.setattr(P, "dictation_config", lambda: conf)
+    given = []
+
+    def complete(cfg, msgs, limit, max_tokens=0):
+        given.append(limit)
+        raise C.CloudError("timeout", "slow")
+    monkeypatch.setattr(C, "complete", complete)
+    text = "我们明天下午三点开会讨论一下这个方案"
+    ask = {"provider": "deepseek", "key": "k"}
+
+    def limits():
+        P.cloud_polish(text, [], None, None, ask)
+        return given[-1], P.cloud_patience(text)[1]
+    light, beside = limits()
+    assert 4 <= light < 5 and beside < 3                    # not set: as before
+    conf["polish_timeout_ms"] = 30000
+    light, beside = limits()
+    assert 30 <= light < 31 and beside == 30
+    conf["polish_timeout_ms"] = 1000                        # a short one never makes the cloud's shorter
+    light, beside = limits()
+    assert 4 <= light < 5 and beside < 3

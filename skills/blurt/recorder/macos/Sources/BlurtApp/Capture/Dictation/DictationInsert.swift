@@ -20,6 +20,8 @@ import AppKit
 import ApplicationServices
 import BlurtCore
 import Carbon.HIToolbox
+import Darwin
+import IOKit
 import IOKit.hidsystem
 import WebKit
 
@@ -150,9 +152,9 @@ enum DictationInsert {
         // front, yet the typing goes to the bubble), a sheet's, the command palette's: the take goes there too
         if let (w, tv) = ownField() { return paste(text, into: tv, window: w, done: done) }
         let now = situation()
-        let front = now.front, focus = now.focus, isText = now.situation.focusIsText
+        let front = now.front, focus = now.focus
         let decision = DictationPastePolicy.decide(now.situation)
-        lastNoField = isText == false
+        lastNoField = DictationPastePolicy.isNoField(now.situation)
         switch decision {
         case .own:
             return insertHere(text, done: done)
@@ -169,7 +171,7 @@ enum DictationInsert {
         case .paste(let confirmed):
             // another app's field than the front one's (a non-activating panel): confirmed — and a double tap's Return
             // let through — only once that field shows the text (land `verify`)
-            let verify = now.foreign && isText == true
+            let verify = now.foreign && now.situation.focusIsText == true
             lastPasteConfirmed = confirmed && !verify
             // the app the keyboard went to: the panel's (DictationFrontApp.keyboardApp, as the send rule compares)
             let bundle = now.foreign ? focus.pid.flatMap { NSRunningApplication(processIdentifier: $0) }?.bundleIdentifier
@@ -192,7 +194,7 @@ enum DictationInsert {
                         // Re-check after the async bridge call (~70 ms): if secure input turned on or the user
                         // switched away from the VM window meanwhile, roll back the guest pasteboard instead of
                         // firing ⌘V into the new host app with a stale host clipboard.
-                        if IsSecureEventInputEnabled() {
+                        if effectiveSecureInput(front: NSWorkspace.shared.frontmostApplication) {
                             releaseBridge(bridge.command, restore: true)
                             lastCopyReason = "secure_input"
                             emit(["event": "dictation_insert", "result": "held", "why": "secure_input"])
@@ -259,8 +261,9 @@ enum DictationInsert {
         let isText = DictationPastePolicy.focusIsText(read: focus.role != nil || focus.pid != nil, editable: focus.editable,
                                                       focusPID: focus.pid, frontPID: front?.processIdentifier, selfPID: me,
                                                       opaqueGuest: opaqueGuest)
-        return (.init(hasFrontApp: front != nil, frontIsBlurt: front?.processIdentifier == me, secureInput: IsSecureEventInputEnabled(),
-                      accessibility: trusted, focusSecure: focus.secure, focusIsText: isText), focus, front, bridge, foreign)
+        let isTerminal = !foreign && DictationAppCategory.isTerminal(bundle: front?.bundleIdentifier)
+        return (.init(hasFrontApp: front != nil, frontIsBlurt: front?.processIdentifier == me, secureInput: effectiveSecureInput(front: front),
+                      accessibility: trusted, focusSecure: focus.secure, focusIsText: isText, frontIsTerminal: isTerminal), focus, front, bridge, foreign)
     }
 
     /// Reads `field` every 30 ms (another app's off the main thread) until it shows `text` where `before` had the
@@ -715,7 +718,7 @@ enum DictationInsert {
         let front = NSWorkspace.shared.frontmostApplication
         let me = ProcessInfo.processInfo.processIdentifier
         let d = DictationSendPolicy.decide(hasFrontApp: front != nil, frontIsBlurt: front?.processIdentifier == me,
-                                           secureInput: IsSecureEventInputEnabled(),
+                                           secureInput: effectiveSecureInput(front: front),
                                            accessibility: testMode ? DictationKeys.accessibility : AXIsProcessTrusted())
         if case .skip(let why) = d { return (false, "skipped", why) }
         if testMode {
@@ -736,6 +739,34 @@ enum DictationInsert {
         up?.flags = []
         down?.post(tap: .cghidEventTap)
         up?.post(tap: .cghidEventTap)
+    }
+
+    /// True when Secure Event Input is genuinely active rather than a stale `loginwindow` lock left behind after unlock.
+    static func effectiveSecureInput(front: NSRunningApplication? = NSWorkspace.shared.frontmostApplication) -> Bool {
+        guard IsSecureEventInputEnabled() else { return false }
+        let h = secureInputHolder()
+        return SecureInputPolicy.isActive(enabled: true, holderPID: h.pid, holderBundle: h.bundle, holderName: h.name,
+                                          frontPID: front?.processIdentifier, screenLocked: h.screenLocked)
+    }
+
+    private static func secureInputHolder() -> (pid: pid_t?, bundle: String?, name: String?, screenLocked: Bool) {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard root != 0 else { return (nil, nil, nil, false) }
+        defer { IOObjectRelease(root) }
+        guard let users = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+                as? [[String: Any]] else { return (nil, nil, nil, false) }
+        let uid = getuid()
+        let session = users.first(where: { ($0["kCGSSessionUserIDKey"] as? NSNumber)?.uint32Value == uid && ($0["kCGSSessionOnConsoleKey"] as? Bool) == true })
+            ?? users.first(where: { ($0["kCGSSessionOnConsoleKey"] as? Bool) == true })
+        guard let s = session else { return (nil, nil, nil, false) }
+        let locked = (s["CGSSessionScreenIsLocked"] as? Bool) == true
+        guard let pidNum = s["kCGSSessionSecureInputPID"] as? NSNumber else { return (nil, nil, nil, locked) }
+        let pid = pid_t(pidNum.int32Value)
+        let app = NSRunningApplication(processIdentifier: pid)
+        var buf = [CChar](repeating: 0, count: 256)
+        let len = proc_name(pid, &buf, UInt32(buf.count))
+        let name = len > 0 ? String(cString: buf) : app?.localizedName
+        return (pid, app?.bundleIdentifier, name, locked)
     }
 
     // MARK: what has the focus (Accessibility)
