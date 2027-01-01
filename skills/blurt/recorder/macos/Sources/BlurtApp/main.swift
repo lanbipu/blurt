@@ -40,7 +40,7 @@ for k in ProcessInfo.processInfo.environment.keys where k.hasPrefix("BLURT_TEST_
 // blurt:// handler, a Finder double-click) it would share the user's ~/.blurt, index and hotkeys with their real Blurt (2026-11-21).
 #if BLURT_TEST_HOOKS
 if ProcessInfo.processInfo.environment["BLURT_HOME"] == nil,
-   !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--speech") || $0 == "--ocr-serve" }) {
+   !CommandLine.arguments.dropFirst().contains(where: { $0.hasPrefix("--speech") || $0 == "--ocr-serve" || $0 == ScreenTextApart.flag }) {
     FileHandle.standardError.write(Data("blurt: a test build needs BLURT_HOME; not starting\n".utf8))
     exit(0)
 }

@@ -399,6 +399,7 @@ def request(cfg: dict, msgs: list[dict], max_tokens: int, json_object: bool = Fa
     base = api_root(cfg["base_url"])
     with _bare_lock:
         bare = (base, cfg["model"]) in _bare
+        no_json = (base, cfg["model"]) in _no_json
     if cfg["protocol"] == "anthropic":
         url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
         system = "\n\n".join(m["content"] for m in msgs if m["role"] == "system")
@@ -425,7 +426,7 @@ def request(cfg: dict, msgs: list[dict], max_tokens: int, json_object: bool = Fa
             body.update(THINKING_OFF_LOCAL)
         elif not matched and (extra := PROVIDER_THINKING_OFF.get(cfg.get("provider") or "")):
             body.update(extra)
-    if json_object and (base, cfg["model"]) not in _no_json:
+    if json_object and not no_json:
         body["response_format"] = {"type": "json_object"}
     headers = {"Authorization": "Bearer " + cfg["key"], "Content-Type": "application/json"}
     return url, body, headers
@@ -456,7 +457,8 @@ def complete(cfg: dict, msgs: list[dict], timeout: float, max_tokens: int, allow
             # JSON mode refused: that field alone is dropped first (the others may be fine), and remembered
             del body["response_format"]
             j = _send(url, body, headers, timeout)
-            _no_json.add((api_root(cfg["base_url"]), cfg["model"]))
+            with _bare_lock:
+                _no_json.add((api_root(cfg["base_url"]), cfg["model"]))
     except urllib.error.HTTPError as e:
         if e.code in REFUSED and any(k in body for k in OPTIONAL):
             # a field this model doesn't take: once more without the optional ones, and remembered when that was it
@@ -792,7 +794,7 @@ def _warm_one(cloud: dict, timeout: float, max_age_frac: float = 0.6) -> dict:
         cfg = settings(cloud)
     except CloudError as e:
         return {"ok": False, "code": e.code, "error": str(e), "ms": 0}
-    u = urllib.parse.urlsplit(cfg["base_url"])
+    u = urllib.parse.urlsplit(api_root(cfg["base_url"]))
     scheme = (u.scheme or "https").lower()
     host = u.hostname or ""
     port = u.port or (443 if scheme == "https" else 80)

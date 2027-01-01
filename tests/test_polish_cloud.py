@@ -1725,3 +1725,11 @@ def test_the_time_limit_set_in_settings_holds_for_the_cloud(monkeypatch):
     conf["polish_timeout_ms"] = 1000                        # a short one never makes the cloud's shorter
     light, beside = limits()
     assert 4 <= light < 5 and beside < 3
+    # Server ask() without explicit timeout (how Dictation.swift / engine.rs call cloud Light) honors CLOUD_TIMEOUT / polish_timeout_ms
+    given.clear()
+    eng = P.Engine()
+    eng.polish(text, None, None, [], None, None, ask, local_fallback=False)
+    assert 4 <= given[-1] < 5
+    conf["polish_timeout_ms"] = 30000
+    eng.polish(text, None, None, [], None, None, ask, local_fallback=False)
+    assert 30 <= given[-1] < 31

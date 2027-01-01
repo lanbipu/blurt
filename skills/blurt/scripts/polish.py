@@ -2907,9 +2907,9 @@ def _cloud_structure_timeout_s() -> float:
 def _cloud_endpoint(cloud: dict) -> str:
     import polish_cloud
     try:
-        return polish_cloud.settings(cloud)["base_url"].rstrip("/").lower()
+        return polish_cloud.api_root(polish_cloud.settings(cloud)["base_url"]).lower()
     except polish_cloud.CloudError:
-        return str(cloud.get("base_url") or "").rstrip("/").lower()
+        return polish_cloud.api_root(str(cloud.get("base_url") or "")).lower()
 
 
 def _cloud_timeout_result(raw: str, context: dict | str | None, structured: bool,

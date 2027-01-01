@@ -2136,7 +2136,9 @@ final class Dictation {
             return ["ok": true, "text": raw, "fell_back": true, "reason": "unavailable", "load_ms": Int(Date().timeIntervalSince(t0) * 1000)]
         }
         let waited = Int(Date().timeIntervalSince(t0) * 1000)
-        var req: [String: Any] = ["cmd": "polish", "text": raw, "timeout": timeout, "vocab": vocab, "context": context ?? NSNull()]
+        var req: [String: Any] = ["cmd": "polish", "text": raw, "vocab": vocab, "context": context ?? NSNull()]
+        // Cloud Light uses polish.py's CLOUD_TIMEOUT / cloud_limit_set() (#181) and must not be shrunk by the local 3 s timeout.
+        if cloud == nil { req["timeout"] = timeout }
         if let v = variant { req["variant"] = v }       // "chat": sentence-final particles stay (dictation-styles.md §3.1)
         // the user's cloud model (DictationCloud), plus secondary fallback headroom (Stage 5d), then local model
         if let c = cloud { req["cloud"] = c }

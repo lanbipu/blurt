@@ -445,7 +445,7 @@ enum DictationInsert {
                 let res = runBridge(command: bridge.command, args: ["put"], stdinText: text)
                 guard res.ok else { return }
                 DispatchQueue.main.async {
-                    guard !IsSecureEventInputEnabled(),
+                    guard !effectiveSecureInput(front: NSWorkspace.shared.frontmostApplication),
                           targetPID == nil || NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return }
                     postPasteKey(bridge.pasteKey, explicitModifier: bridge.explicitCommandKey)
                 }
